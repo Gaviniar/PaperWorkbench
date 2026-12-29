@@ -1,0 +1,26 @@
+\section{Methodology}
+\label{sec:method}
+
+Let $\vect{w} \in \Rset^d$ denote the parameter vector and $\mat{A} \in \Rset^{m \times d}$ denote the feature matrix. Given a regularized loss function $\mathcal{L}$, our objective seeks the optimal parameters via:
+\begin{equation}
+\label{eq:obj}
+\vect{w}^* = \argmin_{\vect{w} \in \Rset^d} \E_{z \sim \mathcal{D}} \left[ \mathcal{L}(\mat{A}\vect{w}, z) \right] + \lambda \|\vect{w}\|_2^2.
+\end{equation}
+
+As shown in Equation~\eqref{eq:obj} and Table~\ref{tab:overview}, combining content-addressed skeleton hashing with a locked glossary allows \sysname{} to skip unchanged paragraphs while keeping domain terminology coherent across sections~\cite{knuth1984tex}.
+
+\begin{table}[t]
+\centering
+\caption{Comparison of revision strategies in \sysname.}
+\label{tab:overview}
+\begin{tabular}{lcc}
+\toprule
+Strategy & Source Safety & Cache Reuse \\
+\midrule
+Direct Edit & Low & Low \\
+Staging + Content Hash & High & High \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+To ensure compilation integrity under an isolated output directory, the build service injects search paths for included files, bibliographies, and custom style definitions before invoking SyncTeX synchronization.

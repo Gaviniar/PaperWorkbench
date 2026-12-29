@@ -1,0 +1,241 @@
+@import "tailwindcss";
+@import "katex/dist/katex.min.css";
+@import "pdfjs-dist/web/pdf_viewer.css";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light;
+  --pw-bg-app: #fafafa;
+  --pw-bg-surface: #ffffff;
+  --pw-bg-elevated: #ffffff;
+  --pw-bg-subtle: #f4f4f5;
+  --pw-bg-hover: #ececee;
+  --pw-border: #e4e4e7;
+  --pw-border-strong: #d4d4d8;
+  --pw-text-primary: #09090b;
+  --pw-text-secondary: #52525b;
+  --pw-text-muted: #71717a;
+  --pw-accent: #18181b;
+  --pw-accent-fg: #fafafa;
+  --pw-pdf-canvas-bg: #f4f4f5;
+  --pw-ring: rgba(24, 24, 27, 0.16);
+}
+
+html.dark {
+  color-scheme: dark;
+  --pw-bg-app: #09090b;
+  --pw-bg-surface: #0f0f12;
+  --pw-bg-elevated: #18181b;
+  --pw-bg-subtle: #141417;
+  --pw-bg-hover: #27272a;
+  --pw-border: #27272a;
+  --pw-border-strong: #3f3f46;
+  --pw-text-primary: #fafafa;
+  --pw-text-secondary: #a1a1aa;
+  --pw-text-muted: #71717a;
+  --pw-accent: #fafafa;
+  --pw-accent-fg: #09090b;
+  --pw-pdf-canvas-bg: #111114;
+  --pw-ring: rgba(250, 250, 250, 0.18);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--pw-bg-app);
+  color: var(--pw-text-primary);
+  font-size: 16px;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Electron frameless titlebar drag regions */
+.pw-titlebar-drag {
+  -webkit-app-region: drag;
+}
+.pw-titlebar-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Resizable panel hairline separator */
+.pw-resize-handle {
+  width: 5px;
+  margin-left: -2px;
+  margin-right: -2px;
+  position: relative;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: col-resize;
+  background: transparent;
+  outline: none;
+}
+
+.pw-resize-handle::after {
+  content: "";
+  width: 1px;
+  height: 100%;
+  background: var(--pw-border);
+  transition: background-color 140ms ease, width 140ms ease;
+}
+
+.pw-resize-handle:hover::after,
+.pw-resize-handle[data-separator="active"]::after,
+.pw-resize-handle:focus-visible::after {
+  width: 2px;
+  background: var(--pw-border-strong);
+}
+
+/* PDF page container and selectable TextLayer */
+.pw-pdf-page {
+  position: relative;
+  background: #ffffff;
+  border: 1px solid var(--pw-border);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+html.dark .pw-pdf-page {
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
+}
+
+.pw-pdf-page .textLayer {
+  position: absolute;
+  inset: 0;
+  opacity: 0.25;
+  line-height: 1;
+  user-select: text;
+}
+
+.pw-pdf-page .textLayer ::selection {
+  background: rgba(59, 130, 246, 0.35);
+}
+
+/* Zotero 7-style Dark Charcoal PDF (#FFFFFF -> #1a1b1e, #000000 -> #e4e4e7, preserving plot hues) */
+.pw-pdf-page.pw-pdf-mode-zotero-dark {
+  background: #1a1b1e;
+  border-color: #2e3036;
+}
+.pw-pdf-page.pw-pdf-mode-zotero-dark canvas {
+  filter: invert(1) hue-rotate(180deg) url(#pw-zotero-dark-filter);
+}
+.pw-pdf-page.pw-pdf-mode-zotero-dark .textLayer ::selection {
+  background: rgba(96, 165, 250, 0.45);
+}
+
+/* Warm Eye-Care Sepia PDF (#FFFFFF -> #f4ecd8, #000000 -> #2c241b) */
+.pw-pdf-page.pw-pdf-mode-sepia {
+  background: #f4ecd8;
+  border-color: #dfd3b8;
+}
+.pw-pdf-page.pw-pdf-mode-sepia canvas {
+  filter: url(#pw-sepia-filter);
+}
+
+/* Scholarly reading typography for TranslationPane */
+.pw-paper-prose {
+  font-feature-settings: "kern" 1, "liga" 1;
+  text-rendering: optimizeLegibility;
+}
+
+.pw-font-serif {
+  font-family: "Source Serif 4", "Noto Serif SC", "Songti SC", "STSong", "SimSun", Georgia, serif;
+}
+
+.pw-paper-prose .katex {
+  font-size: 1.03em;
+}
+
+/* Compact Markdown formatting in Agent chat */
+.pw-markdown p {
+  margin: 0.35rem 0;
+  line-height: 1.65;
+}
+.pw-markdown p:first-child {
+  margin-top: 0;
+}
+.pw-markdown p:last-child {
+  margin-bottom: 0;
+}
+.pw-markdown ul,
+.pw-markdown ol {
+  margin: 0.4rem 0;
+  padding-left: 1.25rem;
+}
+.pw-markdown ul {
+  list-style: disc;
+}
+.pw-markdown ol {
+  list-style: decimal;
+}
+.pw-markdown li {
+  margin: 0.2rem 0;
+  line-height: 1.6;
+}
+.pw-markdown code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  padding: 0.1rem 0.35rem;
+  border-radius: 4px;
+  background: var(--pw-bg-subtle);
+  border: 1px solid var(--pw-border);
+}
+.pw-markdown pre {
+  margin: 0.5rem 0;
+  padding: 0.7rem 0.85rem;
+  border-radius: 8px;
+  background: var(--pw-bg-subtle);
+  border: 1px solid var(--pw-border);
+  overflow-x: auto;
+}
+.pw-markdown pre code {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.pw-markdown blockquote {
+  margin: 0.45rem 0;
+  padding-left: 0.75rem;
+  border-left: 2px solid var(--pw-border-strong);
+  color: var(--pw-text-secondary);
+}
+.pw-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.5rem 0;
+  font-size: 13px;
+}
+.pw-markdown th,
+.pw-markdown td {
+  border: 1px solid var(--pw-border);
+  padding: 0.3rem 0.5rem;
+  text-align: left;
+}
+.pw-markdown th {
+  background: var(--pw-bg-subtle);
+  font-weight: 600;
+}
+
+/* Minimalist scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--pw-border-strong);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--pw-text-muted);
+}

@@ -1,0 +1,8 @@
+\section{Introduction}
+\label{sec:intro}
+
+Modern research writing requires frequent iteration between rendered typography and underlying LaTeX markup~\cite{knuth1984tex}. When non-native authors revise dense technical arguments, verifying semantic precision across languages becomes a recurring bottleneck~\cite{vaswani2017attention}.
+
+Existing workflows typically treat document parsing, machine translation, and code editing as separate stages. If a user updates a single formula index such as $\vect{x}_i \in \Rset^d$, naive translation pipelines re-translate the entire section, wasting both latency and quota while risking terminology drift.
+
+In Section~\ref{sec:method}, we detail how \sysname{} maps PDF selections directly to source line ranges and isolates agent edits inside a dedicated staging workspace before atomic write-back.

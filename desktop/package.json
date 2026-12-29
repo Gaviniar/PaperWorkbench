@@ -1,0 +1,66 @@
+{
+  "name": "paper-workbench-desktop",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Electron desktop client for Paper Workbench (frameless window + managed local FastAPI lifecycle)",
+  "author": "Paper Workbench Contributors",
+  "main": "main.js",
+  "scripts": {
+    "start": "node launch.js",
+    "dev": "node -e \"process.env.PW_DEV='1'; require('./launch.js')\"",
+    "pack:win": "electron-builder --win --x64 --publish never"
+  },
+  "build": {
+    "appId": "com.paperworkbench.desktop",
+    "productName": "Paper Workbench",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "splash.html",
+      "package.json",
+      "build/icon.ico"
+    ],
+    "extraResources": [
+      {
+        "from": "../backend/dist/paper-workbench-backend",
+        "to": "backend",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "signAndEditExecutable": false,
+      "icon": "build/icon.ico",
+      "artifactName": "PaperWorkbench-Setup-${version}.exe"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Paper Workbench",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico",
+      "deleteAppDataOnUninstall": false
+    }
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  }
+}

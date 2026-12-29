@@ -1,0 +1,30 @@
+# Dependencies & virtualenvs
+node_modules/
+backend/.venv/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Build & runtime outputs
+frontend/dist/
+frontend/test-results/
+frontend/playwright-report/
+backend/build/
+backend/dist/
+desktop/dist/
+desktop/out/
+release/
+docs/
+.paper-workbench/
+samples/demo-paper/.paper-workbench/
+samples/demo-paper/*.pdf
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.tsbuildinfo
+.env

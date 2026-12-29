@@ -1,0 +1,32 @@
+\documentclass[11pt,twocolumn]{article}
+\usepackage[margin=0.85in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{hyperref}
+
+% Custom preamble macros to verify KaTeX macro forwarding
+\newcommand{\sysname}{\textsc{PaperFlow}}
+\newcommand{\vect}[1]{\mathbf{#1}}
+\newcommand{\mat}[1]{\mathbf{#1}}
+\newcommand{\Rset}{\mathbb{R}}
+\DeclareMathOperator{\argmin}{arg\,min}
+\DeclareMathOperator*{\E}{\mathbb{E}}
+
+\title{\sysname: Incremental Bilingual Authoring for Scientific LaTeX Manuscripts}
+\author{Paper Workbench Demo Authors}
+\date{2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Authoring scientific papers in LaTeX often separates visual verification, bilingual logic checking, and source-level revision across disconnected tools. We present \sysname, a local-first authoring workbench that couples SyncTeX source mapping, content-addressed incremental translation, and staging-isolated coding agents. Across multi-file manuscripts, \sysname{} preserves terminology consistency while avoiding unnecessary full-document re-translation.
+\end{abstract}
+
+\input{sections/intro}
+\input{sections/method}
+
+\bibliographystyle{plain}
+\bibliography{refs}
+
+\end{document}

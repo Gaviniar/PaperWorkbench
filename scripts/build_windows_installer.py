@@ -198,16 +198,20 @@ def freeze_backend() -> Path:
     sep = ";" if WINDOWS else ":"
     with tempfile.TemporaryDirectory(prefix="pw-pyinstaller-assets-") as td:
         clean_demo = Path(td) / "demo-paper"
-        shutil.copytree(
-            ROOT / "samples" / "demo-paper",
-            clean_demo,
-            ignore=shutil.ignore_patterns(".paper-workbench", "*.pdf", "*.aux", "*.log", "*.synctex*"),
-        )
+        for rel in ("main.tex", "refs.bib", "sections/intro.tex", "sections/method.tex"):
+            source = ROOT / "samples" / "demo-paper" / rel
+            if source.resolve() != source.absolute():
+                raise RuntimeError(f"Unexpected linked demo asset: {rel}")
+            dest = clean_demo / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, dest)
         cmd = [
             str(PYTHON),
             "-m",
             "PyInstaller",
             "--onedir",
+            "--exclude-module", "pytest",
+            "--exclude-module", "_pytest",
             "--noconfirm",
             "--clean",
             "--specpath",
@@ -321,6 +325,11 @@ def smoke_test_packaged_app() -> None:
         if not report.get("renderer", {}).get("hasDesktop"):
             raise RuntimeError(f"window.paperDesktop bridge missing in packaged renderer: {report}")
 
+        if not report["renderer"].get("draftOk") or report["renderer"]["appVersion"] != read_version():
+            raise RuntimeError("Packaged draft storage or desktop version failed")
+        if report["renderer"]["health"].get("version") != read_version():
+            raise RuntimeError("Packaged backend version mismatch")
+
         # Verify writable demo paper was provisioned inside user home (never writing into Program Files)
         user_demo_main = tmp_home / ".paper-workbench" / "demo-paper" / "main.tex"
         if not user_demo_main.exists():
@@ -351,6 +360,8 @@ def export_release_artifacts(setup_exe: Path) -> None:
 
 
 def main() -> None:
+    from check_versions import check
+    check()
     args = set(sys.argv[1:])
     ensure_app_icon()
     if "--skip-frontend" not in args:

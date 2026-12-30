@@ -248,7 +248,7 @@ def compute_full_compile_input_hash(
     """Complete SHA-256 compile input fingerprint covering ALL managed text files + non-source binary assets."""
     h = hashlib.sha256()
     for rel in sorted(tree_contents.keys()):
-        content_hash = hashlib.sha256(tree_contents[rel].encode("utf-8", errors="ignore")).hexdigest()
+        content_hash = hashlib.sha256(tree_contents[rel].encode("utf-8")).hexdigest()
         h.update(f"SRC\x00{rel}\x00{content_hash}\n".encode("utf-8"))
     if orig_root_dir is not None and orig_root_dir.is_dir():
         for rel_a, digest in compute_assets_fingerprint(orig_root_dir, main_tex=main_tex):
@@ -272,7 +272,7 @@ def compute_dir_tree_hash(
     files = _iter_staging_text_files(base_dir, tracked_rel_paths=tracked_rel_paths)
     contents: Dict[str, str] = {}
     for rel, p in files.items():
-        contents[rel] = p.read_text(encoding="utf-8", errors="ignore")
+        contents[rel] = p.read_text(encoding="utf-8")
     return compute_full_compile_input_hash(
         contents,
         orig_root_dir=orig_root_dir,
@@ -295,7 +295,7 @@ def build_candidate_tree_snapshot(
     tracked = list(baseline_hashes.keys())
     real_files = _iter_staging_text_files(root_dir, tracked_rel_paths=tracked)
     tree: Dict[str, str] = {
-        rel: p.read_text(encoding="utf-8", errors="ignore")
+        rel: p.read_text(encoding="utf-8")
         for rel, p in real_files.items()
     }
     diffs = compute_staging_diffs(root_dir, staging_dir, baseline_hashes)
@@ -316,7 +316,7 @@ def build_candidate_tree_snapshot(
         else:
             staged_p = (staging_dir / clean_rel).resolve()
             if staged_p.exists() and staged_p.is_file():
-                tree[clean_rel] = staged_p.read_text(encoding="utf-8", errors="ignore")
+                tree[clean_rel] = staged_p.read_text(encoding="utf-8")
 
     return tree, compute_full_compile_input_hash(tree, orig_root_dir=root_dir, main_tex=main_tex)
 
@@ -479,7 +479,7 @@ def compute_staging_diffs(
                 staged_p = cand_staged
 
         if had_baseline and staged_p is None:
-            before = real_p.read_text(encoding="utf-8", errors="ignore") if real_p and real_p.exists() else ""
+            before = real_p.read_text(encoding="utf-8") if real_p and real_p.exists() else ""
             udiff = "".join(
                 difflib.unified_diff(
                     before.splitlines(keepends=True),
@@ -503,7 +503,7 @@ def compute_staging_diffs(
             continue
 
         if not had_baseline and staged_p is not None:
-            after = staged_p.read_text(encoding="utf-8", errors="ignore")
+            after = staged_p.read_text(encoding="utf-8")
             udiff = "".join(
                 difflib.unified_diff(
                     [],
@@ -530,8 +530,8 @@ def compute_staging_diffs(
             staged_hash = sha256_file(staged_p)
             if staged_hash == baseline_hashes[rel]:
                 continue
-            before = real_p.read_text(encoding="utf-8", errors="ignore") if real_p and real_p.exists() else ""
-            after = staged_p.read_text(encoding="utf-8", errors="ignore")
+            before = real_p.read_text(encoding="utf-8") if real_p and real_p.exists() else ""
+            after = staged_p.read_text(encoding="utf-8")
             if before == after:
                 continue
             udiff = "".join(
@@ -667,7 +667,7 @@ def accept_staging_changes(
             staged_path = staging_dir / rel
             if not staged_path.exists():
                 continue
-            planned_ops.append((rel, real_path, staged_path.read_text(encoding="utf-8", errors="ignore")))
+            planned_ops.append((rel, real_path, staged_path.read_text(encoding="utf-8")))
 
         if real_path not in pre_tx_bytes:
             pre_tx_bytes[real_path] = real_path.read_bytes() if real_path.exists() and real_path.is_file() else None

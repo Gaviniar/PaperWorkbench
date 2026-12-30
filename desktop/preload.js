@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer, webFrame } = require('electron')
 
 contextBridge.exposeInMainWorld('paperDesktop', {
   isDesktop: true,
+  drafts: (root, value) => ipcRenderer.sendSync('pw:drafts', root, value),
   platform: process.platform,
   openFolderDialog: () => ipcRenderer.invoke('pw:open-folder-dialog'),
   openFileDialog: (title) => ipcRenderer.invoke('pw:open-file-dialog', title),
@@ -9,7 +10,7 @@ contextBridge.exposeInMainWorld('paperDesktop', {
   openExternalUrl: (url) => ipcRenderer.invoke('pw:open-external-url', url),
   getAppVersion: () => ipcRenderer.invoke('pw:get-app-version'),
   relaunchApp: () => ipcRenderer.invoke('pw:relaunch-app'),
-  launchInstaller: (installerPath) => ipcRenderer.invoke('pw:launch-installer', installerPath),
+  launchInstaller: (receipt) => ipcRenderer.invoke('pw:launch-installer', receipt),
   getRecentProjects: () => ipcRenderer.invoke('pw:get-recent-projects'),
   addRecentProject: (dirPath) => ipcRenderer.invoke('pw:add-recent-project', dirPath),
   removeRecentProject: (dirPath) => ipcRenderer.invoke('pw:remove-recent-project', dirPath),

@@ -22,7 +22,7 @@
 
 普通用户无需安装 Python、uv、Node.js 或 Git：
 
-1. 前往本仓库 [GitHub Releases](https://github.com/Gaviniar/PaperWorkbench/releases) 页面，下载最新版本的 **`PaperWorkbench-Setup-0.0.1.exe`**（可选同时下载 `SHA256SUMS.txt` 核验文件完整性）。
+1. 前往本仓库 [GitHub Releases](https://github.com/Gaviniar/PaperWorkbench/releases) 页面，下载最新版本的 **`PaperWorkbench-Setup-0.0.2.exe`**（可选同时下载 `SHA256SUMS.txt` 核验文件完整性）。
 2. 双击运行安装向导，选择安装目录并创建桌面快捷方式，完成后直接启动 **Paper Workbench** 即可使用内置演示论文体验完整功能。
 
 ### 前置依赖：本地 LaTeX 编译环境
@@ -31,24 +31,34 @@ Paper Workbench 依赖本机已安装的 LaTeX 发行版完成 PDF 编译与 Syn
 
 - **Windows**：推荐安装 [TeX Live](https://www.tug.org/texlive/) 或 [MiKTeX](https://miktex.org/)，并确保 `latexmk`、`pdflatex`（或 `xelatex`）与 `synctex` 位于系统 `PATH` 中（也可在应用内「设置 → LaTeX 工具链」指定路径）。
 - **可选能力**：
-  - 如需使用同步译文，可在「设置 → 同步翻译与隐私」中配置 DeepSeek / 自定义 OpenAI-Compatible API Key 或本地 Ollama；
+  - 如需使用同步译文，可在「设置 → 同步翻译与隐私」中配置 DeepL API Free、DeepL API Pro、DeepSeek、自定义 OpenAI-Compatible API Key 或本地 Ollama；
   - 如需使用内嵌 Agent 改稿，可在「设置 → Providers」中配置本机 `codex` / `agy` CLI 或自定义 API。
+
+## 阅读和翻译
+
+- 将指针放在 PDF 阅读区，按住 Ctrl 滚动鼠标滚轮即可缩放。普通滚轮用于翻页。缩放范围为 55% 至 240%，松开后自动高清重绘。
+- 在「设置 → 同步翻译与隐私」选择与账户匹配的 DeepL API Free 或 Pro，填写 [DeepL API 密钥](https://developers.deepl.com/docs/getting-started/auth) 或设置环境变量 DEEPL_AUTH_KEY。先保存，再测试连接。测试会发送一句示例。切换服务或地址时请重新确认密钥。
+- 在通用设置选择中文、英文或日文。DeepL 自动识别源语言，通过 [XML 标记](https://developers.deepl.com/docs/translate/translating-xml) 保护公式、引用与手动术语。每批最多合并 50 段，超长单段需拆分。仅支持官方 [v2 文本翻译接口](https://developers.deepl.com/api-reference/translate/request-translation)。
+- 自动发现的词条作为候选，不会让已显示的译文消失。手动修改术语后，受影响的段落会保留上次成功译文，点击提示可更新。旧版本未锁定且无备注的术语按候选处理。切换模型或目标语言时使用独立缓存。
+- 首次打开工程（包括可写演示副本）请先检查内容，再决定是否信任并编译。自动翻译可以单独关闭。源码编辑要求有效的 UTF-8，支持 BOM。遇到其他编码请先备份，再用外部编辑器转换。
+- 本版本 Windows 安装程序未签名。请从本仓库的 Release 下载，用 PowerShell 的 Get-FileHash 核对 SHA-256。摘要可以验证文件一致性，无法独立确认发布者身份。升级前请先保存正在编辑的文件。
 
 ## 开发者源码运行与打包
 
-如需从源码开发、运行测试或自行构建 Windows 安装包，请确保已安装 **Python 3.10+（推荐 `uv`）** 与 **Node.js 20+**：
+如需从源码开发、运行测试或自行构建 Windows 安装包，请确保已安装 **Python 3.10+（推荐 `uv`）** 与 **Node.js 22.18.0**（本次验证版本），完整回归另需 Chrome 和含 latexmk、BibTeX、SyncTeX 的 TeX Live：
 
 ```powershell
 # 1. 安装后端依赖
 cd backend
-uv sync --extra dev
+uv sync --frozen --extra dev --extra build
 
 # 2. 安装前端与桌面端依赖并构建前端
 cd ..\frontend
-npm install
+npm ci
 npm run build
 cd ..\desktop
-npm install
+npm ci
+node node_modules/electron/install.js
 
 # 3. 启动桌面客户端（开发热更新可追加 -Dev）
 cd ..
@@ -60,3 +70,9 @@ cd ..
 # 5. 一键打包 Windows 独立安装程序（输出至 release/PaperWorkbench-Setup-<version>.exe）
 .\backend\.venv\Scripts\python.exe .\scripts\build_windows_installer.py
 ```
+
+## 连接外部 IDE
+
+桌面客户端启动本机 HTTP 后端。外部 IDE 使用独立的 stdio 桥接进程，需安装源码版后端依赖。将 IDE 的工作目录设为仓库的 backend，命令设为该目录下的 .venv\Scripts\python.exe，参数为 -m app.mcp_server。默认连接 http://127.0.0.1:8765。使用不同端口时，为桥接进程设置 PAPER_WORKBENCH_URL，与正在运行的后端地址保持一致。开发模式可用 .\start-desktop.ps1 -Dev -Port 8766 同时配置后端和 Vite。
+
+参见 [隐私与安全说明](SECURITY.md)、[第三方组件](THIRD_PARTY.md) 和 [回归矩阵](REGRESSION.md)。

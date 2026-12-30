@@ -18,7 +18,6 @@ from typing import Any, Dict, List, Optional, Set
 
 from app.config import (
     DEFAULT_DEMO_DIR,
-    USER_WRITABLE_DEMO_DIR,
     WORKBENCH_DIR_NAME,
     ProjectConfig,
     get_writable_demo_dir,
@@ -125,13 +124,6 @@ class ProjectManager:
 
     def is_workspace_trusted(self, root_dir: Optional[Path] = None) -> bool:
         target = (root_dir or (self.config.root_dir if self.config else get_writable_demo_dir())).resolve()
-        # Built-in bundled demo paper (source or writable packaged copy) is always trusted
-        norm_target = self._norm_project_key(target)
-        if norm_target in (
-            self._norm_project_key(DEFAULT_DEMO_DIR),
-            self._norm_project_key(USER_WRITABLE_DEMO_DIR),
-        ):
-            return True
         return self.projects_registry.is_workspace_trusted(target)
 
     def set_workspace_trusted(self, trusted: bool) -> ProjectInfoResponse:
@@ -254,10 +246,12 @@ class ProjectManager:
         p = self.safe_resolve_file(rel_file)
         if not p.exists():
             raise FileNotFoundError(f"File not found: {rel_file}")
-        return p.read_text(encoding="utf-8", errors="ignore")
+        return p.read_text(encoding="utf-8")
 
     def write_source_file(self, rel_file: str, content: str) -> None:
         p = self.safe_resolve_file(rel_file)
+        if p.exists():
+            p.read_bytes().decode("utf-8")
         self.mark_internal_write()
         atomic_write_text(p, content)
         self.doc_revision += 1
@@ -279,11 +273,13 @@ class ProjectManager:
     def read_summary(self) -> str:
         cfg = self.ensure_open()
         if cfg.summary_path.exists():
-            return cfg.summary_path.read_text(encoding="utf-8", errors="ignore")
+            return cfg.summary_path.read_text(encoding="utf-8")
         return ""
 
     def write_summary(self, content: str) -> None:
         cfg = self.ensure_open()
+        if cfg.summary_path.exists():
+            self.read_summary()
         atomic_write_text(cfg.summary_path, content)
 
     def list_tex_candidates(self) -> List[Dict[str, Any]]:

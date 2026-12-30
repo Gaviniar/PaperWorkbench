@@ -129,6 +129,10 @@ class WorkbenchDB:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
             # Non-destructive migrations for existing project databases
+            if "candidate" not in {r[1] for r in conn.execute("PRAGMA table_info(glossary)")}:
+                conn.execute("ALTER TABLE glossary ADD COLUMN candidate INTEGER NOT NULL DEFAULT 0")
+                # Older automatic terms had no origin flag and were never locked.
+                conn.execute("UPDATE glossary SET candidate=1 WHERE locked=0 AND note=''")
             turn_cols = {r[1] for r in conn.execute("PRAGMA table_info(agent_turns)").fetchall()}
             if "backup_files_json" not in turn_cols:
                 conn.execute("ALTER TABLE agent_turns ADD COLUMN backup_files_json TEXT NOT NULL DEFAULT '{}'")
@@ -153,7 +157,7 @@ class WorkbenchDB:
     def list_glossary(self) -> List[Dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT id, source_term, target_term, locked, note, updated_at FROM glossary ORDER BY locked DESC, source_term ASC"
+                "SELECT id, source_term, target_term, locked, candidate, note, updated_at FROM glossary ORDER BY locked DESC, source_term ASC"
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -172,18 +176,18 @@ class WorkbenchDB:
             return False
         with self.connect() as conn:
             existing = conn.execute(
-                "SELECT id, target_term, locked FROM glossary WHERE source_term = ? COLLATE NOCASE",
+                "SELECT id, target_term, locked, candidate FROM glossary WHERE source_term = ? COLLATE NOCASE",
                 (source_term,),
             ).fetchone()
             if existing:
-                if respect_lock and existing["locked"]:
+                if respect_lock:
                     return False
-                if existing["target_term"] == target_term and int(existing["locked"]) == int(locked) and not note:
+                if existing["target_term"] == target_term and int(existing["locked"]) == int(locked) and not note and not existing["candidate"]:
                     return False
                 conn.execute(
                     """
                     UPDATE glossary
-                    SET target_term = ?, locked = ?, note = CASE WHEN ? != '' THEN ? ELSE note END,
+                    SET target_term = ?, candidate = 0, locked = ?, note = CASE WHEN ? != '' THEN ? ELSE note END,
                         updated_at = CURRENT_TIMESTAMP
                     WHERE id = ?
                     """,
@@ -191,8 +195,8 @@ class WorkbenchDB:
                 )
                 return True
             conn.execute(
-                "INSERT INTO glossary(source_term, target_term, locked, note) VALUES (?, ?, ?, ?)",
-                (source_term, target_term, int(locked), note),
+                "INSERT INTO glossary(source_term, target_term, locked, note, candidate) VALUES (?, ?, ?, ?, ?)",
+                (source_term, target_term, int(locked), note, int(respect_lock and not locked)),
             )
             return True
 
@@ -239,12 +243,29 @@ class WorkbenchDB:
             return {}
         unique_keys = list(dict.fromkeys(cache_keys))
         with self.connect() as conn:
-            placeholders = ",".join("?" for _ in unique_keys)
-            rows = conn.execute(
-                f"SELECT * FROM translation_cache WHERE cache_key IN ({placeholders})",
-                unique_keys,
-            ).fetchall()
-            return {r["cache_key"]: dict(r) for r in rows}
+            rows = {}
+            for offset in range(0, len(unique_keys), 800):
+                chunk = unique_keys[offset:offset + 800]
+                placeholders = ",".join("?" for _ in chunk)
+                for row in conn.execute(f"SELECT * FROM translation_cache WHERE cache_key IN ({placeholders})", chunk):
+                    rows[row["cache_key"]] = dict(row)
+            return rows
+
+    def previous_translations(self, hashes: Sequence[str], model: str) -> Dict[str, Dict[str, Any]]:
+        """Display-only fallback. A result with a different glossary must never satisfy a cache hit."""
+        rows = {}
+        if hashes:
+            with self.connect() as conn:
+                for offset in range(0, len(hashes), 800):
+                    chunk = hashes[offset:offset + 800]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for row in conn.execute(
+                        f"SELECT * FROM translation_cache WHERE skeleton_hash IN ({placeholders}) "
+                        "AND model_id=? AND integrity_ok=1 ORDER BY updated_at DESC, rowid DESC",
+                        [*chunk, model],
+                    ):
+                        rows.setdefault(row["skeleton_hash"], dict(row))
+        return rows
 
     def put_translation(
         self,

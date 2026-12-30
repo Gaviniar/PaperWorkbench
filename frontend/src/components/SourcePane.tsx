@@ -11,6 +11,7 @@ export interface SourceDraftEntry {
   workspaceId: string
   content: string
   baseContent: string
+  readonly?: boolean
   baseSha256: string
   loaded: boolean
   editVersion: number
@@ -172,6 +173,7 @@ export function SourcePane({
             ...prev,
             [file]: {
               workspaceId, projectRoot,
+              readonly: res.readonly,
               content: res.content,
               baseContent: res.content,
               baseSha256: res.sha256,
@@ -216,7 +218,7 @@ export function SourcePane({
   const isLoaded = Boolean(
     currentEntry?.loaded && currentEntry.workspaceId === workspaceId && currentEntry.projectRoot === projectRoot,
   )
-  const editorReadOnly = lockedReadOnly || loadingFile || !isLoaded
+  const editorReadOnly = Boolean(currentEntry?.readonly) || lockedReadOnly || loadingFile || !isLoaded
   const editorReadOnlyRef = useRef(editorReadOnly)
   editorReadOnlyRef.current = editorReadOnly
   const content = isLoaded ? currentEntry!.content : ''
@@ -368,6 +370,7 @@ export function SourcePane({
           )}
         </div>
         <div className="flex items-center gap-2 shrink-0">
+          {currentEntry?.readonly && <span className="text-xs text-amber-600">非 UTF-8，只读预览可能有乱码。请先备份并转换编码。</span>}
           {statusMsg && <span className="text-xs text-[var(--pw-text-muted)]">{statusMsg}</span>}
           <button
             type="button"

@@ -604,9 +604,10 @@ async def test_inv10_locked_glossary_change_mid_flight_does_not_poison_new_cache
     new_key = compute_content_cache_key(blk.skeleton_hash, new_matched, "deepseek-chat")
     assert pm.db.get_translation(new_key) is None
 
-    # Next build_block_views() MUST report 'pending' so it re-translates with "稀疏自注意力"!
+    # Preserve the last good text for reading but require an explicit refresh.
     views = translator.build_block_views([blk])
-    assert views[0].translation_status == "pending"
+    assert views[0].translation_status == "stale"
+    assert views[0].translated_text and views[0].cache_key == new_key
 
 
 # ---------------------------------------------------------------------------

@@ -50,7 +50,7 @@ export interface DocumentBlockView {
   source_segments?: RenderedSegment[]
   translated_text?: string | null
   translated_segments: RenderedSegment[]
-  translation_status: 'cached' | 'pending' | 'skipped' | 'warning' | 'error'
+  translation_status: 'cached' | 'stale' | 'pending' | 'skipped' | 'warning' | 'error'
   integrity_ok: boolean
   integrity_warnings: string[]
 }
@@ -323,7 +323,7 @@ export interface ProviderSettings {
 }
 
 export interface GlobalTranslationSettings {
-  provider: 'deepseek' | 'ollama' | 'custom'
+  provider: 'deepseek' | 'deepl' | 'ollama' | 'custom'
   base_url: string
   api_key: string
   api_key_env: string
@@ -367,6 +367,7 @@ export interface UpdateSettings {
 }
 
 export interface UpdateAssetInfo {
+  digest?: string
   name: string
   size: number
   download_url: string
@@ -401,6 +402,7 @@ export interface UpdateCheckResponse {
 }
 
 export interface UpdateInstallerDownloadResponse {
+  github_repo?: string
   ok: boolean
   verified: boolean
   current_version: string
@@ -584,6 +586,7 @@ export interface RecentProjectItem {
 
 export interface PaperDesktopAPI {
   isDesktop: boolean
+  drafts?: (root: string, value?: string) => string | boolean | null
   platform: string
   openFolderDialog: () => Promise<string | null>
   openFileDialog?: (title?: string) => Promise<string | null>
@@ -591,7 +594,7 @@ export interface PaperDesktopAPI {
   openExternalUrl?: (url: string) => Promise<boolean>
   getAppVersion?: () => Promise<string>
   relaunchApp?: () => Promise<boolean>
-  launchInstaller?: (installerPath: string) => Promise<{ ok: boolean; error?: string }>
+  launchInstaller?: (receipt: UpdateInstallerDownloadResponse) => Promise<{ ok: boolean; error?: string }>
   getRecentProjects: () => Promise<RecentProjectItem[]>
   addRecentProject: (dirPath: string) => Promise<RecentProjectItem[]>
   removeRecentProject: (dirPath: string) => Promise<RecentProjectItem[]>

@@ -1330,7 +1330,7 @@ class AgentOrchestrator:
                     if staging_dir != target and staging_dir not in target.parents:
                         raise ValueError(f"Path escapes staging workspace: {rel}")
                     current_staged = (
-                        target.read_text(encoding="utf-8", errors="ignore") if target.exists() else None
+                        target.read_text(encoding="utf-8") if target.exists() else None
                     )
                     if current_staged != content:
                         overrides_changed_staging = True
@@ -1799,7 +1799,7 @@ class AgentOrchestrator:
                 if not target.exists():
                     apply_errors.append(f"File not found for search/replace: {rel}")
                     continue
-                cur_text = target.read_text(encoding="utf-8", errors="ignore")
+                cur_text = target.read_text(encoding="utf-8")
                 count = cur_text.count(item.search)
                 if count == 0:
                     apply_errors.append(f"Search snippet not found verbatim in {rel}")

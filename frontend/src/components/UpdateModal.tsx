@@ -18,6 +18,7 @@ import type {
 } from '../types'
 
 interface UpdateModalProps {
+  confirmDrafts: () => boolean
   open: boolean
   info: UpdateCheckResponse | null
   applying: boolean
@@ -51,6 +52,7 @@ function formatDate(iso?: string): string {
 }
 
 export function UpdateModal({
+  confirmDrafts,
   open,
   info,
   applying,
@@ -68,18 +70,23 @@ export function UpdateModal({
   const publishedDate = formatDate(info.published_at)
   const busy = applying || downloadingInstaller
   const gitUpdateSucceeded = Boolean(applyResult?.ok && applyResult.needs_restart)
-  const installerReady = Boolean(installerResult?.ok && installerResult.verified && installerResult.installer_path)
+  const installerReady = Boolean(installerResult?.ok && installerResult.verified && installerResult.installer_path &&
+    installerResult.github_repo === info.github_repo && installerResult.tag_name === info.tag_name &&
+    installerResult.latest_version === info.latest_version && installerResult.file_name === info.recommended_asset?.name &&
+    info.recommended_asset?.digest === 'sha256:' + installerResult.sha256)
 
   const handleRelaunch = () => {
-    if (window.paperDesktop?.relaunchApp) {
+    if (confirmDrafts() && window.paperDesktop?.relaunchApp) {
       window.paperDesktop.relaunchApp().catch(() => {})
     }
   }
 
   const handleLaunchInstaller = () => {
-    if (!installerResult?.installer_path) return
+    if (!installerReady || !installerResult?.installer_path || !confirmDrafts()) return
     if (window.paperDesktop?.launchInstaller) {
-      window.paperDesktop.launchInstaller(installerResult.installer_path).catch(() => {})
+      window.paperDesktop.launchInstaller(installerResult).then(result => {
+        if (!result.ok) window.alert(result.error || '启动安装程序失败，请重新下载。')
+      }).catch(() => window.alert('请重新检查更新并下载安装包。'))
     } else if (window.paperDesktop?.showItemInFolder) {
       window.paperDesktop.showItemInFolder(installerResult.installer_path).catch(() => {})
     }

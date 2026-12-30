@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import base64
 import hashlib
 import json
@@ -293,6 +294,7 @@ async def health() -> Dict[str, Any]:
 
 @app.get("/api/updates/check")
 async def api_check_updates() -> Dict[str, Any]:
+    _installer_receipt.clear()
     upd = settings_store.settings.updates
     res = await check_for_updates(github_repo=normalize_github_repo(upd.github_repo))
     res["auto_check_on_startup"] = bool(upd.auto_check_on_startup)
@@ -311,11 +313,29 @@ async def api_apply_update(payload: Dict[str, Any] | None = None) -> Dict[str, A
 
 
 @app.post("/api/updates/download-installer")
-async def api_download_installer() -> Dict[str, Any]:
+async def api_download_installer(payload: Dict[str, Any]) -> Dict[str, Any]:
     upd = settings_store.settings.updates
-    return await download_and_verify_installer(
+    result = await download_and_verify_installer(
+        expected=payload,
         github_repo=normalize_github_repo(upd.github_repo),
     )
+    if result.get("verified"):
+        _installer_receipt.clear()
+        _installer_receipt.update(result)
+    return result
+
+
+_installer_receipt: Dict[str, Any] = {}
+
+
+@app.post("/api/updates/verify-launch")
+async def verify_launch(payload: Dict[str, Any]) -> Dict[str, bool]:
+    if not _installer_receipt or _installer_receipt != payload or (
+        payload.get("github_repo") != normalize_github_repo(settings_store.settings.updates.github_repo)
+    ):
+        raise HTTPException(409, "更新目标已变更，请重新下载安装包。")
+    _installer_receipt.clear()
+    return {"ok": True}
 
 
 @app.post("/api/updates/skip")
@@ -359,7 +379,10 @@ async def get_settings() -> Dict[str, Any]:
 
 @app.put("/api/settings")
 async def update_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
-    settings_store.update(payload)
+    try:
+        settings_store.update(payload)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, "设置无效或无法安全保存，请检查翻译地址、用户凭据与设置文件。") from exc
     if "providers" in payload or "translation" in payload:
         # Invalidate cached provider probes so updated binary/API settings take effect immediately
         for adapter in provider_registry._adapters.values():
@@ -571,7 +594,12 @@ async def get_project_asset(file: str = Query(...)) -> FileResponse:
 async def test_translation() -> Dict[str, Any]:
     project_manager.ensure_open()
     assert project_manager.translator is not None
-    return await project_manager.translator.test_connection()
+    started = time.monotonic()
+    result = await project_manager.translator.test_connection()
+    result["latency_ms"] = round((time.monotonic() - started) * 1000)
+    if not result.get("ok"):
+        result["error"] = result.get("message", "连接失败")
+    return result
 
 
 @app.post("/api/translation/clear-cache")
@@ -656,6 +684,7 @@ def _verify_request_project_root(session: WorkspaceSession, requested_root: Opti
 
 @app.get("/api/files/read")
 async def read_file(
+    preview_invalid: bool = Query(default=False),
     file: str = Query(...),
     project_root: Optional[str] = Query(default=None),
     workspace_id: Optional[str] = Query(default=None),
@@ -673,8 +702,16 @@ async def read_file(
     # Single atomic byte snapshot: decode content AND compute SHA-256 from the exact same bytes!
     raw_bytes = target.read_bytes()
     digest = hashlib.sha256(raw_bytes).hexdigest()
-    content = raw_bytes.decode("utf-8", errors="ignore")
+    readonly = False
+    try:
+        content = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        if not preview_invalid:
+            raise HTTPException(422, "该文件不是有效的 UTF-8，已禁止编辑。请备份原件后在外部编辑器中转换编码。") from exc
+        readonly = True
+        content = raw_bytes.decode("utf-8", errors="replace")
     return {
+        "readonly": readonly,
         "file": file,
         "content": content,
         "sha256": digest,
@@ -699,6 +736,7 @@ async def save_file(req: FileSaveRequest) -> Dict[str, Any]:
         if cfg.root_dir != target and cfg.root_dir not in target.parents:
             raise HTTPException(status_code=400, detail=f"Path escapes project root: {req.file}")
 
+        original = None
         if not req.force:
             expected = (req.expected_sha256 or "").strip()
             if target.exists():
@@ -709,7 +747,8 @@ async def save_file(req: FileSaveRequest) -> Dict[str, Any]:
                         status_code=409,
                         detail=f"保存被拒绝：已有文件 {req.file} 必须提供有效的基线哈希 expected_sha256，防止未加载完成盲写覆盖。",
                     )
-                cur_hash = sha256_file(target)
+                original = target.read_bytes()
+                cur_hash = hashlib.sha256(original).hexdigest()
                 if cur_hash != expected:
                     raise HTTPException(
                         status_code=409,
@@ -727,8 +766,18 @@ async def save_file(req: FileSaveRequest) -> Dict[str, Any]:
                         detail=f"目标文件 {req.file} 不存在且未设置 allow_create=True，已阻止隐式新建。",
                     )
 
+        content = req.content
+        if target.is_file():
+            if original is None:
+                original = target.read_bytes()
+            try:
+                original.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise HTTPException(422, "文件不是有效的 UTF-8，已阻止覆盖。") from exc
+            if original.startswith(b"\xef\xbb\xbf") and not content.startswith("\ufeff"):
+                content = "\ufeff" + content
         project_manager.mark_internal_write()
-        atomic_write_text(target, req.content)
+        atomic_write_text(target, content)
         new_sha = sha256_file(target) if target.exists() else ""
         project_manager.bump_revision()
         project_manager.refresh_structure()
@@ -750,12 +799,18 @@ async def save_file(req: FileSaveRequest) -> Dict[str, Any]:
 
 @app.get("/api/summary")
 async def get_summary() -> Dict[str, str]:
-    return {"content": project_manager.read_summary()}
+    try:
+        return {"content": project_manager.read_summary()}
+    except UnicodeDecodeError as exc:
+        raise HTTPException(422, "摘要不是有效的 UTF-8 文件。") from exc
 
 
 @app.put("/api/summary")
 async def update_summary(payload: Dict[str, str]) -> Dict[str, Any]:
-    project_manager.write_summary(payload.get("content", ""))
+    try:
+        project_manager.write_summary(payload.get("content", ""))
+    except UnicodeDecodeError as exc:
+        raise HTTPException(422, "摘要不是有效的 UTF-8 文件，已阻止覆盖。") from exc
     return {"ok": True}
 
 
@@ -1155,7 +1210,7 @@ async def translate_viewport(req: TranslateViewportRequest) -> Dict[str, Any]:
     async def _on_done(view: DocumentBlockView) -> None:
         if not project_manager.is_session_current(session):
             return
-        await ws_hub.broadcast("translation_block_done", view.model_dump())
+        await ws_hub.broadcast("translation_block_done", {**view.model_dump(), "workspace_id": session.workspace_id})
 
     try:
         batch_config = translator.freeze_batch_config(workspace_trusted=workspace_trusted)
@@ -1164,7 +1219,9 @@ async def translate_viewport(req: TranslateViewportRequest) -> Dict[str, Any]:
             req.block_ids,
             force=req.force,
             on_block_done=_on_done,
-            should_continue=lambda: project_manager.is_session_current(session),
+            should_continue=lambda: project_manager.is_session_current(session) and (
+                not workspace_trusted or project_manager.is_workspace_trusted(session.config.root_dir)
+            ),
             batch_config=batch_config,
         )
     except PermissionError as exc:
@@ -1193,7 +1250,7 @@ async def upsert_glossary(req: GlossaryTermUpsert) -> GlossaryUpdateResponse:
         note=req.note,
         respect_lock=False,
     )
-    invalidated = project_manager.db.invalidate_cache_by_term(req.source_term) if changed else 0
+    invalidated = len(project_manager.db.find_cache_keys_by_term(req.source_term)) if changed else 0
     affected = project_manager.find_blocks_matching_term(req.source_term) if changed else []
     return GlossaryUpdateResponse(
         updated=changed,
@@ -1206,7 +1263,7 @@ async def upsert_glossary(req: GlossaryTermUpsert) -> GlossaryUpdateResponse:
 async def delete_glossary(source_term: str) -> Dict[str, Any]:
     project_manager.ensure_open()
     assert project_manager.db is not None
-    invalidated = project_manager.db.invalidate_cache_by_term(source_term)
+    invalidated = len(project_manager.db.find_cache_keys_by_term(source_term))
     deleted = project_manager.db.delete_glossary_term(source_term)
     affected = project_manager.find_blocks_matching_term(source_term)
     return {

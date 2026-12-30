@@ -1,3 +1,4 @@
+import packageInfo from '../../package.json'
 import { useEffect, useState } from 'react'
 import {
   Bell,
@@ -50,6 +51,7 @@ export type SettingsTab =
   | 'shortcuts'
 
 interface SettingsModalProps {
+  onCacheCleared: () => Promise<void>
   open: boolean
   initialTab?: SettingsTab
   settings: GlobalSettings | null
@@ -183,6 +185,7 @@ function QuotaProgressBar({ label, percent, resetsAt }: { label: string; percent
 }
 
 export function SettingsModal({
+  onCacheCleared,
   open,
   initialTab = 'general',
   settings,
@@ -349,6 +352,7 @@ export function SettingsModal({
       if (tab === 'latex') {
         loadToolchain()
       }
+      return true
     } catch (err) {
       onToast(`保存设置失败: ${err}`)
     } finally {
@@ -395,9 +399,7 @@ export function SettingsModal({
   }
 
   const handleTestTranslation = async () => {
-    if (dirty) {
-      await handleSave()
-    }
+    if (dirty && !(await handleSave())) return
     setTestingTrans(true)
     setTransTestResult('')
     try {
@@ -415,9 +417,11 @@ export function SettingsModal({
   }
 
   const handleClearTransCache = async () => {
+    if (!window.confirm('清空后需要重新翻译。已开启自动翻译时可能发生新的 API 费用。确定清空吗？')) return
     setClearingCache(true)
     try {
       const res = await api.clearTranslationCache()
+      await onCacheCleared()
       onToast(`已清空当前论文的 ${res.deleted_entries} 条翻译缓存`)
     } catch (err) {
       onToast(`清空缓存失败: ${err}`)
@@ -638,7 +642,7 @@ export function SettingsModal({
                       <div className="font-medium flex items-center gap-2">
                         <span>版本与自动更新</span>
                         <span className="px-2 py-0.5 rounded-full border border-[var(--pw-border)] bg-[var(--pw-bg-subtle)] font-mono text-xs text-[var(--pw-text-secondary)]">
-                          v{updateInfo?.current_version || '0.0.1'}
+                          v{updateInfo?.current_version || packageInfo.version}
                         </span>
                       </div>
                       <div className="text-[12.5px] text-[var(--pw-text-muted)] mt-0.5">
@@ -1221,28 +1225,48 @@ export function SettingsModal({
                   <div className="flex items-center justify-between">
                     <span className="font-medium">翻译后端</span>
                     <SelectMenu
-                      value={draft.translation.provider}
+                      value={draft.translation.provider === 'deepl'
+                        ? draft.translation.base_url.includes('api-free.') ? 'deepl-free' : 'deepl-pro'
+                        : draft.translation.provider}
                       options={[
                         { value: 'deepseek', label: 'DeepSeek API', description: '高性价比学术翻译（推荐）' },
+                        { value: 'deepl-free', label: 'DeepL API Free', description: '官方免费版 API · 需要独立密钥' },
+                        { value: 'deepl-pro', label: 'DeepL API Pro', description: '官方付费版 API · 按字符计费' },
                         { value: 'ollama', label: 'Ollama 本地模型', description: '离线零数据出境（无需 API Key）' },
                         { value: 'custom', label: '自定义 OpenAI-Compatible', description: '任意兼容 /v1/chat/completions 端点' },
                       ]}
                       onChange={(v) => {
+                        const selected = draft.translation.provider === 'deepl'
+                          ? draft.translation.base_url.includes('api-free.') ? 'deepl-free' : 'deepl-pro'
+                          : draft.translation.provider
+                        if (v === selected) return
+                        setTransKeyInput('')
+                        setTransKeyCleared(false)
+                        if (v === 'deepl-free' || v === 'deepl-pro') {
+                          updateSection('translation', {
+                            provider: 'deepl', model: 'DeepL', api_key_env: 'DEEPL_AUTH_KEY',
+                            base_url: v === 'deepl-free' ? 'https://api-free.deepl.com' : 'https://api.deepl.com',
+                            has_stored_api_key: false, has_env_api_key: false,
+                          })
+                          return
+                        }
                         const prov = v as 'deepseek' | 'ollama' | 'custom'
                         if (prov === 'deepseek') {
                           updateSection('translation', {
                             provider: prov,
                             base_url: 'https://api.deepseek.com',
-                            model: 'deepseek-chat',
+                            has_stored_api_key: false, has_env_api_key: false,
+                            model: 'deepseek-chat', api_key_env: 'DEEPSEEK_API_KEY',
                           })
                         } else if (prov === 'ollama') {
                           updateSection('translation', {
                             provider: prov,
                             base_url: 'http://127.0.0.1:11434',
-                            model: 'qwen2.5:14b',
+                            model: 'qwen2.5:14b', api_key_env: '',
                           })
                         } else {
-                          updateSection('translation', { provider: prov })
+                          updateSection('translation', { provider: prov, api_key_env: '', base_url: '',
+                            model: '', has_stored_api_key: false, has_env_api_key: false })
                         }
                       }}
                     />
@@ -1255,12 +1279,19 @@ export function SettingsModal({
                       </label>
                       <input
                         type="text"
+                        readOnly={draft.translation.provider === 'deepl'}
                         value={draft.translation.base_url}
                         onChange={(e) => updateSection('translation', { base_url: e.target.value })}
                         className="flex-1 px-2.5 py-1.5 rounded-lg border border-[var(--pw-border)] bg-[var(--pw-bg-app)] font-mono text-[12.5px] focus:outline-none focus:ring-1 focus:ring-[var(--pw-ring)]"
                       />
                     </div>
 
+                    {draft.translation.provider !== 'ollama' && (
+                      <p className="text-xs text-[var(--pw-text-muted)]">
+                        切换服务需要重新配置密钥。
+                        {draft.translation.provider === 'deepl' && ' DeepL 自动识别源语言，保护公式、引用与手动术语。连接测试会翻译一句示例。'}
+                      </p>
+                    )}
                     {draft.translation.provider !== 'ollama' && (
                       <div className="flex items-center gap-2">
                         <label className="w-28 text-[12.5px] text-[var(--pw-text-secondary)] shrink-0">
@@ -1276,7 +1307,7 @@ export function SettingsModal({
                           }}
                           placeholder={
                             draft.translation.has_stored_api_key && !transKeyCleared
-                              ? `已安全保存 (${draft.translation.api_key_masked})，留空保持不变`
+                              ? `本次已配置 (${draft.translation.api_key_masked})，留空保持不变`
                               : draft.translation.has_env_api_key
                                 ? `已检测到环境变量 ${draft.translation.api_key_env}（可在此覆盖）`
                                 : `请输入 API Key 或设置环境变量 ${draft.translation.api_key_env}`
@@ -1305,6 +1336,7 @@ export function SettingsModal({
                       </label>
                       <input
                         type="text"
+                        readOnly={draft.translation.provider === 'deepl'}
                         value={draft.translation.model}
                         onChange={(e) => updateSection('translation', { model: e.target.value })}
                         className="flex-1 px-2.5 py-1.5 rounded-lg border border-[var(--pw-border)] bg-[var(--pw-bg-app)] font-mono text-[12.5px] focus:outline-none focus:ring-1 focus:ring-[var(--pw-ring)]"

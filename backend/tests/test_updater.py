@@ -220,7 +220,7 @@ def test_updates_rest_endpoints_check_and_skip(monkeypatch):
     with TestClient(app) as client:
         r_health = client.get("/api/health")
         assert r_health.status_code == 200
-        assert r_health.json()["version"] == "0.0.1"
+        assert r_health.json()["version"] == (Path(__file__).resolve().parents[2] / "VERSION").read_text().strip()
 
         r_check = client.get("/api/updates/check")
         assert r_check.status_code == 200

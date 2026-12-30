@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 FRONTEND = ROOT / "frontend"
@@ -20,7 +21,7 @@ BIN = FRONTEND / "node_modules/.bin"
 
 def environment(home):
     return dict(os.environ, HOME=str(home), USERPROFILE=str(home), PYTHONUTF8="1",
-                DEEPSEEK_API_KEY="", OPENAI_API_KEY="")
+                DEEPL_AUTH_KEY="", DEEPSEEK_API_KEY="", OPENAI_API_KEY="")
 
 
 def copy_backend(dest):
@@ -46,11 +47,12 @@ def backend(file):
 
 
 def frontend():
-    with tempfile.TemporaryDirectory(prefix="pw-browser-") as td:
-        work = Path(td)
+    temp = tempfile.TemporaryDirectory(prefix="pw-browser-")
+    try:
+        work = Path(temp.name)
         copy_backend(work)
         env = dict(os.environ, PW_TEST_ROOT=str(work), PW_TEST_PYTHON=str(PYTHON),
-                   OPENAI_API_KEY="", DEEPSEEK_API_KEY="")
+                   OPENAI_API_KEY="", DEEPL_AUTH_KEY="", DEEPSEEK_API_KEY="")
         for name, *args in [
             ("vitest", "run"), ("tsc", "--noEmit"),
             ("vite", "build", "--logLevel", "warn", "--outDir", str(work / "frontend/dist")),
@@ -60,6 +62,16 @@ def frontend():
             print("Running", name, flush=True)
             subprocess.run([str(cmd), *args], cwd=FRONTEND, env=env, check=True, timeout=600)
         return True
+    finally:
+        # Windows can keep a short-lived handle after closing the browser/TeX processes.
+        for attempt in range(10):
+            try:
+                temp.cleanup()
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.5)
 
 
 if __name__ == "__main__":

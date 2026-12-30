@@ -103,8 +103,9 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ tag_name: tag_name || null }),
     }),
-  downloadInstaller: () =>
+  downloadInstaller: ({ github_repo, tag_name, recommended_asset, checksums_asset }: UpdateCheckResponse) =>
     req<UpdateInstallerDownloadResponse>('/api/updates/download-installer', {
+      body: JSON.stringify({ github_repo, tag_name, recommended_asset, checksums_asset }),
       method: 'POST',
     }),
   skipUpdate: (version: string) =>
@@ -213,8 +214,8 @@ export const api = {
       method: 'DELETE',
     }),
   readFile: (file: string, projectRoot: string, owner: string) =>
-    req<{ file: string; content: string; sha256: string; doc_revision: number; workspace_id: string; project_root: string }>(
-      `/api/files/read?${new URLSearchParams({ file, project_root: projectRoot, workspace_id: owner })}`,
+    req<{ file: string; content: string; readonly?: boolean; sha256: string; doc_revision: number; workspace_id: string; project_root: string }>(
+      `/api/files/read?${new URLSearchParams({ file, project_root: projectRoot, workspace_id: owner, preview_invalid: "true" })}`,
     ),
   saveFile: (
     file: string,

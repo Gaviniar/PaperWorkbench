@@ -6,10 +6,11 @@ import type { GlossaryEntry } from '../types'
 interface GlossaryModalProps {
   open: boolean
   onClose: () => void
+  onChanged: () => Promise<void>
   onRetranslateBlocks: (blockIds: string[]) => Promise<void>
 }
 
-export function GlossaryModal({ open, onClose, onRetranslateBlocks }: GlossaryModalProps) {
+export function GlossaryModal({ open, onClose, onChanged, onRetranslateBlocks }: GlossaryModalProps) {
   const [items, setItems] = useState<GlossaryEntry[]>([])
   const [sourceTerm, setSourceTerm] = useState('')
   const [targetTerm, setTargetTerm] = useState('')
@@ -42,26 +43,27 @@ export function GlossaryModal({ open, onClose, onRetranslateBlocks }: GlossaryMo
     setTargetTerm('')
     setAffectedIds(res.affected_block_ids)
     setNotice(
-      `已锁定术语（失效缓存 ${res.invalidated_cache_entries} 条，影响正文 ${res.affected_block_ids.length} 段）。`,
+      `已锁定术语（关联缓存 ${res.invalidated_cache_entries} 条，影响正文 ${res.affected_block_ids.length} 段）。`,
     )
-    await load()
+    await Promise.all([load(), onChanged()])
   }
 
   const toggleLock = async (item: GlossaryEntry) => {
-    await api.upsertGlossary({
+    const res = await api.upsertGlossary({
       source_term: item.source_term,
       target_term: item.target_term,
       locked: !item.locked,
       note: item.note,
     })
-    await load()
+    setAffectedIds(res.affected_block_ids)
+    await Promise.all([load(), onChanged()])
   }
 
   const handleDelete = async (term: string) => {
     const res = await api.deleteGlossary(term)
     setAffectedIds(res.affected_block_ids)
     setNotice(`已删除术语「${term}」（影响 ${res.affected_block_ids.length} 段）。`)
-    await load()
+    await Promise.all([load(), onChanged()])
   }
 
   return (

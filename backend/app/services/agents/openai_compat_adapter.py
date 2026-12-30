@@ -211,7 +211,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         for rel in file_refs[:3]:
             p = (cwd / rel).resolve()
             if p.exists() and p.is_file() and cwd.resolve() in p.parents:
-                content = p.read_text(encoding="utf-8", errors="ignore")
+                content = p.read_text(encoding="utf-8")
                 if len(content) <= 24000:
                     attached_files.append(f"=== FULL FILE {rel} ===\n{content}")
 
@@ -288,7 +288,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                     atomic_write_text(target, replace)
                     applied_count += 1
                     continue
-                old_text = target.read_text(encoding="utf-8", errors="ignore")
+                old_text = target.read_text(encoding="utf-8")
                 if search and search in old_text:
                     new_text = old_text.replace(search, replace, 1)
                     atomic_write_text(target, new_text)

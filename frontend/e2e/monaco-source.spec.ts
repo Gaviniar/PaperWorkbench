@@ -101,9 +101,9 @@ test.describe.serial('Real Chromium + Real Local Monaco Editor E2E Regressions',
 
     serverProc = spawn(
       process.env.PW_TEST_PYTHON || PYTHON_BIN,
-      ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(port)],
+      ['-m', 'uvicorn', 'app.main:app', '--app-dir', BACKEND_DIR, '--host', '127.0.0.1', '--port', String(port)],
       {
-        cwd: BACKEND_DIR,
+        cwd: tmpHome,
         env: {
           ...process.env,
           PW_PORT: String(port),
@@ -274,6 +274,56 @@ test.describe.serial('Real Chromium + Real Local Monaco Editor E2E Regressions',
     expect(pageErrors).toEqual([])
   })
 
+  test('dirty source survives reload with a prompt and unchanged disk baseline', async ({ page }) => {
+    await page.goto(baseUrl)
+    const source = page.getByRole('button', { name: '源码', exact: true })
+    await source.click()
+    const lines = page.locator('.monaco-editor .view-lines')
+    await expect(lines).toContainText('Main Paper Title')
+    await lines.click()
+    await page.keyboard.press('Control+End')
+    await page.keyboard.type('%RECOVER_ME')
+    await expect(page.getByText('草稿未保存')).toBeVisible()
+    let guarded = false
+    page.once('dialog', async dialog => {
+      guarded = dialog.type() === 'beforeunload'
+      await dialog.accept()
+    })
+    await page.reload()
+    expect(guarded).toBeTruthy()
+    await source.click()
+    await expect(lines).toContainText('RECOVER_ME')
+    await expect(page.getByText('草稿未保存')).toBeVisible()
+    expect(fs.readFileSync(path.join(paperDir, 'main.tex'), 'utf8')).toBe(MAIN_TEX)
+  })
+
+  test('PDF zoom retains the point under the mouse, regular wheel still scrolls', async ({ page }) => {
+    await page.setContent('<p>Paper Workbench</p>'.repeat(180))
+    const body = await page.pdf()
+    await page.route('**/api/pdf?*', route => route.fulfill({ body, contentType: 'application/pdf' }))
+    await page.route('**/api/project', async route => {
+      const info = await (await route.fetch()).json()
+      await route.fulfill({ json: { ...info, pdf_ready: true, pdf_version: 2 } })
+    })
+    await page.goto(baseUrl)
+    const pdf = page.getByTestId('pdf-scroll')
+    const first = pdf.locator('[data-page-number="1"]')
+    await expect(first.locator('canvas')).toHaveAttribute('width', /\d+/)
+    const box = (await first.boundingBox())!
+    const x = box.x + box.width * 0.5, y = box.y + box.height * 0.45
+    await page.mouse.move(x, y)
+    await page.keyboard.down('Control')
+    await page.mouse.wheel(0, -190)
+    await page.keyboard.up('Control')
+    await expect.poll(async () => (await first.boundingBox())!.width).toBeGreaterThan(box.width)
+    const after = (await first.boundingBox())!
+    expect(Math.abs(after.y + after.height * 0.45 - y)).toBeLessThan(4)
+    expect(Math.abs(after.x + after.width * 0.5 - x)).toBeLessThan(4)
+    const top = await pdf.evaluate(el => el.scrollTop)
+    await page.mouse.wheel(0, 170)
+    await expect.poll(() => pdf.evaluate(el => el.scrollTop)).toBeGreaterThan(top)
+  })
+
   test('empty verified proposal can be dismissed after reload and a new proposal can start', async ({ page, request }) => {
     const propose = () => request.post(baseUrl + '/api/mcp/propose-edit', {
       data: { summary: 'Edit intro', edits: [{ file: 'sections/intro.tex', search: 'ALPHA', replace: 'UPDATED' }] },
@@ -318,4 +368,81 @@ test.describe.serial('Real Chromium + Real Local Monaco Editor E2E Regressions',
     expect(fs.readFileSync(path.join(paperDir, 'main.tex'), 'utf8')).toBe(MAIN_TEX)
     expect(fs.readFileSync(path.join(other, 'main.tex'), 'utf8')).toBe(MAIN_TEX)
   })
+  test('150 formula paragraphs update incrementally without refetching the whole paper', async ({ page, request }) => {
+    const rows = new Map<string, any>()
+    const calls: string[] = []
+    let emit = (_: unknown) => {}
+    await page.routeWebSocket('**/ws/events', socket => {
+      emit = payload => socket.send(JSON.stringify({ type: 'translation_block_done', payload }))
+    })
+    let blockLoads = 0
+    // Freeze metadata before navigation so reloading cannot cancel the mock's upstream request.
+    const info = await (await request.get(baseUrl + '/api/project')).json()
+    const data = await (await request.get(baseUrl + '/api/settings')).json()
+    data.translation.auto_viewport_lazy_translate = true
+    data.updates.auto_check_on_startup = false
+    await page.route('**/api/project', route => route.fulfill({
+      json: { ...info, trusted_workspace: true, translation_configured: true, pdf_ready: true, pdf_version: 0 },
+    }))
+    await page.route('**/api/settings', route => route.fulfill({ json: data }))
+    await page.route('**/api/blocks', async route => {
+      blockLoads++
+      if (!rows.size) {
+        const base = (await (await route.fetch()).json()).find((b: any) => b.translatable)
+        for (let i = 0; i < 150; i++) {
+          const id = 'para' + i
+          const text = 'Sample ' + i + ' uses a microprocessor with a local buffer to evaluate expressions. '
+          const math = { kind: 'math', value: 'x_{i}^2' }
+          rows.set(id, { ...base, block_id: id, cache_key: id, kind: 'paragraph', skeleton_text: text,
+            translation_status: 'pending', source_segments: [{ kind: 'text', value: text }, math, math] })
+        }
+      }
+      await route.fulfill({ json: [...rows.values()] })
+    })
+    await page.route('**/api/translate/viewport', async route => {
+      const ids = route.request().postDataJSON().block_ids
+      const blocks = []
+      for (const id of ids) {
+        calls.push(id)
+        const row = rows.get(id)
+        await new Promise(resolve => setTimeout(resolve, 90))
+        row.translation_status = 'cached'
+        row.translated_text = '译文 ' + id + ' 使用微处理器。'.repeat(8)
+        row.translated_segments = [{ kind: 'text', value: row.translated_text }, ...row.source_segments.slice(1)]
+        emit(row)
+        blocks.push(row)
+      }
+      await route.fulfill({ json: { blocks, translated_count: blocks.length } })
+    })
+    await page.goto(baseUrl)
+    const first = page.locator('[data-block-id="para0"]')
+    await expect(first).toContainText('译文 para0')
+    const initial = blockLoads
+    const scroll = page.locator('article.pw-paper-prose').locator('..')
+    await scroll.evaluate(el => { el.scrollTop = el.scrollHeight * 0.78 })
+    await expect.poll(() => calls.some(id => Number(id.slice(4)) > 90)).toBeTruthy()
+    const frames = await scroll.evaluate(async el => {
+      const intervals: number[] = []
+      const start = performance.now()
+      let prev = start
+      while (performance.now() - start < 2100) {
+        await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+        const now = performance.now()
+        intervals.push(now - prev)
+        prev = now
+        el.scrollTop += 2
+      }
+      return { samples: intervals.length, over50: intervals.filter(t => t > 50).length, max: Math.round(Math.max(...intervals)) }
+    })
+    console.log('reading frames', frames)
+    await scroll.evaluate(el => { el.scrollTop = 0 })
+    await expect(first).toContainText('译文 para0')
+    await page.waitForTimeout(650)
+    expect(blockLoads).toBe(initial)
+    await page.reload()
+    await expect(first).toContainText('译文 para0')
+    await page.waitForTimeout(650)
+    expect(calls.filter(id => id === 'para0')).toHaveLength(1)
+  })
+
 })

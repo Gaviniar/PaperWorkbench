@@ -28,3 +28,17 @@ Thumbs.db
 *.tmp
 *.tsbuildinfo
 .env
+
+.env.*
+!.env.example
+*.key
+*.pem
+*.pfx
+*.p12
+*.crt
+*.db
+*.db-*
+*.sqlite*
+*.bak
+*.backup
+*.orig

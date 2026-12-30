@@ -338,6 +338,7 @@ describe('Frontend State & Safety Invariants', () => {
 
     render(
       <UpdateModal
+        confirmDrafts={() => true}
         open={true}
         info={{
           ok: true,
@@ -371,4 +372,21 @@ describe('Frontend State & Safety Invariants', () => {
     fireEvent.click(screen.getByRole('button', { name: '跳过此版本' }))
     expect(onSkip).toHaveBeenCalledWith('0.0.2')
   })
+  it('rejects an installer when the digest or version changed', () => {
+    const asset = { name: 'PaperWorkbench-Setup-0.0.2.exe', size: 1, download_url: '', digest: 'sha256:' + 'a'.repeat(64) }
+    const info = { ok: true, current_version: '0.0.1', latest_version: '0.0.2', tag_name: 'v0.0.2',
+      release_name: 'test', release_notes: '', published_at: '', html_url: '', has_update: true,
+      github_repo: 'Gaviniar/PaperWorkbench', update_mode: 'installer' as const, can_auto_apply: false,
+      assets: [asset], recommended_asset: asset }
+    const result = { ...info, verified: true, installer_path: asset.name, file_name: asset.name, sha256: 'a'.repeat(64) }
+    const props = { open: true, info, applying: false, applyResult: null, onClose: vi.fn(),
+      confirmDrafts: () => false, onApplyUpdate: vi.fn(), onSkipVersion: vi.fn(), installerResult: result }
+    const view = render(<UpdateModal {...props} />)
+    expect(screen.getByText(/安装包下载完成且/)).toBeInTheDocument()
+    view.rerender(<UpdateModal {...props} info={{ ...info, recommended_asset: { ...asset, digest: 'sha256:changed' } }} />)
+    expect(screen.queryByText(/安装包下载完成且/)).not.toBeInTheDocument()
+    view.rerender(<UpdateModal {...props} info={{ ...info, tag_name: 'v0.0.3', latest_version: '0.0.3' }} />)
+    expect(screen.queryByText(/安装包下载完成且/)).not.toBeInTheDocument()
+  })
+
 })

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import * as pdfjsLib from 'pdfjs-dist'
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import {
@@ -115,12 +115,73 @@ export function PdfPane({
   const pageRefs = useRef<Map<number, HTMLDivElement>>(new Map())
   const renderedSignatureRef = useRef<Map<number, string>>(new Map())
   const renderTasksRef = useRef<Map<number, pdfjsLib.RenderTask>>(new Map())
-  const renderPromisesRef = useRef<Map<number, Promise<void>>>(new Map())
+  const [paintScale, setPaintScale] = useState(scale)
+  const zoomAnchor = useRef<{ el: HTMLElement; x: number; y: number; fx: number; fy: number } | null>(null)
+  const displayScale = useRef(scale)
+  const drawQueue = useRef<number[]>([])
+  const kickRenderer = useRef<() => void>(() => {})
   const programmaticScrollUntilRef = useRef<number>(0)
   const scrollSyncLockedRef = useRef(scrollSyncLocked)
   scrollSyncLockedRef.current = scrollSyncLocked
   const onActivePageChangeRef = useRef(onActivePageChange)
   onActivePageChangeRef.current = onActivePageChange
+
+  // Wheel gestures resize the page boxes immediately. Rasterization waits for the gesture to settle.
+  useLayoutEffect(() => {
+    displayScale.current = scale
+    const root = containerRef.current
+    const anchor = zoomAnchor.current
+    if (!root || !anchor) return
+    zoomAnchor.current = null
+    if (!root.contains(anchor.el)) return
+    const rect = anchor.el.getBoundingClientRect()
+    const cssZoom = rect.width / anchor.el.offsetWidth || 1
+    root.scrollLeft += (rect.left + rect.width * anchor.fx - anchor.x) / cssZoom
+    root.scrollTop += (rect.top + rect.height * anchor.fy - anchor.y) / cssZoom
+  }, [scale])
+
+  useEffect(() => {
+    if (scale === paintScale) return
+    const id = setTimeout(() => setPaintScale(scale), 140)
+    return () => clearTimeout(id)
+  }, [scale, paintScale])
+
+  useEffect(() => {
+    const root = containerRef.current
+    if (!root || !pdfDoc) return
+    let frame = 0, delta = 0, x = 0, y = 0
+    let target: HTMLElement | null = null
+    const preview = () => {
+      frame = 0
+      const el = target ?? pageRefs.current.get(currentPage)
+      const next = Math.min(2.4, Math.max(0.55, displayScale.current * Math.exp(-delta * 0.0016)))
+      delta = 0
+      if (!el || next === displayScale.current) return
+      const rect = el.getBoundingClientRect()
+      if (!rect.width || !rect.height) return
+      zoomAnchor.current = { el, x, y, fx: (x - rect.left) / rect.width, fy: (y - rect.top) / rect.height }
+      programmaticScrollUntilRef.current = Date.now() + 350
+      setFloating(null)
+      setFitWidth(false)
+      setScale(next)
+    }
+    function wheel(event: WheelEvent) {
+      if (!(event.ctrlKey || event.metaKey) || !event.deltaY) return
+      event.preventDefault()
+      event.stopPropagation()
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 100 : 1
+      delta += Math.max(-250, Math.min(250, event.deltaY * unit))
+      x = event.clientX
+      y = event.clientY
+      target = (event.target as Element).closest<HTMLElement>('[data-page-number]')
+      if (!frame) frame = requestAnimationFrame(preview)
+    }
+    root.addEventListener('wheel', wheel, { passive: false })
+    return () => {
+      cancelAnimationFrame(frame)
+      root.removeEventListener('wheel', wheel)
+    }
+  }, [pdfDoc, currentPage])
 
   // Resolve visual PDF page color mode (Zotero 7 dark charcoal vs Sepia vs Original white)
   const effectivePdfClass =
@@ -239,7 +300,7 @@ export function PdfPane({
         }
         const sorted = Array.from(visibleSet).sort((a, b) => a - b)
         if (sorted.length > 0) {
-          setVisiblePages(sorted)
+          setVisiblePages(prev => prev.length === sorted.length && prev.every((p, i) => p === sorted[i]) ? prev : sorted)
           setCurrentPage(sorted[0])
           setPageInput(String(sorted[0]))
           if (scrollSyncLockedRef.current && Date.now() > programmaticScrollUntilRef.current) {
@@ -262,14 +323,7 @@ export function PdfPane({
     if (!pdfDoc || numPages === 0) return
     let cancelled = false
 
-    const targetSet = new Set<number>()
-    for (const p of visiblePages) {
-      for (let d = -2; d <= 2; d++) {
-        const cand = p + d
-        if (cand >= 1 && cand <= numPages) targetSet.add(cand)
-      }
-    }
-    const pagesToRender = Array.from(targetSet).sort((a, b) => a - b)
+    const scale = paintScale
     const sig = `${pdfVersion}@${scale.toFixed(3)}`
 
     const renderPage = async (pageNum: number) => {
@@ -281,28 +335,8 @@ export function PdfPane({
       const textDiv = wrapper.querySelector('.textLayer') as HTMLDivElement | null
       if (!canvas || !textDiv) return
 
-      // Cancel any in-flight render on this canvas AND await its termination before drawing again
-      const prevTask = renderTasksRef.current.get(pageNum)
-      const prevPromise = renderPromisesRef.current.get(pageNum)
-      if (prevTask) {
-        try {
-          prevTask.cancel()
-        } catch {
-          // ignore
-        }
-      }
-      if (prevPromise) {
-        try {
-          await prevPromise
-        } catch {
-          // ignore previous cancellation rejection
-        }
-      }
-      if (cancelled) return
-
-      // Clear signature before drawing so an aborted render is never mistaken as complete
-      renderedSignatureRef.current.delete(pageNum)
-
+      // Keep the last complete frame visible while PDF.js paints into a detached canvas.
+      const buffer = document.createElement('canvas')
       const page = await pdfDoc.getPage(pageNum)
       if (cancelled) return
 
@@ -316,55 +350,32 @@ export function PdfPane({
       })
 
       const viewport = page.getViewport({ scale })
-      const dpr = window.devicePixelRatio || 1
-
-      canvas.width = Math.floor(viewport.width * dpr)
-      canvas.height = Math.floor(viewport.height * dpr)
-      canvas.style.width = `${viewport.width}px`
-      canvas.style.height = `${viewport.height}px`
-
-      const ctx = canvas.getContext('2d')
+      const dpr = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(8_000_000 / (viewport.width * viewport.height)))
+      buffer.width = Math.ceil(viewport.width * dpr)
+      buffer.height = Math.ceil(viewport.height * dpr)
+      const ctx = buffer.getContext('2d')
       if (!ctx) return
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
 
       const renderTask = page.render({ canvasContext: ctx, viewport })
       renderTasksRef.current.set(pageNum, renderTask)
-      const settledPromise = renderTask.promise.then(
-        () => undefined,
-        (err: any) => {
-          if (err?.name === 'RenderingCancelledException') return
-          throw err
-        },
-      )
-      renderPromisesRef.current.set(pageNum, settledPromise)
-
-      let wasCancelled = false
       try {
         await renderTask.promise
       } catch (err: any) {
-        if (err?.name === 'RenderingCancelledException') {
-          wasCancelled = true
-        } else {
-          throw err
-        }
+        if (err?.name === 'RenderingCancelledException') return
+        throw err
       } finally {
-        if (renderTasksRef.current.get(pageNum) === renderTask) {
-          renderTasksRef.current.delete(pageNum)
-          renderPromisesRef.current.delete(pageNum)
-        }
+        if (renderTasksRef.current.get(pageNum) === renderTask) renderTasksRef.current.delete(pageNum)
       }
-      if (cancelled || wasCancelled) {
-        renderedSignatureRef.current.delete(pageNum)
-        return
-      }
-
-      textDiv.innerHTML = ''
+      if (cancelled || !wrapper.isConnected) return
+      canvas.width = buffer.width
+      canvas.height = buffer.height
+      canvas.getContext('2d')?.drawImage(buffer, 0, 0)
+      buffer.width = buffer.height = 0
+      textDiv.replaceChildren()
       textDiv.style.setProperty('--scale-factor', String(scale))
       const textContent = await page.getTextContent()
-      if (cancelled) {
-        renderedSignatureRef.current.delete(pageNum)
-        return
-      }
+      if (cancelled) return
       const tl = new pdfjsLib.TextLayer({
         textContentSource: textContent,
         container: textDiv,
@@ -376,10 +387,43 @@ export function PdfPane({
       }
     }
 
+    let running = false
+    kickRenderer.current = async () => {
+      if (running || cancelled) return
+      running = true
+      try {
+        while (drawQueue.current.length && !cancelled) {
+          const p = drawQueue.current.shift()!
+          try {
+            await renderPage(p)
+          } catch (err) {
+            if (!cancelled) console.error('PDF rendering failed', p, err)
+          }
+        }
+      } finally {
+        running = false
+      }
+    }
+    return () => {
+      cancelled = true
+      renderTasksRef.current.forEach(task => task.cancel())
+      kickRenderer.current = () => {}
+    }
+  }, [pdfDoc, numPages, paintScale, pdfVersion])
+
+  useEffect(() => {
+    if (!pdfDoc || !numPages) return
+    if (paintScale !== scale) {
+      drawQueue.current = []
+      return
+    }
     const minVis = visiblePages[0] ?? 1
     const maxVis = visiblePages[visiblePages.length - 1] ?? 1
+    const targets = new Set(visiblePages)
+    if (maxVis < numPages) targets.add(maxVis + 1)
+    if (minVis > 1) targets.add(minVis - 1)
     for (const [pNum] of renderedSignatureRef.current.entries()) {
-      if (pNum < minVis - 7 || pNum > maxVis + 7) {
+      if (pNum < minVis - 3 || pNum > maxVis + 3) {
         const w = pageRefs.current.get(pNum)
         const c = w?.querySelector('canvas')
         const t = w?.querySelector('.textLayer')
@@ -392,29 +436,9 @@ export function PdfPane({
       }
     }
 
-    ;(async () => {
-      for (const p of pagesToRender) {
-        if (cancelled) break
-        try {
-          await renderPage(p)
-        } catch (err) {
-          console.error(`Failed rendering PDF page ${p}:`, err)
-        }
-      }
-    })()
-
-    return () => {
-      cancelled = true
-      renderTasksRef.current.forEach((rt, pNum) => {
-        try {
-          rt.cancel()
-        } catch {
-          // ignore
-        }
-        renderedSignatureRef.current.delete(pNum)
-      })
-    }
-  }, [pdfDoc, numPages, visiblePages, scale, pdfVersion])
+    drawQueue.current = [...targets]
+    kickRenderer.current()
+  }, [pdfDoc, numPages, visiblePages, scale, paintScale, pdfVersion])
 
   useEffect(() => {
     if (!highlightBoxes.length) return
@@ -425,7 +449,7 @@ export function PdfPane({
       const targetTop = wrapper.offsetTop + first.top * scale - 140
       containerRef.current.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' })
     }
-  }, [highlightBoxes, scale])
+  }, [highlightBoxes])
 
   const jumpToPage = useCallback(
     (target: number) => {
@@ -785,9 +809,11 @@ export function PdfPane({
       {/* Scrollable Lazy PDF Stack */}
       <div
         ref={containerRef}
+        data-testid="pdf-scroll"
+        style={{ overflowAnchor: 'none' }}
         onMouseUp={handleMouseUp}
         onScroll={() => floating && setFloating(null)}
-        className={`flex-1 overflow-auto p-4 flex flex-col items-center gap-4 ${
+        className={`flex-1 overflow-auto p-4 flex flex-col items-start gap-4 ${
           boxSelectMode ? 'cursor-crosshair select-none' : ''
         }`}
       >
@@ -830,10 +856,10 @@ export function PdfPane({
               onMouseDown={(e) => handlePageMouseDown(pageNum, e)}
               onMouseMove={(e) => handlePageMouseMove(pageNum, e)}
               style={{ width: `${wPx}px`, height: `${hPx}px` }}
-              className={`pw-pdf-page shrink-0 ${effectivePdfClass}`}
+              className={`pw-pdf-page shrink-0 mx-auto ${effectivePdfClass}`}
             >
-              <canvas className="block" />
-              <div className={`textLayer ${boxSelectMode ? 'pointer-events-none' : ''}`} />
+              <canvas className="block w-full h-full" />
+              <div style={{ visibility: scale === paintScale ? undefined : "hidden" }} className={`textLayer ${boxSelectMode ? 'pointer-events-none' : ''}`} />
 
               {/* Forward SyncTeX highlight overlay */}
               {pageBoxes.map((box, idx) => (

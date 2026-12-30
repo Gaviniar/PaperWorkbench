@@ -1,17 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useDraftRecovery } from './utils/drafts'
 import { Group, Panel, Separator, useDefaultLayout, useGroupRef } from 'react-resizable-panels'
 import { ShieldAlert, WifiOff } from 'lucide-react'
 import { AgentPane } from './components/AgentPane'
 import { BuildInspector } from './components/BuildInspector'
 import { CommandPalette } from './components/CommandPalette'
-import { DiffPane } from './components/DiffPane'
 import { GlossaryModal } from './components/GlossaryModal'
 import { LeftSidebar, type SidebarTab } from './components/LeftSidebar'
 import { MarkPopover } from './components/MarkPopover'
 import { PdfPane } from './components/PdfPane'
 import { ProjectSettingsModal } from './components/ProjectSettingsModal'
 import { SettingsModal, type SettingsTab } from './components/SettingsModal'
-import { SourcePane, type SourceDraftEntry } from './components/SourcePane'
+import type { SourceDraftEntry } from './components/SourcePane'
 import { TopBar } from './components/TopBar'
 import { TranslationPane } from './components/TranslationPane'
 import { UpdateModal } from './components/UpdateModal'
@@ -49,6 +49,16 @@ import { reconcileActiveTurnState } from './utils/turnSync'
 function resolveSystemTheme(): 'light' | 'dark' {
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
 }
+
+// Load the local editor and its worker only when entering Source or Diff.
+const SourcePane = lazy(async () => {
+  await import('./lib/monacoSetup')
+  return { default: (await import('./components/SourcePane')).SourcePane }
+})
+const DiffPane = lazy(async () => {
+  await import('./lib/monacoSetup')
+  return { default: (await import('./components/DiffPane')).DiffPane }
+})
 
 export default function App() {
   const [settings, setSettings] = useState<GlobalSettings | null>(null)
@@ -135,8 +145,6 @@ export default function App() {
   pendingDiffRef.current = pendingDiff
   const diffOverridesRef = useRef(diffOverrides)
   diffOverridesRef.current = diffOverrides
-  const sourceDraftsRef = useRef(sourceDrafts)
-  sourceDraftsRef.current = sourceDrafts
   const runningTurn = useRef("")
   const projectRef = useRef(project)
   projectRef.current = project
@@ -207,6 +215,9 @@ export default function App() {
     window.setTimeout(() => setToast((cur) => (cur === text ? '' : cur)), 3800)
   }, [])
 
+  const confirmDrafts = useDraftRecovery(project?.root_dir ?? '', project?.workspace_id ?? '',
+    sourceDrafts, setSourceDrafts, showToast)
+
   const refreshWorkspaces = useCallback(async () => {
     try {
       const list = await api.listProjects()
@@ -257,6 +268,42 @@ export default function App() {
     setProviders(provs)
     return provs
   }, [])
+
+  const translationQueue = useRef(new Map<string, DocumentBlockView>())
+  const translationFrame = useRef(0)
+  const translatingCount = useRef(0)
+  const activeTranslations = useRef(new Set<string>())
+  const enqueueTranslations = useCallback((updates: DocumentBlockView[]) => {
+    for (const block of updates) translationQueue.current.set(block.block_id, block)
+    if (translationFrame.current) return
+    translationFrame.current = requestAnimationFrame(() => {
+      translationFrame.current = 0
+      const queue = translationQueue.current
+      translationQueue.current = new Map()
+      setBlocks(prev => {
+        let changed = false
+        const next = prev.map(b => {
+          const update = queue.get(b.block_id)
+          if (!update || update.cache_key !== b.cache_key || update.raw_tex !== b.raw_tex) return b
+          if (update.translation_status === b.translation_status && update.translated_text === b.translated_text &&
+              update.integrity_warnings.join() === b.integrity_warnings.join()) return b
+          changed = true
+          // Keep the current source location, including after a line-only edit.
+          const preserve = b.translated_text && (update.translation_status === 'error' || !update.integrity_ok)
+          return { ...b, translation_status: update.translation_status, integrity_ok: update.integrity_ok,
+            integrity_warnings: update.integrity_warnings,
+            translated_text: preserve ? b.translated_text : update.translated_text,
+            translated_segments: preserve ? b.translated_segments : update.translated_segments }
+        })
+        return changed ? next : prev
+      })
+    })
+  }, [])
+  useEffect(() => () => {
+    cancelAnimationFrame(translationFrame.current)
+    translationFrame.current = 0
+    translationQueue.current.clear()
+  }, [project?.workspace_id])
 
   const refreshProjectAndBlocks = useCallback(async () => {
     const [info, blks, mks, sum, bibs, assets] = await Promise.all([
@@ -345,10 +392,18 @@ export default function App() {
     })
   }, [openDiffForTurn])
 
+  const reloadTranslations = useCallback(async () => {
+    const next = await api.getBlocks()
+    setBlocks(next)
+  }, [])
+
   const handleSaveSettings = useCallback(
     async (patch: Record<string, any>): Promise<GlobalSettings> => {
       const updated = await api.updateSettings(patch)
       setSettings(updated)
+      if (patch.translation?.provider || patch.general?.translation_target_language) {
+        await reloadTranslations().catch(() => showToast('设置已保存，译文状态刷新失败。'))
+      }
       api
         .getProject()
         .then((info) => setProject(info))
@@ -358,7 +413,7 @@ export default function App() {
       }
       return updated
     },
-    [refreshProviders],
+    [refreshProviders, reloadTranslations, showToast],
   )
 
   const handleCheckUpdates = useCallback(
@@ -366,6 +421,7 @@ export default function App() {
       setCheckingUpdates(true)
       try {
         const res = await api.checkUpdates()
+        setInstallerResult(null)
         setUpdateInfo(res)
         if (!silent) {
           if (!res.ok) {
@@ -397,6 +453,7 @@ export default function App() {
 
   const handleApplyUpdate = useCallback(async () => {
     if (!updateInfo) return
+    if (!confirmDrafts()) return
     setApplyingUpdate(true)
     setUpdateApplyResult(null)
     try {
@@ -425,14 +482,14 @@ export default function App() {
     } finally {
       setApplyingUpdate(false)
     }
-  }, [showToast, updateInfo])
+  }, [showToast, updateInfo, confirmDrafts])
 
   const handleDownloadInstaller = useCallback(async () => {
     if (!updateInfo) return
     setDownloadingInstaller(true)
     setInstallerResult(null)
     try {
-      const res = await api.downloadInstaller()
+      const res = await api.downloadInstaller(updateInfo)
       setInstallerResult(res)
       if (res.ok && res.verified) {
         showToast(`安装包 ${res.file_name} 下载完成且 SHA-256 校验通过`)
@@ -566,7 +623,7 @@ export default function App() {
       }
       if (type === 'translation_block_done') {
         const updated = payload as DocumentBlockView
-        setBlocks((prev) => prev.map((b) => (b.block_id === updated.block_id ? updated : b)))
+        enqueueTranslations([updated])
         return
       }
       if (type === 'compile_done') {
@@ -819,22 +876,14 @@ export default function App() {
   ])
 
   const handleOpenProject = async (dir: string) => {
-    // Protect unsaved SourcePane drafts before switching projects
-    const dirtyFiles = Object.entries(sourceDraftsRef.current)
-      .filter(([, entry]) => entry.content !== entry.baseContent)
-      .map(([fname]) => fname)
-    if (dirtyFiles.length > 0) {
-      const ok = window.confirm(
-        `当前工程存在未保存的源码草稿：\n${dirtyFiles.join('\n')}\n\n切换工程将丢弃这些未保存修改，确定继续切换吗？`,
-      )
-      if (!ok) return
-    }
+    if (!confirmDrafts()) return
 
     try {
       if (sessionId && messages.length > 0) {
         await persistCurrentSession(messages, sessionId)
       }
       const openedInfo = await api.openProject(dir)
+      setBlocks([])
       setProject(openedInfo)
       setUndoableTurn(null)
       setSourceJumpTarget(null)
@@ -920,23 +969,30 @@ export default function App() {
 
   const handleTranslateBlocks = useCallback(
     async (blockIds: string[], force = false) => {
-      if (!blockIds.length) return
+      const prefix = projectRef.current?.workspace_id + '/'
+      const ids = blockIds.filter(id => !activeTranslations.current.has(prefix + id))
+      if (!ids.length) return
+      ids.forEach(id => activeTranslations.current.add(prefix + id))
+      translatingCount.current++
       setTranslating(true)
       try {
-        await api.translateViewport(blockIds, force)
-        await refreshProjectAndBlocks()
+        const result = await api.translateViewport(ids, force)
+        enqueueTranslations(result.blocks)
+        const error = result.blocks.find(b => b.translation_status === 'error')
+        if (error) showToast(error.integrity_warnings[0] || '翻译失败')
       } catch (err) {
         showToast(`翻译失败: ${err}`)
       } finally {
-        setTranslating(false)
+        ids.forEach(id => activeTranslations.current.delete(prefix + id))
+        if (--translatingCount.current === 0) setTranslating(false)
       }
     },
-    [refreshProjectAndBlocks, showToast],
+    [enqueueTranslations, showToast],
   )
 
   const handleTranslateAllPending = async () => {
     const pending = blocks
-      .filter((b) => b.translatable && (b.translation_status === 'pending' || b.translation_status === 'error'))
+      .filter((b) => b.translatable && (['pending', 'stale', 'error'].includes(b.translation_status)))
       .map((b) => b.block_id)
     if (!pending.length) {
       showToast('所有段落均已命中内容寻址缓存，无需重复翻译。')
@@ -1610,6 +1666,7 @@ export default function App() {
       />
     ) : (
       <TranslationPane
+        key={project?.workspace_id}
         blocks={blocks}
         macros={project?.macros || {}}
         bibMap={bibMap}
@@ -1757,7 +1814,7 @@ export default function App() {
               </Panel>
               <Separator className="pw-resize-handle" onDoubleClick={resetLayout} title="拖拽调整宽度 · 双击复位" />
               <Panel id="middle" defaultSize="50%" minSize="22%">
-                {middleNode}
+                <Suspense fallback={<div className="p-4 text-sm">正在载入本地编辑器…</div>}>{middleNode}</Suspense>
               </Panel>
             </Group>
           ) : (
@@ -1774,7 +1831,7 @@ export default function App() {
               </Panel>
               <Separator className="pw-resize-handle" onDoubleClick={resetLayout} title="拖拽调整宽度 · 双击复位" />
               <Panel id="middle" defaultSize="35%" minSize="20%">
-                {middleNode}
+                <Suspense fallback={<div className="p-4 text-sm">正在载入本地编辑器…</div>}>{middleNode}</Suspense>
               </Panel>
               <Separator className="pw-resize-handle" onDoubleClick={resetLayout} title="拖拽调整宽度 · 双击复位" />
               <Panel id="agent" defaultSize="25%" minSize="18%">
@@ -1895,6 +1952,7 @@ export default function App() {
       />
 
       <GlossaryModal
+        onChanged={reloadTranslations}
         open={glossaryOpen}
         onClose={() => setGlossaryOpen(false)}
         onRetranslateBlocks={async (ids) => {
@@ -1903,6 +1961,7 @@ export default function App() {
       />
 
       <SettingsModal
+        onCacheCleared={reloadTranslations}
         open={settingsOpen}
         initialTab={settingsInitialTab}
         settings={settings}
@@ -1927,6 +1986,7 @@ export default function App() {
       />
 
       <UpdateModal
+        confirmDrafts={confirmDrafts}
         open={updateModalOpen}
         info={updateInfo}
         applying={applyingUpdate}

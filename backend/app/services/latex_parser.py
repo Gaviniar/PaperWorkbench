@@ -1416,7 +1416,7 @@ def restore_placeholders(
     missing = [k for k in expected_keys if found_counter[k] == 0]
     unexpected = [k for k in found_counter if k not in placeholders]
     duplicated = [k for k, cnt in found_counter.items() if k in placeholders and cnt > 1]
-    integrity_ok = (len(missing) == 0) and (len(unexpected) == 0)
+    integrity_ok = not (missing or unexpected or duplicated)
 
     segments: List[RenderedSegment] = []
     restored_parts: List[str] = []

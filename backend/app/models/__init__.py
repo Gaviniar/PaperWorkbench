@@ -69,7 +69,7 @@ class DocumentBlockView(BaseModel):
     source_segments: List[RenderedSegment] = Field(default_factory=list)
     translated_text: Optional[str] = None
     translated_segments: List[RenderedSegment] = Field(default_factory=list)
-    translation_status: Literal["cached", "pending", "skipped", "warning", "error"] = "pending"
+    translation_status: Literal["cached", "stale", "pending", "skipped", "warning", "error"] = "pending"
     integrity_ok: bool = True
     integrity_warnings: List[str] = Field(default_factory=list)
 

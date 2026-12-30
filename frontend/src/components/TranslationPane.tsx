@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import katex from 'katex'
 import {
   AlertTriangle,
@@ -63,7 +63,7 @@ function renderKatexHtml(expr: string, macros: Record<string, string>, displayMo
       macros: { ...macros },
     })
   } catch {
-    return expr
+    return expr.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
   }
 }
 
@@ -196,14 +196,6 @@ export function TranslationPane({
     }
   }, [activeBlockId])
 
-  useEffect(() => {
-    for (const blk of blocks) {
-      if (blk.translation_status !== 'pending') {
-        inFlightIdsRef.current.delete(blk.block_id)
-      }
-    }
-  }, [blocks])
-
   const pendingBlockMap = useMemo(() => {
     const map = new Map<string, DocumentBlockView>()
     for (const b of blocks) {
@@ -235,53 +227,66 @@ export function TranslationPane({
     return map
   }, [marks, blocks])
 
+  const pendingRef = useRef(pendingBlockMap)
+  pendingRef.current = pendingBlockMap
+  const structure = useMemo(() => blocks.map(b => b.block_id).join('|'), [blocks])
+  const observer = useRef<IntersectionObserver | null>(null)
+  const observed = useRef(new Set<string>())
   useEffect(() => {
     if (!autoLazyTranslate || !autoCloudEnabled || !translationConfigured || !scrollContainerRef.current) return
-
-    const flushQueue = () => {
-      const batch = Array.from(queuedIdsRef.current).filter(
-        (id) => pendingBlockMap.has(id) && !inFlightIdsRef.current.has(id),
-      )
+    const flush = () => {
+      const batch = [...queuedIdsRef.current].filter(id => pendingRef.current.has(id) && !inFlightIdsRef.current.has(id))
       queuedIdsRef.current.clear()
-      if (batch.length === 0) return
-      batch.forEach((id) => inFlightIdsRef.current.add(id))
-      onTranslateBlocks(batch, false).catch(() => {
-        batch.forEach((id) => inFlightIdsRef.current.delete(id))
+      if (!batch.length) return
+      batch.forEach(id => inFlightIdsRef.current.add(id))
+      void onTranslateBlocks(batch, false).catch(() => {}).finally(() => {
+        batch.forEach(id => inFlightIdsRef.current.delete(id))
       })
     }
-
-    const io = new IntersectionObserver(
-      (entries) => {
-        let added = false
-        for (const entry of entries) {
-          if (!entry.isIntersecting) continue
-          const bid = (entry.target as HTMLElement).dataset.blockId
-          if (bid && pendingBlockMap.has(bid) && !inFlightIdsRef.current.has(bid)) {
-            queuedIdsRef.current.add(bid)
-            added = true
-          }
-        }
-        if (added) {
-          if (debounceTimerRef.current !== null) window.clearTimeout(debounceTimerRef.current)
-          debounceTimerRef.current = window.setTimeout(flushQueue, 380)
-        }
-      },
-      {
-        root: scrollContainerRef.current,
-        rootMargin: '120px 0px',
-        threshold: 0.05,
-      },
-    )
-
-    blockRefs.current.forEach((el, bid) => {
-      if (pendingBlockMap.has(bid)) io.observe(el)
-    })
-
+    const io = new IntersectionObserver(entries => {
+      if (observer.current !== io) return
+      for (const entry of entries) {
+        const id = (entry.target as HTMLElement).dataset.blockId
+        if (!id) continue
+        if (!entry.isIntersecting) queuedIdsRef.current.delete(id)
+        else if (pendingRef.current.has(id)) queuedIdsRef.current.add(id)
+      }
+      if (debounceTimerRef.current !== null) window.clearTimeout(debounceTimerRef.current)
+      if (queuedIdsRef.current.size) debounceTimerRef.current = window.setTimeout(flush, 320)
+    }, { root: scrollContainerRef.current, rootMargin: '120px 0px' })
+    observer.current = io
     return () => {
       io.disconnect()
+      observer.current = null
+      observed.current.clear()
+      queuedIdsRef.current.clear()
       if (debounceTimerRef.current !== null) window.clearTimeout(debounceTimerRef.current)
     }
+  }, [autoLazyTranslate, autoCloudEnabled, translationConfigured, structure, onTranslateBlocks])
+
+  useEffect(() => {
+    const io = observer.current
+    if (!io) return
+    for (const id of observed.current) {
+      if (!pendingBlockMap.has(id)) {
+        const el = blockRefs.current.get(id)
+        if (el) io.unobserve(el)
+        observed.current.delete(id)
+        queuedIdsRef.current.delete(id)
+      }
+    }
+    for (const id of pendingBlockMap.keys()) {
+      const el = blockRefs.current.get(id)
+      if (el && !observed.current.has(id)) {
+        io.observe(el)
+        observed.current.add(id)
+      }
+    }
   }, [autoLazyTranslate, autoCloudEnabled, translationConfigured, pendingBlockMap, onTranslateBlocks])
+
+  useEffect(() => () => {
+    if (syncScrollTimerRef.current !== null) window.clearTimeout(syncScrollTimerRef.current)
+  }, [scrollSyncLocked])
 
   const cachedCount = useMemo(
     () => blocks.filter((b) => b.translation_status === 'cached' || b.translation_status === 'warning').length,
@@ -349,6 +354,11 @@ export function TranslationPane({
 
   const readingFontSize = appearance?.translation_font_size ?? 17
   const readingLineHeight = appearance?.translation_line_height ?? 1.85
+
+  const actions = useReadingActions({
+    onBlockClick, onTranslateBlocks, onSelectForAgent, onLockMcpSelection, onClickMarkBadge,
+    buildBlockContext, handleMouseUpOnBlock, openBlockMark, setCiteHover, setExpandedBlockIds,
+  })
 
   return (
     <div className="h-full flex flex-col bg-[var(--pw-bg-surface)] relative">
@@ -462,18 +472,15 @@ export function TranslationPane({
               if (!container) return
               const cRect = container.getBoundingClientRect()
               const targetY = cRect.top + 90
-              let bestBlk: DocumentBlockView | null = null
-              let bestDist = Infinity
-              for (const b of blocks) {
-                const el = blockRefs.current.get(b.block_id)
-                if (!el) continue
-                const r = el.getBoundingClientRect()
-                const d = Math.abs(r.top - targetY)
-                if (d < bestDist) {
-                  bestDist = d
-                  bestBlk = b
-                }
+              let lo = 0, hi = blocks.length
+              const top = (i: number) => blockRefs.current.get(blocks[i].block_id)?.getBoundingClientRect().top ?? Infinity
+              while (lo < hi) {
+                const mid = (lo + hi) >>> 1
+                if (top(mid) < targetY) lo = mid + 1
+                else hi = mid
               }
+              if (lo && (lo === blocks.length || targetY - top(lo - 1) < top(lo) - targetY)) lo--
+              const bestBlk = blocks[lo]
               if (bestBlk) onVisibleBlockScroll(bestBlk)
             }, 220)
           }
@@ -490,402 +497,13 @@ export function TranslationPane({
             </div>
           )}
 
-          {blocks.map((blk) => {
-            const isActive = blk.block_id === activeBlockId
-            const blockMarks = marksByBlockId.get(blk.block_id) || []
-            const hasMarks = blockMarks.length > 0
-            const isHeading = blk.kind === 'heading' || blk.kind === 'title'
-            const isFloat = blk.kind === 'figure' || blk.kind === 'table'
-            const isAlgoOrCode = blk.kind === 'algorithm' || blk.kind === 'code'
-            const isAbstract = blk.kind === 'abstract'
-            const isTheorem = blk.kind === 'theorem'
-            const isProof = blk.kind === 'proof'
-            const isListItem = blk.kind === 'list_item'
-            const isKeywords = blk.kind === 'keywords'
-
-            // Restrained inline #N mark badges for blocks that have active marks
-            const markBadgesRow = hasMarks ? (
-              <div className="flex items-center gap-1.5 mb-1.5">
-                {blockMarks.map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      onClickMarkBadge(m)
-                    }}
-                    title={`#${m.mark_no} · ${m.instruction}${m.anchor_stale ? '（原文已变更）' : ''}`}
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-mono text-xs border transition-colors ${
-                      m.id === activeMarkId
-                        ? 'bg-[var(--pw-accent)] text-[var(--pw-accent-fg)] border-transparent'
-                        : 'bg-[var(--pw-bg-subtle)] text-[var(--pw-text-secondary)] border-[var(--pw-border)] hover:border-[var(--pw-border-strong)] hover:text-[var(--pw-text-primary)]'
-                    }`}
-                  >
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full ${
-                        m.anchor_stale
-                          ? 'bg-amber-500'
-                          : m.status === 'in_review'
-                            ? 'bg-amber-400'
-                            : m.selected
-                              ? 'bg-emerald-500'
-                              : 'bg-zinc-400'
-                      }`}
-                    />
-                    <span>#{m.mark_no}</span>
-                  </button>
-                ))}
-              </div>
-            ) : null
-
-            // Hover-only subtle margin action pill (includes one-click + Mark for every block!)
-            const hoverPill = (
-              <div className="opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute -top-3.5 right-1 z-10 inline-flex items-center gap-1.5 rounded-full border border-[var(--pw-border)] bg-[var(--pw-bg-elevated)] px-2.5 py-1 shadow-sm text-xs text-[var(--pw-text-secondary)]">
-                <span className="font-mono text-xs text-[var(--pw-text-muted)] pr-1.5 border-r border-[var(--pw-border)]">
-                  {blk.file}:{blk.start_line}-{blk.end_line}
-                </span>
-                <button
-                  type="button"
-                  onClick={(e) => openBlockMark(blk, e)}
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full hover:bg-[var(--pw-bg-hover)] text-[var(--pw-text-primary)] font-medium"
-                  title="一键锚定此块并添加批注"
-                >
-                  <BookmarkPlus className="w-3.5 h-3.5" />
-                  <span>+ Mark</span>
-                </button>
-                {blk.translatable && (
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      onTranslateBlocks([blk.block_id], true)
-                    }}
-                    className="p-1 rounded hover:bg-[var(--pw-bg-hover)] hover:text-[var(--pw-text-primary)]"
-                    title="重新翻译此段"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                  </button>
-                )}
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    onSelectForAgent(buildBlockContext(blk, ''), 'edit')
-                  }}
-                  className="px-1.5 py-0.5 rounded-full hover:bg-[var(--pw-bg-hover)] text-[var(--pw-text-primary)] font-medium"
-                >
-                  @Agent
-                </button>
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    onLockMcpSelection(buildBlockContext(blk, ''))
-                  }}
-                  className="p-1 rounded hover:bg-[var(--pw-bg-hover)] text-[var(--pw-text-secondary)] hover:text-[var(--pw-text-primary)]"
-                  title="锁定此段为 MCP 选区"
-                >
-                  <Lock className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )
-
-            if (isKeywords) {
-              return (
-                <div
-                  key={blk.block_id}
-                  data-block-id={blk.block_id}
-                  ref={(el) => {
-                    if (el) blockRefs.current.set(blk.block_id, el)
-                    else blockRefs.current.delete(blk.block_id)
-                  }}
-                  onClick={() => onBlockClick(blk)}
-                  className="group relative py-2.5 px-3.5 rounded-lg bg-[var(--pw-bg-subtle)]/70 border border-[var(--pw-border)] text-sm text-[var(--pw-text-secondary)] cursor-pointer leading-relaxed"
-                >
-                  {hoverPill}
-                  {markBadgesRow}
-                  <span className="font-semibold text-[var(--pw-text-primary)] mr-2">Keywords:</span>
-                  <span className="text-[var(--pw-text-primary)]">{blk.skeleton_text}</span>
-                </div>
-              )
-            }
-
-            if (blk.kind === 'equation' && blk.math_content) {
-              const html = renderKatexHtml(blk.math_content, macros, true)
-              return (
-                <div
-                  key={blk.block_id}
-                  data-block-id={blk.block_id}
-                  ref={(el) => {
-                    if (el) blockRefs.current.set(blk.block_id, el)
-                    else blockRefs.current.delete(blk.block_id)
-                  }}
-                  onClick={() => onBlockClick(blk)}
-                  onMouseUp={() => handleMouseUpOnBlock(blk)}
-                  className={`group relative py-4 px-3 my-2 rounded-lg transition-colors cursor-pointer ${
-                    hasMarks || isTheorem || isProof
-                      ? 'border-l-2 border-[var(--pw-border-strong)] pl-4'
-                      : ''
-                  } ${isTheorem ? 'bg-[var(--pw-bg-subtle)]/45' : ''} ${
-                    isActive ? 'bg-[var(--pw-bg-subtle)]' : 'hover:bg-[var(--pw-bg-subtle)]/60'
-                  }`}
-                >
-                  {hoverPill}
-                  {markBadgesRow}
-                  <div className="flex items-center justify-between gap-4">
-                    <div
-                      className="flex-1 overflow-x-auto text-center text-[var(--pw-text-primary)]"
-                      dangerouslySetInnerHTML={{ __html: html }}
-                    />
-                    {blk.label && (
-                      <span className="shrink-0 font-mono text-xs text-[var(--pw-text-muted)]">
-                        ({blk.label})
-                      </span>
-                    )}
-                  </div>
-                </div>
-              )
-            }
-
-            if (blk.kind === 'opaque') {
-              return (
-                <div
-                  key={blk.block_id}
-                  data-block-id={blk.block_id}
-                  onClick={() => onBlockClick(blk)}
-                  className="group relative py-2 px-3 rounded border-l-2 border-[var(--pw-border-strong)] bg-[var(--pw-bg-subtle)]/60 text-xs font-mono text-[var(--pw-text-secondary)] cursor-pointer"
-                >
-                  {hoverPill}
-                  {markBadgesRow}
-                  <span>[LaTeX 环境 · {blk.file}:{blk.start_line}-{blk.end_line}]</span>
-                </div>
-              )
-            }
-
-            const bodyFontSizePx =
-              isAbstract || isFloat || isAlgoOrCode ? Math.max(15, Math.min(16, readingFontSize - 1)) : readingFontSize
-            const bodyTextStyle =
-              !isHeading && blk.kind !== 'title'
-                ? {
-                    fontSize: `${isAbstract || isFloat || isAlgoOrCode ? 16 : bodyFontSizePx}px`,
-                    lineHeight: readingLineHeight,
-                  }
-                : undefined
-
-            const headingClass =
-              blk.kind === 'title'
-                ? 'text-[25px] font-bold text-[var(--pw-text-primary)] leading-snug tracking-tight pb-3 border-b border-[var(--pw-border)] mb-2'
-                : isHeading
-                  ? blk.level <= 1
-                    ? 'text-[20px] font-semibold text-[var(--pw-text-primary)] pt-5 pb-1 tracking-tight'
-                    : blk.level === 2
-                      ? 'text-[17.5px] font-semibold text-[var(--pw-text-primary)] pt-3.5'
-                      : 'text-[16px] font-semibold text-[var(--pw-text-primary)] pt-2.5'
-                  : 'text-[var(--pw-text-primary)]'
-
-            const fallbackSourceSegments =
-              blk.source_segments && blk.source_segments.length > 0 ? blk.source_segments : null
-
-            return (
-              <div
-                key={blk.block_id}
-                data-block-id={blk.block_id}
-                ref={(el) => {
-                  if (el) blockRefs.current.set(blk.block_id, el)
-                  else blockRefs.current.delete(blk.block_id)
-                }}
-                onClick={() => onBlockClick(blk)}
-                onMouseUp={() => handleMouseUpOnBlock(blk)}
-                className={`group relative rounded-md px-3.5 py-2.5 -mx-3.5 transition-colors cursor-pointer ${
-                  isActive ? 'bg-[var(--pw-bg-subtle)]' : 'hover:bg-[var(--pw-bg-subtle)]/55'
-                } ${
-                  isTheorem
-                    ? 'border-l-2 border-[var(--pw-text-primary)]/70 bg-[var(--pw-bg-subtle)]/45 pl-4 my-3'
-                    : isProof
-                      ? 'border-l-2 border-[var(--pw-border-strong)] pl-4 my-2'
-                      : hasMarks && !isAbstract
-                        ? 'border-l-2 border-[var(--pw-border-strong)] pl-4'
-                        : ''
-                } ${isAbstract ? 'border-l-2 border-[var(--pw-border-strong)] pl-4 my-4' : ''} ${
-                  isFloat || isAlgoOrCode ? 'border-y border-[var(--pw-border)] py-3.5 my-4' : ''
-                } ${isListItem ? 'pl-5' : ''}`}
-              >
-                {hoverPill}
-                {markBadgesRow}
-
-                {isAbstract && !blk.env_title && (
-                  <div className="text-[12.5px] uppercase tracking-widest font-semibold text-[var(--pw-text-secondary)] mb-1.5">
-                    Abstract · 摘要
-                  </div>
-                )}
-
-                {blk.env_title && (
-                  <div className="text-[13px] font-semibold text-[var(--pw-text-primary)] mb-1.5 flex items-center gap-2">
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-[var(--pw-bg-surface)] border border-[var(--pw-border-strong)]">
-                      {isAlgoOrCode && <Code2 className="w-3.5 h-3.5 text-[var(--pw-text-secondary)]" />}
-                      <span>{blk.env_title}</span>
-                    </span>
-                    {blk.label && (
-                      <span className="font-mono text-xs font-normal text-[var(--pw-text-muted)]">
-                        ({blk.label})
-                      </span>
-                    )}
-                  </div>
-                )}
-
-                {isFloat && (
-                  <div className="text-[12.5px] uppercase tracking-wider font-mono text-[var(--pw-text-secondary)] mb-1.5">
-                    {blk.kind} {blk.label ? `(${blk.label})` : ''}
-                  </div>
-                )}
-
-                {bilingualMode === 'stacked' && blk.skeleton_text && blk.translated_segments.length > 0 && (
-                  <div
-                    style={{ fontSize: `${Math.max(13, readingFontSize - 2)}px`, lineHeight: 1.65 }}
-                    className="mb-2 text-[var(--pw-text-secondary)] font-normal"
-                  >
-                    {fallbackSourceSegments ? (
-                      <SegmentRenderer
-                        segments={fallbackSourceSegments}
-                        macros={macros}
-                        onCiteHover={(keys, rect) =>
-                          setCiteHover({
-                            keys,
-                            x: Math.min(window.innerWidth - 360, Math.max(12, rect.left)),
-                            y: rect.bottom + 8,
-                          })
-                        }
-                        onCiteLeave={() => setCiteHover(null)}
-                      />
-                    ) : (
-                      blk.skeleton_text
-                    )}
-                  </div>
-                )}
-
-                {blk.translated_segments.length > 0 ? (
-                  <div style={bodyTextStyle} className={`${headingClass} flex items-baseline gap-2`}>
-                    {isListItem && (
-                      <span className="text-[var(--pw-text-muted)] select-none shrink-0">•</span>
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <SegmentRenderer
-                        segments={blk.translated_segments}
-                        macros={macros}
-                        onCiteHover={(keys, rect) =>
-                          setCiteHover({
-                            keys,
-                            x: Math.min(window.innerWidth - 360, Math.max(12, rect.left)),
-                            y: rect.bottom + 8,
-                          })
-                        }
-                        onCiteLeave={() => setCiteHover(null)}
-                      />
-                    </div>
-                  </div>
-                ) : (
-                  <div className="space-y-1.5">
-                    <div style={bodyTextStyle} className={`${headingClass} flex items-baseline gap-2`}>
-                      {isListItem && (
-                        <span className="text-[var(--pw-text-muted)] select-none shrink-0">•</span>
-                      )}
-                      <div className="min-w-0 flex-1">
-                        {fallbackSourceSegments ? (
-                          <SegmentRenderer
-                            segments={fallbackSourceSegments}
-                            macros={macros}
-                            onCiteHover={(keys, rect) =>
-                              setCiteHover({
-                                keys,
-                                x: Math.min(window.innerWidth - 360, Math.max(12, rect.left)),
-                                y: rect.bottom + 8,
-                              })
-                            }
-                            onCiteLeave={() => setCiteHover(null)}
-                          />
-                        ) : (
-                          blk.skeleton_text || (!isAlgoOrCode ? blk.raw_tex : '')
-                        )}
-                      </div>
-                    </div>
-                    {blk.translatable && (
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          onTranslateBlocks([blk.block_id])
-                        }}
-                        disabled={translating}
-                        className="inline-flex items-center gap-1.5 text-[12.5px] text-[var(--pw-text-secondary)] hover:text-[var(--pw-text-primary)] underline-offset-2 hover:underline"
-                      >
-                        <Languages className="w-4 h-4" />
-                        <span>
-                          {blk.translation_status === 'error'
-                            ? `翻译失败（点击重试）：${blk.integrity_warnings[0] || ''}`
-                            : '翻译此段'}
-                        </span>
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                {/* Collapsible monospace pseudocode / code preview for algorithm & listing blocks */}
-                {isAlgoOrCode && blk.code_content && (
-                  <details
-                    className="mt-2.5 rounded-lg border border-[var(--pw-border)] bg-[var(--pw-bg-subtle)]/70 overflow-hidden"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <summary className="px-3 py-2 text-[12.5px] font-medium text-[var(--pw-text-secondary)] hover:text-[var(--pw-text-primary)] cursor-pointer select-none flex items-center justify-between">
-                      <span>
-                        {blk.kind === 'algorithm' ? '展开算法伪代码预览' : '展开源代码预览'}（
-                        {blk.code_content.split('\n').length} 行）
-                      </span>
-                      <span className="font-mono text-xs text-[var(--pw-text-muted)]">
-                        {blk.env_name || blk.kind}
-                      </span>
-                    </summary>
-                    <pre className="px-3.5 py-3 border-t border-[var(--pw-border)] bg-[var(--pw-bg-app)] font-mono text-[13px] leading-relaxed text-[var(--pw-text-primary)] overflow-x-auto whitespace-pre">
-                      {blk.code_content}
-                    </pre>
-                  </details>
-                )}
-
-                {!blk.integrity_ok && blk.translated_segments.length > 0 && (
-                  <div
-                    className="mt-1.5 inline-flex items-center gap-1.5 text-xs text-amber-600 dark:text-amber-400"
-                    title={blk.integrity_warnings.join('; ')}
-                  >
-                    <AlertTriangle className="w-3.5 h-3.5" />
-                    <span>{blk.integrity_warnings.join(' · ')}</span>
-                  </div>
-                )}
-
-                {bilingualMode === 'click' && blk.skeleton_text && blk.translated_segments.length > 0 && (
-                  <div className="mt-1.5">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        setExpandedBlockIds((prev) => ({
-                          ...prev,
-                          [blk.block_id]: !prev[blk.block_id],
-                        }))
-                      }}
-                      className="opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity inline-flex items-center gap-1 text-[12.5px] text-[var(--pw-text-muted)] hover:text-[var(--pw-text-primary)]"
-                    >
-                      <ChevronDown
-                        className={`w-3.5 h-3.5 transition-transform ${
-                          expandedBlockIds[blk.block_id] ? 'rotate-180' : ''
-                        }`}
-                      />
-                      <span>{expandedBlockIds[blk.block_id] ? '收起英文原句' : '展开英文原句'}</span>
-                    </button>
-                    {expandedBlockIds[blk.block_id] && (
-                      <div className="mt-1.5 pt-2 border-t border-[var(--pw-border)]/70 text-[13.5px] text-[var(--pw-text-secondary)] leading-relaxed">
-                        {blk.skeleton_text}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            )
-          })}
+          {blocks.map(blk => (
+            <ReadingBlock key={blk.block_id} blk={blk} actions={actions} blockRefs={blockRefs}
+              blockMarks={marksByBlockId.get(blk.block_id) || NO_MARKS} activeMarkId={activeMarkId}
+              isActive={blk.block_id === activeBlockId} macros={macros} bilingualMode={bilingualMode}
+              readingFontSize={readingFontSize} readingLineHeight={readingLineHeight}
+              expanded={!!expandedBlockIds[blk.block_id]} />
+          ))}
         </article>
       </div>
 
@@ -1013,3 +631,440 @@ export function TranslationPane({
     </div>
   )
 }
+
+const NO_MARKS: MarkItem[] = []
+type ReadingActions = Pick<TranslationPaneProps, 'onBlockClick' | 'onTranslateBlocks' | 'onSelectForAgent' |
+  'onLockMcpSelection' | 'onClickMarkBadge'> & {
+  buildBlockContext: (blk: DocumentBlockView, text: string) => SelectionContext
+  handleMouseUpOnBlock: (blk: DocumentBlockView) => void
+  openBlockMark: (blk: DocumentBlockView, e: React.MouseEvent) => void
+  setCiteHover: (state: { keys: string[]; x: number; y: number } | null) => void
+  setExpandedBlockIds: React.Dispatch<React.SetStateAction<Record<string, boolean>>>
+}
+
+function useReadingActions(value: ReadingActions) {
+  const actions = useRef(value)
+  actions.current = value
+  return actions
+}
+
+const ReadingBlock = memo(function ReadingBlock({
+  blk, actions, blockRefs, blockMarks, isActive, activeMarkId, macros, readingFontSize,
+  readingLineHeight, bilingualMode, expanded,
+}: {
+  blk: DocumentBlockView
+  actions: React.RefObject<ReadingActions>
+  blockRefs: React.RefObject<Map<string, HTMLDivElement>>
+  blockMarks: MarkItem[]
+  isActive: boolean
+  activeMarkId: number | null
+  macros: Record<string, string>
+  readingFontSize: number
+  readingLineHeight: number
+  bilingualMode: BilingualMode
+  expanded: boolean
+}) {
+  const { setCiteHover, setExpandedBlockIds } = actions.current
+  const hasMarks = blockMarks.length > 0
+  const isHeading = blk.kind === 'heading' || blk.kind === 'title'
+  const isFloat = blk.kind === 'figure' || blk.kind === 'table'
+  const isAlgoOrCode = blk.kind === 'algorithm' || blk.kind === 'code'
+  const isAbstract = blk.kind === 'abstract'
+  const isTheorem = blk.kind === 'theorem'
+  const isProof = blk.kind === 'proof'
+  const isListItem = blk.kind === 'list_item'
+  const isKeywords = blk.kind === 'keywords'
+
+  // Restrained inline #N mark badges for blocks that have active marks
+  const markBadgesRow = hasMarks ? (
+    <div className="flex items-center gap-1.5 mb-1.5">
+      {blockMarks.map((m) => (
+        <button
+          key={m.id}
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation()
+            actions.current.onClickMarkBadge(m)
+          }}
+          title={`#${m.mark_no} · ${m.instruction}${m.anchor_stale ? '（原文已变更）' : ''}`}
+          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-mono text-xs border transition-colors ${
+            m.id === activeMarkId
+              ? 'bg-[var(--pw-accent)] text-[var(--pw-accent-fg)] border-transparent'
+              : 'bg-[var(--pw-bg-subtle)] text-[var(--pw-text-secondary)] border-[var(--pw-border)] hover:border-[var(--pw-border-strong)] hover:text-[var(--pw-text-primary)]'
+          }`}
+        >
+          <span
+            className={`w-1.5 h-1.5 rounded-full ${
+              m.anchor_stale
+                ? 'bg-amber-500'
+                : m.status === 'in_review'
+                  ? 'bg-amber-400'
+                  : m.selected
+                    ? 'bg-emerald-500'
+                    : 'bg-zinc-400'
+            }`}
+          />
+          <span>#{m.mark_no}</span>
+        </button>
+      ))}
+    </div>
+  ) : null
+
+  // Hover-only subtle margin action pill (includes one-click + Mark for every block!)
+  const hoverPill = (
+    <div className="opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute -top-3.5 right-1 z-10 inline-flex items-center gap-1.5 rounded-full border border-[var(--pw-border)] bg-[var(--pw-bg-elevated)] px-2.5 py-1 shadow-sm text-xs text-[var(--pw-text-secondary)]">
+      <span className="font-mono text-xs text-[var(--pw-text-muted)] pr-1.5 border-r border-[var(--pw-border)]">
+        {blk.file}:{blk.start_line}-{blk.end_line}
+      </span>
+      <button
+        type="button"
+        onClick={(e) => actions.current.openBlockMark(blk, e)}
+        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full hover:bg-[var(--pw-bg-hover)] text-[var(--pw-text-primary)] font-medium"
+        title="一键锚定此块并添加批注"
+      >
+        <BookmarkPlus className="w-3.5 h-3.5" />
+        <span>+ Mark</span>
+      </button>
+      {blk.translatable && (
+        <button
+          onClick={(e) => {
+            e.stopPropagation()
+            actions.current.onTranslateBlocks([blk.block_id], true)
+          }}
+          className="p-1 rounded hover:bg-[var(--pw-bg-hover)] hover:text-[var(--pw-text-primary)]"
+          title="重新翻译此段"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+        </button>
+      )}
+      <button
+        onClick={(e) => {
+          e.stopPropagation()
+          actions.current.onSelectForAgent(actions.current.buildBlockContext(blk, ''), 'edit')
+        }}
+        className="px-1.5 py-0.5 rounded-full hover:bg-[var(--pw-bg-hover)] text-[var(--pw-text-primary)] font-medium"
+      >
+        @Agent
+      </button>
+      <button
+        onClick={(e) => {
+          e.stopPropagation()
+          actions.current.onLockMcpSelection(actions.current.buildBlockContext(blk, ''))
+        }}
+        className="p-1 rounded hover:bg-[var(--pw-bg-hover)] text-[var(--pw-text-secondary)] hover:text-[var(--pw-text-primary)]"
+        title="锁定此段为 MCP 选区"
+      >
+        <Lock className="w-3.5 h-3.5" />
+      </button>
+    </div>
+  )
+
+  if (isKeywords) {
+    return (
+      <div
+        key={blk.block_id}
+        data-block-id={blk.block_id}
+        ref={(el) => {
+          if (el) blockRefs.current.set(blk.block_id, el)
+          else blockRefs.current.delete(blk.block_id)
+        }}
+        onClick={() => actions.current.onBlockClick(blk)}
+        className="group relative py-2.5 px-3.5 rounded-lg bg-[var(--pw-bg-subtle)]/70 border border-[var(--pw-border)] text-sm text-[var(--pw-text-secondary)] cursor-pointer leading-relaxed"
+      >
+        {hoverPill}
+        {markBadgesRow}
+        <span className="font-semibold text-[var(--pw-text-primary)] mr-2">Keywords:</span>
+        <span className="text-[var(--pw-text-primary)]">{blk.skeleton_text}</span>
+      </div>
+    )
+  }
+
+  if (blk.kind === 'equation' && blk.math_content) {
+    const html = renderKatexHtml(blk.math_content, macros, true)
+    return (
+      <div
+        key={blk.block_id}
+        data-block-id={blk.block_id}
+        ref={(el) => {
+          if (el) blockRefs.current.set(blk.block_id, el)
+          else blockRefs.current.delete(blk.block_id)
+        }}
+        onClick={() => actions.current.onBlockClick(blk)}
+        onMouseUp={() => actions.current.handleMouseUpOnBlock(blk)}
+        className={`group relative py-4 px-3 my-2 rounded-lg transition-colors cursor-pointer ${
+          hasMarks || isTheorem || isProof
+            ? 'border-l-2 border-[var(--pw-border-strong)] pl-4'
+            : ''
+        } ${isTheorem ? 'bg-[var(--pw-bg-subtle)]/45' : ''} ${
+          isActive ? 'bg-[var(--pw-bg-subtle)]' : 'hover:bg-[var(--pw-bg-subtle)]/60'
+        }`}
+      >
+        {hoverPill}
+        {markBadgesRow}
+        <div className="flex items-center justify-between gap-4">
+          <div
+            className="flex-1 overflow-x-auto text-center text-[var(--pw-text-primary)]"
+            dangerouslySetInnerHTML={{ __html: html }}
+          />
+          {blk.label && (
+            <span className="shrink-0 font-mono text-xs text-[var(--pw-text-muted)]">
+              ({blk.label})
+            </span>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  if (blk.kind === 'opaque') {
+    return (
+      <div
+        key={blk.block_id}
+        data-block-id={blk.block_id}
+        ref={el => {
+          if (el) blockRefs.current.set(blk.block_id, el)
+          else blockRefs.current.delete(blk.block_id)
+        }}
+        onClick={() => actions.current.onBlockClick(blk)}
+        className="group relative py-2 px-3 rounded border-l-2 border-[var(--pw-border-strong)] bg-[var(--pw-bg-subtle)]/60 text-xs font-mono text-[var(--pw-text-secondary)] cursor-pointer"
+      >
+        {hoverPill}
+        {markBadgesRow}
+        <span>[LaTeX 环境 · {blk.file}:{blk.start_line}-{blk.end_line}]</span>
+      </div>
+    )
+  }
+
+  const bodyFontSizePx =
+    isAbstract || isFloat || isAlgoOrCode ? Math.max(15, Math.min(16, readingFontSize - 1)) : readingFontSize
+  const bodyTextStyle =
+    !isHeading && blk.kind !== 'title'
+      ? {
+          fontSize: `${isAbstract || isFloat || isAlgoOrCode ? 16 : bodyFontSizePx}px`,
+          lineHeight: readingLineHeight,
+        }
+      : undefined
+
+  const headingClass =
+    blk.kind === 'title'
+      ? 'text-[25px] font-bold text-[var(--pw-text-primary)] leading-snug tracking-tight pb-3 border-b border-[var(--pw-border)] mb-2'
+      : isHeading
+        ? blk.level <= 1
+          ? 'text-[20px] font-semibold text-[var(--pw-text-primary)] pt-5 pb-1 tracking-tight'
+          : blk.level === 2
+            ? 'text-[17.5px] font-semibold text-[var(--pw-text-primary)] pt-3.5'
+            : 'text-[16px] font-semibold text-[var(--pw-text-primary)] pt-2.5'
+        : 'text-[var(--pw-text-primary)]'
+
+  const fallbackSourceSegments =
+    blk.source_segments && blk.source_segments.length > 0 ? blk.source_segments : null
+
+  return (
+    <div
+      key={blk.block_id}
+      data-block-id={blk.block_id}
+      ref={(el) => {
+        if (el) blockRefs.current.set(blk.block_id, el)
+        else blockRefs.current.delete(blk.block_id)
+      }}
+      onClick={() => actions.current.onBlockClick(blk)}
+      onMouseUp={() => actions.current.handleMouseUpOnBlock(blk)}
+      className={`group relative rounded-md px-3.5 py-2.5 -mx-3.5 transition-colors cursor-pointer ${
+        isActive ? 'bg-[var(--pw-bg-subtle)]' : 'hover:bg-[var(--pw-bg-subtle)]/55'
+      } ${
+        isTheorem
+          ? 'border-l-2 border-[var(--pw-text-primary)]/70 bg-[var(--pw-bg-subtle)]/45 pl-4 my-3'
+          : isProof
+            ? 'border-l-2 border-[var(--pw-border-strong)] pl-4 my-2'
+            : hasMarks && !isAbstract
+              ? 'border-l-2 border-[var(--pw-border-strong)] pl-4'
+              : ''
+      } ${isAbstract ? 'border-l-2 border-[var(--pw-border-strong)] pl-4 my-4' : ''} ${
+        isFloat || isAlgoOrCode ? 'border-y border-[var(--pw-border)] py-3.5 my-4' : ''
+      } ${isListItem ? 'pl-5' : ''}`}
+    >
+      {hoverPill}
+      {markBadgesRow}
+
+      {isAbstract && !blk.env_title && (
+        <div className="text-[12.5px] uppercase tracking-widest font-semibold text-[var(--pw-text-secondary)] mb-1.5">
+          Abstract · 摘要
+        </div>
+      )}
+
+      {blk.env_title && (
+        <div className="text-[13px] font-semibold text-[var(--pw-text-primary)] mb-1.5 flex items-center gap-2">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-[var(--pw-bg-surface)] border border-[var(--pw-border-strong)]">
+            {isAlgoOrCode && <Code2 className="w-3.5 h-3.5 text-[var(--pw-text-secondary)]" />}
+            <span>{blk.env_title}</span>
+          </span>
+          {blk.label && (
+            <span className="font-mono text-xs font-normal text-[var(--pw-text-muted)]">
+              ({blk.label})
+            </span>
+          )}
+        </div>
+      )}
+
+      {isFloat && (
+        <div className="text-[12.5px] uppercase tracking-wider font-mono text-[var(--pw-text-secondary)] mb-1.5">
+          {blk.kind} {blk.label ? `(${blk.label})` : ''}
+        </div>
+      )}
+
+      {bilingualMode === 'stacked' && blk.skeleton_text && blk.translated_segments.length > 0 && (
+        <div
+          style={{ fontSize: `${Math.max(13, readingFontSize - 2)}px`, lineHeight: 1.65 }}
+          className="mb-2 text-[var(--pw-text-secondary)] font-normal"
+        >
+          {fallbackSourceSegments ? (
+            <SegmentRenderer
+              segments={fallbackSourceSegments}
+              macros={macros}
+              onCiteHover={(keys, rect) =>
+                setCiteHover({
+                  keys,
+                  x: Math.min(window.innerWidth - 360, Math.max(12, rect.left)),
+                  y: rect.bottom + 8,
+                })
+              }
+              onCiteLeave={() => setCiteHover(null)}
+            />
+          ) : (
+            blk.skeleton_text
+          )}
+        </div>
+      )}
+
+      {blk.translated_segments.length > 0 ? (
+        <div style={bodyTextStyle} className={`${headingClass} flex items-baseline gap-2`}>
+          {isListItem && (
+            <span className="text-[var(--pw-text-muted)] select-none shrink-0">•</span>
+          )}
+          <div className="min-w-0 flex-1">
+            <SegmentRenderer
+              segments={blk.translated_segments}
+              macros={macros}
+              onCiteHover={(keys, rect) =>
+                setCiteHover({
+                  keys,
+                  x: Math.min(window.innerWidth - 360, Math.max(12, rect.left)),
+                  y: rect.bottom + 8,
+                })
+              }
+              onCiteLeave={() => setCiteHover(null)}
+            />
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-1.5">
+          <div style={bodyTextStyle} className={`${headingClass} flex items-baseline gap-2`}>
+            {isListItem && (
+              <span className="text-[var(--pw-text-muted)] select-none shrink-0">•</span>
+            )}
+            <div className="min-w-0 flex-1">
+              {fallbackSourceSegments ? (
+                <SegmentRenderer
+                  segments={fallbackSourceSegments}
+                  macros={macros}
+                  onCiteHover={(keys, rect) =>
+                    setCiteHover({
+                      keys,
+                      x: Math.min(window.innerWidth - 360, Math.max(12, rect.left)),
+                      y: rect.bottom + 8,
+                    })
+                  }
+                  onCiteLeave={() => setCiteHover(null)}
+                />
+              ) : (
+                blk.skeleton_text || (!isAlgoOrCode ? blk.raw_tex : '')
+              )}
+            </div>
+          </div>
+          {blk.translatable && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation()
+                actions.current.onTranslateBlocks([blk.block_id])
+              }}
+              className="inline-flex items-center gap-1.5 text-[12.5px] text-[var(--pw-text-secondary)] hover:text-[var(--pw-text-primary)] underline-offset-2 hover:underline"
+            >
+              <Languages className="w-4 h-4" />
+              <span>
+                {blk.translation_status === 'error'
+                  ? `翻译失败（点击重试）：${blk.integrity_warnings[0] || ''}`
+                  : '翻译此段'}
+              </span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Collapsible monospace pseudocode / code preview for algorithm & listing blocks */}
+      {isAlgoOrCode && blk.code_content && (
+        <details
+          className="mt-2.5 rounded-lg border border-[var(--pw-border)] bg-[var(--pw-bg-subtle)]/70 overflow-hidden"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <summary className="px-3 py-2 text-[12.5px] font-medium text-[var(--pw-text-secondary)] hover:text-[var(--pw-text-primary)] cursor-pointer select-none flex items-center justify-between">
+            <span>
+              {blk.kind === 'algorithm' ? '展开算法伪代码预览' : '展开源代码预览'}（
+              {blk.code_content.split('\n').length} 行）
+            </span>
+            <span className="font-mono text-xs text-[var(--pw-text-muted)]">
+              {blk.env_name || blk.kind}
+            </span>
+          </summary>
+          <pre className="px-3.5 py-3 border-t border-[var(--pw-border)] bg-[var(--pw-bg-app)] font-mono text-[13px] leading-relaxed text-[var(--pw-text-primary)] overflow-x-auto whitespace-pre">
+            {blk.code_content}
+          </pre>
+        </details>
+      )}
+
+      {blk.translation_status === 'stale' && (
+        <button className="text-xs text-amber-600 underline" onClick={e => {
+          e.stopPropagation()
+          void actions.current.onTranslateBlocks([blk.block_id], true)
+        }}>术语已变更 · 更新本段译文</button>
+      )}
+      {!blk.integrity_ok && blk.translated_segments.length > 0 && (
+        <div
+          className="mt-1.5 inline-flex items-center gap-1.5 text-xs text-amber-600 dark:text-amber-400"
+          title={blk.integrity_warnings.join('; ')}
+        >
+          <AlertTriangle className="w-3.5 h-3.5" />
+          <span>{blk.integrity_warnings.join(' · ')}</span>
+        </div>
+      )}
+
+      {bilingualMode === 'click' && blk.skeleton_text && blk.translated_segments.length > 0 && (
+        <div className="mt-1.5">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation()
+              setExpandedBlockIds((prev) => ({
+                ...prev,
+                [blk.block_id]: !prev[blk.block_id],
+              }))
+            }}
+            className="opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity inline-flex items-center gap-1 text-[12.5px] text-[var(--pw-text-muted)] hover:text-[var(--pw-text-primary)]"
+          >
+            <ChevronDown
+              className={`w-3.5 h-3.5 transition-transform ${
+                expanded ? 'rotate-180' : ''
+              }`}
+            />
+            <span>{expanded ? '收起英文原句' : '展开英文原句'}</span>
+          </button>
+          {expanded && (
+            <div className="mt-1.5 pt-2 border-t border-[var(--pw-border)]/70 text-[13.5px] text-[var(--pw-text-secondary)] leading-relaxed">
+              {blk.skeleton_text}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+
+})

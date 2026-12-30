@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
+from functools import lru_cache
+
+from app.services import deepl
 from dataclasses import dataclass
 import hashlib
 import json
@@ -16,6 +20,17 @@ from app.db import WorkbenchDB
 from app.models.schemas import DocumentBlockView
 from app.services.latex_parser import ParsedBlock, restore_placeholders
 from app.services.settings_store import SettingsStore
+
+_batch_client: ContextVar[Optional[httpx.AsyncClient]] = ContextVar("batch_client", default=None)
+
+
+@lru_cache(maxsize=4096)
+def _term_pattern(term: str):
+    pattern = re.escape(term)
+    if re.fullmatch(r"[A-Za-z0-9\- ]+", term):
+        pattern = rf"(?<![A-Za-z0-9]){pattern}(?![A-Za-z0-9])"
+    return re.compile(pattern, re.I)
+
 
 
 @dataclass(frozen=True)
@@ -80,11 +95,7 @@ def match_glossary_terms(text: str, glossary: Sequence[Dict[str, Any]]) -> List[
         term = str(item.get("source_term", "")).strip()
         if not term:
             continue
-        if re.search(r"^[A-Za-z0-9\- ]+$", term):
-            pat = re.compile(rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])", re.IGNORECASE)
-        else:
-            pat = re.compile(re.escape(term), re.IGNORECASE)
-        if pat.search(text):
+        if _term_pattern(term).search(text):
             matched.append(item)
     matched.sort(key=lambda x: str(x["source_term"]).lower())
     return matched
@@ -98,7 +109,7 @@ def compute_content_cache_key(
     """Pure content-addressed key: independent of block_id and file path."""
     gloss_pairs = sorted(
         (str(t["source_term"]).strip().lower(), str(t["target_term"]).strip())
-        for t in matched_terms
+        for t in matched_terms if not t.get('candidate')
     )
     gloss_fp = hashlib.sha256(
         json.dumps(gloss_pairs, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -150,7 +161,8 @@ class IncrementalTranslator:
         self.db = db
         self._fallback_settings = settings
         self._store = settings_store
-        self._sem = asyncio.Semaphore(max(1, settings.concurrency))
+        self._limit = max(1, min(8, (settings_store.settings.translation if settings_store else settings).concurrency))
+        self._sem = asyncio.Semaphore(self._limit)
 
     @property
     def active_model(self) -> str:
@@ -163,7 +175,12 @@ class IncrementalTranslator:
     @property
     def effective_model_id(self) -> str:
         # Include target language in cache model fingerprint when non-zh so switching language never collides
+        t = self._store.settings.translation if self._store else self._fallback_settings
         m = self.active_model
+        if t.provider == "deepl":
+            m = "deepl:v2:xml"
+        elif t.provider != "deepseek":
+            m = f"{t.provider}:{m}"
         return m if self.target_lang == "zh" else f"{m}:{self.target_lang}"
 
     def _resolve_endpoint(self) -> Tuple[str, Optional[str], str, float]:
@@ -194,8 +211,13 @@ class IncrementalTranslator:
             if self._store
             else self._fallback_settings.provider
         )
+        if self._store:
+            limit = max(1, min(8, self._store.settings.translation.concurrency))
+            if limit != self._limit:
+                self._limit = limit
+                self._sem = asyncio.Semaphore(limit)
         t_lang = self.target_lang
-        eff_model_id = model if t_lang == "zh" else f"{model}:{t_lang}"
+        eff_model_id = self.effective_model_id
         cfg = TranslationBatchConfig(
             provider=provider,
             base_url=base_url,
@@ -211,19 +233,21 @@ class IncrementalTranslator:
 
     def build_block_views(self, blocks: Sequence[ParsedBlock]) -> List[DocumentBlockView]:
         """Hydrate parsed blocks against pure content-addressed SQLite cache in one bulk query."""
-        glossary = self.db.list_glossary()
+        glossary = [t for t in self.db.list_glossary() if not t["candidate"]]
         model_id = self.effective_model_id
 
-        key_map: Dict[str, Tuple[str, List[Dict[str, Any]]]] = {}
+        key_map: Dict[str, str] = {}
         lookup_keys: List[str] = []
         for blk in blocks:
             if blk.translatable and blk.skeleton_text:
                 matched = match_glossary_terms(blk.skeleton_text, glossary)
                 ck = compute_content_cache_key(blk.skeleton_hash, matched, model_id)
-                key_map[blk.block_id] = (ck, matched)
+                key_map[blk.block_id] = ck
                 lookup_keys.append(ck)
 
         cached_rows = self.db.get_translations_bulk(lookup_keys)
+        misses = [b.skeleton_hash for b in blocks if b.block_id in key_map and key_map[b.block_id] not in cached_rows]
+        previous = self.db.previous_translations(misses, model_id)
         views: List[DocumentBlockView] = []
 
         for blk in blocks:
@@ -258,8 +282,8 @@ class IncrementalTranslator:
                 )
                 continue
 
-            ck, _ = key_map[blk.block_id]
-            row = cached_rows.get(ck)
+            ck = key_map[blk.block_id]
+            row = cached_rows.get(ck) or previous.get(blk.skeleton_hash)
             if row:
                 restore = restore_placeholders(row["translated_skeleton"], blk.placeholders)
                 warnings: List[str] = []
@@ -291,7 +315,7 @@ class IncrementalTranslator:
                         source_segments=src_segs,
                         translated_text=restore.restored_text,
                         translated_segments=restore.segments,
-                        translation_status="cached" if restore.integrity_ok else "warning",
+                        translation_status="stale" if row["cache_key"] != ck else ("cached" if restore.integrity_ok else "warning"),
                         integrity_ok=restore.integrity_ok,
                         integrity_warnings=warnings,
                     )
@@ -360,23 +384,32 @@ class IncrementalTranslator:
             ],
         }
         is_local = _is_loopback_host(base_url)
-        async with httpx.AsyncClient(timeout=timeout_seconds, trust_env=not is_local) as client:
+        client = _batch_client.get()
+        if client is None:
+            async with httpx.AsyncClient(timeout=timeout_seconds, trust_env=not is_local) as tmp:
+                resp = await tmp.post(url, headers=headers, json=payload)
+        else:
             resp = await client.post(url, headers=headers, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-            try:
-                content = data["choices"][0]["message"]["content"]
-                if not isinstance(content, str):
-                    raise ValueError("Translation content must be text")
-                return content
-            except (KeyError, IndexError, TypeError) as exc:
-                raise ValueError("Invalid translation response") from exc
+        resp.raise_for_status()
+        data = resp.json()
+        try:
+            content = data["choices"][0]["message"]["content"]
+            if not isinstance(content, str):
+                raise ValueError("Translation content must be text")
+            return content
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ValueError("Invalid translation response") from exc
 
     async def test_connection(self) -> Dict[str, Any]:
         base_url, api_key, model, _ = self._resolve_endpoint()
         if not api_key:
             return {"ok": False, "message": "未配置 API Key（请填写 Key 或配置环境变量）"}
         try:
+            cfg = self.freeze_batch_config()
+            if cfg.provider == "deepl":
+                async with httpx.AsyncClient(timeout=cfg.timeout_seconds) as client:
+                    reply, = await deepl.translate(client, cfg, [deepl.protect("Hello world.", [])])
+                return {"ok": True, "model": "DeepL", "base_url": base_url, "sample": reply}
             reply = await self._call_llm('Target (test) to translate:\nHello world.')
             return {"ok": True, "model": model, "base_url": base_url, "sample": reply[:120]}
         except Exception as exc:
@@ -391,7 +424,10 @@ class IncrementalTranslator:
     ) -> str:
         parts: List[str] = []
         if matched_terms:
-            gloss_lines = [f"- {t['source_term']} -> {t['target_term']}" for t in matched_terms[:20]]
+            required = [t for t in matched_terms if not t.get("candidate")]
+            hints = [t for t in matched_terms if t.get("candidate")][:20]
+            matched_terms = required + hints
+            gloss_lines = [f"- {t['source_term']} -> {t['target_term']}" for t in matched_terms]
             parts.append("Locked/Recommended Glossary (MUST follow):\n" + "\n".join(gloss_lines))
         if prev_context and prev_context[0] and prev_context[1]:
             parts.append(
@@ -412,6 +448,7 @@ class IncrementalTranslator:
         prev_context: Optional[Tuple[str, str]] = None,
         force: bool = False,
         batch_config: Optional[TranslationBatchConfig] = None,
+        should_continue: Optional[Callable[[], bool]] = None,
     ) -> DocumentBlockView:
         """Translate a single block with frozen language/model/endpoint snapshot, glossary constraint, and retry."""
         # Freeze target language, effective model_id, endpoint & system prompt for the entire async call
@@ -424,11 +461,6 @@ class IncrementalTranslator:
 
         glossary = self.db.list_glossary()
         matched_terms = match_glossary_terms(block.skeleton_text, glossary)
-        initial_locked_matched = {
-            str(g["source_term"]).strip().lower(): str(g["target_term"]).strip()
-            for g in matched_terms
-            if g.get("locked")
-        }
         cache_key = compute_content_cache_key(block.skeleton_hash, matched_terms, frozen_model_id)
 
         if not force:
@@ -437,7 +469,14 @@ class IncrementalTranslator:
                 restore = restore_placeholders(cached["translated_skeleton"], block.placeholders)
                 return self._make_view(block, cache_key, restore)
 
+        if cfg.provider == "deepl":
+            async with httpx.AsyncClient(timeout=cfg.timeout_seconds) as client:
+                text, = await deepl.translate(client, cfg, [deepl.protect(block.skeleton_text, matched_terms)])
+            return self._store_deepl(block, text, matched_terms, cfg)
+
         async def _invoke_llm(p_text: str) -> str:
+            if should_continue is not None and not should_continue():
+                raise PermissionError("工程或信任状态已变化，已停止翻译。")
             assert_translation_endpoint_allowed(cfg)
             return await self._call_llm(
                 p_text, system_prompt=frozen_system_prompt, endpoint=frozen_endpoint, batch_config=cfg,
@@ -456,6 +495,8 @@ class IncrementalTranslator:
                     repair_parts.append(f"Missing placeholders: {', '.join(restore.missing)}")
                 if restore.unexpected:
                     repair_parts.append(f"Unexpected placeholders: {', '.join(restore.unexpected)}")
+                if restore.duplicated:
+                    repair_parts.append(f"Duplicated placeholders: {', '.join(restore.duplicated)}")
                 repair_prompt = self._build_user_prompt(
                     block,
                     matched_terms,
@@ -467,10 +508,11 @@ class IncrementalTranslator:
                 restore2 = restore_placeholders(translated_skeleton2, block.placeholders)
                 if restore2.integrity_ok or len(restore2.missing) < len(restore.missing):
                     restore = restore2
+                    translated_skeleton = translated_skeleton2
                     new_terms = new_terms2 or new_terms
 
             # Persist newly discovered domain terms without overriding user locks
-            for nt in new_terms:
+            for nt in (new_terms if restore.integrity_ok and translated_skeleton.strip() else []):
                 if len(nt["source"]) >= 3 and len(nt["target"]) >= 2:
                     self.db.upsert_glossary_term(
                         nt["source"],
@@ -479,56 +521,30 @@ class IncrementalTranslator:
                         respect_lock=True,
                     )
 
-            # Recompute matched glossary & cache key strictly under frozen_model_id,
-            # while verifying user-locked glossary terms did not drift during the async LLM wait!
-            post_glossary = self.db.list_glossary()
-            post_matched = match_glossary_terms(block.skeleton_text, post_glossary)
-            post_locked_matched = {
-                str(g["source_term"]).strip().lower(): str(g["target_term"]).strip()
-                for g in post_matched
-                if g.get("locked")
-            }
-            locked_glossary_drifted = post_locked_matched != initial_locked_matched
-
-            if locked_glossary_drifted:
-                # Locked terms changed mid-flight: store stale translation ONLY under the pre-flight cache_key
-                # so the new locked-term post_cache_key is NEVER polluted with stale terminology.
+            # Only the exact constraints sent in the request can identify its reply.
+            # Candidates are hints, never a reason to evict earlier translations.
+            if not translated_skeleton.strip() or not restore.normalized_skeleton.strip():
+                raise ValueError("翻译服务返回空译文。")
+            if restore.integrity_ok or not self.db.get_translation(cache_key):
                 self.db.put_translation(
-                    cache_key=cache_key,
-                    skeleton_hash=block.skeleton_hash,
-                    source_skeleton=block.skeleton_text,
-                    translated_skeleton=restore.normalized_skeleton,
-                    matched_terms=[str(t["source_term"]) for t in matched_terms],
-                    integrity_ok=restore.integrity_ok,
-                    model_id=frozen_model_id,
+                    cache_key=cache_key, skeleton_hash=block.skeleton_hash,
+                    source_skeleton=block.skeleton_text, translated_skeleton=restore.normalized_skeleton,
+                    matched_terms=[str(t["source_term"]) for t in matched_terms if not t.get("candidate")],
+                    integrity_ok=restore.integrity_ok, model_id=frozen_model_id,
                 )
-                return self._make_view(block, cache_key, restore)
+            return self._make_view(block, cache_key, restore)
 
-            post_cache_key = compute_content_cache_key(
-                block.skeleton_hash, post_matched, frozen_model_id
-            )
-            post_term_names = [str(t["source_term"]) for t in post_matched]
-
-            self.db.put_translation(
-                cache_key=post_cache_key,
-                skeleton_hash=block.skeleton_hash,
-                source_skeleton=block.skeleton_text,
-                translated_skeleton=restore.normalized_skeleton,
-                matched_terms=post_term_names,
-                integrity_ok=restore.integrity_ok,
-                model_id=frozen_model_id,
-            )
-            if post_cache_key != cache_key:
-                self.db.put_translation(
-                    cache_key=cache_key,
-                    skeleton_hash=block.skeleton_hash,
-                    source_skeleton=block.skeleton_text,
-                    translated_skeleton=restore.normalized_skeleton,
-                    matched_terms=[str(t["source_term"]) for t in matched_terms],
-                    integrity_ok=restore.integrity_ok,
-                    model_id=frozen_model_id,
-                )
-            return self._make_view(block, post_cache_key, restore)
+    def _store_deepl(self, block, text, terms, cfg):
+        restore = restore_placeholders(text, block.placeholders)
+        if not restore.integrity_ok:
+            raise ValueError("DeepL 译文占位符校验失败。")
+        key = compute_content_cache_key(block.skeleton_hash, terms, cfg.effective_model_id)
+        self.db.put_translation(
+            cache_key=key, skeleton_hash=block.skeleton_hash, source_skeleton=block.skeleton_text,
+            translated_skeleton=restore.normalized_skeleton, integrity_ok=True,
+            matched_terms=[t["source_term"] for t in terms], model_id=cfg.effective_model_id,
+        )
+        return self._make_view(block, key, restore)
 
     def _make_view(
         self,
@@ -586,67 +602,115 @@ class IncrementalTranslator:
         results: List[DocumentBlockView] = []
         prev_context: Optional[Tuple[str, str]] = None
 
-        glossary = self.db.list_glossary()
-        for blk in all_blocks:
-            if should_continue is not None and not should_continue():
-                break
-            if not blk.translatable or not blk.skeleton_text:
-                continue
-            matched = match_glossary_terms(blk.skeleton_text, glossary)
-            ck = compute_content_cache_key(blk.skeleton_hash, matched, cfg.effective_model_id)
+        glossary = [t for t in self.db.list_glossary() if not t["candidate"]]
+        targets = [b for b in all_blocks if b.block_id in target_set and b.translatable and b.skeleton_text]
+        if not targets:
+            return []
 
-            if blk.block_id not in target_set:
-                cached = self.db.get_translation(ck)
-                if cached:
-                    prev_context = (blk.skeleton_text, cached["translated_skeleton"])
-                continue
+        def cache_info(block):
+            terms = match_glossary_terms(block.skeleton_text, glossary)
+            return compute_content_cache_key(block.skeleton_hash, terms, cfg.effective_model_id), terms
 
-            try:
-                view = await self.translate_block(
-                    blk,
-                    prev_context=prev_context,
-                    force=force,
-                    batch_config=cfg,
-                )
-                if should_continue is not None and not should_continue():
-                    break
-                # Refresh prev_context using normalized translated skeleton
-                cached_now = self.db.get_translation(view.cache_key)
-                if cached_now:
-                    prev_context = (blk.skeleton_text, cached_now["translated_skeleton"])
-                glossary = self.db.list_glossary()
+        def active():
+            return should_continue is None or should_continue()
+
+        async def emit(view):
+            if active():
                 results.append(view)
                 if on_block_done:
                     await on_block_done(view)
-            except PermissionError:
-                raise
-            except Exception as exc:
-                if should_continue is not None and not should_continue():
-                    break
-                err_view = DocumentBlockView(
-                    block_id=blk.block_id,
-                    file=blk.file,
-                    kind=blk.kind,
-                    start_line=blk.start_line,
-                    end_line=blk.end_line,
-                    raw_tex=blk.raw_tex,
-                    skeleton_text=blk.skeleton_text,
-                    skeleton_hash=blk.skeleton_hash,
-                    cache_key=ck,
-                    translatable=True,
-                    label=blk.label,
-                    level=blk.level,
-                    env_name=blk.env_name,
-                    env_title=blk.env_title,
-                    math_content=blk.math_content,
-                    caption_raw=blk.caption_raw,
-                    code_content=blk.code_content,
-                    source_segments=restore_placeholders(blk.skeleton_text, blk.placeholders).segments,
-                    translation_status="error",
-                    integrity_ok=False,
-                    integrity_warnings=[str(exc)[:200]],
-                )
-                results.append(err_view)
-                if on_block_done:
-                    await on_block_done(err_view)
+
+        def failure(block, key, exc):
+            view = self._make_view(block, key, restore_placeholders(block.skeleton_text, block.placeholders))
+            return view.model_copy(update=dict(translation_status="error", integrity_ok=False,
+                                               translated_text=None, translated_segments=[],
+                                               integrity_warnings=[str(exc)[:200]]))
+
+        async with httpx.AsyncClient(timeout=cfg.timeout_seconds, trust_env=not _is_loopback_host(cfg.base_url)) as client:
+            if cfg.provider == "deepl":
+                # Deduplicate identical skeletons, preserve order and cap both text count and wire bytes.
+                prepared = [(b, *cache_info(b)) for b in targets]
+                hits = {} if force else self.db.get_translations_bulk([k for _, k, _ in prepared])
+                todo = {}
+                for b, k, terms in prepared:
+                    if k not in hits and k not in todo:
+                        todo[k] = deepl.protect(b.skeleton_text, terms)
+                replies = {}
+                for block, key, terms in prepared:
+                    if not active():
+                        break
+                    if key in hits:
+                        await emit(self._make_view(block, key, restore_placeholders(
+                            hits[key]["translated_skeleton"], block.placeholders)))
+                        continue
+                    if key not in replies:
+                        group = {}
+                        size = 256
+                        for k, item in todo.items():
+                            cost = len(json.dumps(item[0], ensure_ascii=False).encode()) + 1
+                            if group and (len(group) >= 50 or size + cost > 128 * 1024):
+                                break
+                            group[k] = item
+                            size += cost
+                        for k in group:
+                            del todo[k]
+                        try:
+                            assert_translation_endpoint_allowed(cfg)
+                            async with self._sem:
+                                if not active():
+                                    break
+                                values = await deepl.translate(client, cfg, list(group.values()))
+                            replies.update(zip(group, values))
+                        except PermissionError:
+                            raise
+                        except Exception as exc:
+                            replies.update(dict.fromkeys(group, exc))
+                    try:
+                        if isinstance(replies[key], Exception):
+                            raise replies[key]
+                        view = self._store_deepl(block, replies[key], terms, cfg)
+                    except Exception as exc:
+                        view = failure(block, key, exc)
+                    await emit(view)
+                return results
+
+            # Keep context local. Never scan and match a whole paper to translate one visible paragraph.
+            from collections import deque
+            context = {}
+            gap = deque(maxlen=12)
+            for b in all_blocks:
+                if not b.translatable or not b.skeleton_text:
+                    continue
+                if b.block_id in target_set:
+                    if gap:
+                        context[b.block_id] = [(other, cache_info(other)[0]) for other in gap]
+                        gap.clear()
+                    if b is targets[-1]:
+                        break
+                else:
+                    gap.append(b)
+            rows = self.db.get_translations_bulk([k for group in context.values() for _, k in group])
+            token = _batch_client.set(client)
+            try:
+                for blk in targets:
+                    if not active():
+                        break
+                    for other, key in reversed(context.get(blk.block_id, [])):
+                        if key in rows:
+                            prev_context = (other.skeleton_text, rows[key]["translated_skeleton"])
+                            break
+                    try:
+                        view = await self.translate_block(
+                            blk, prev_context=prev_context, force=force, batch_config=cfg, should_continue=active,
+                        )
+                        current = self.db.get_translation(view.cache_key)
+                        if current:
+                            prev_context = (blk.skeleton_text, current["translated_skeleton"])
+                    except PermissionError:
+                        raise
+                    except Exception as exc:
+                        view = failure(blk, cache_info(blk)[0], exc)
+                    await emit(view)
+            finally:
+                _batch_client.reset(token)
         return results

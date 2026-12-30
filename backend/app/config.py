@@ -37,16 +37,21 @@ def get_writable_demo_dir() -> Path:
     bundled = (get_bundle_root() / "samples" / "demo-paper").resolve()
     if not is_frozen_runtime():
         return bundled
-    user_demo = (Path.home() / WORKBENCH_DIR_NAME / "demo-paper").resolve()
-    if not (user_demo / "main.tex").exists() and bundled.exists():
-        user_demo.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(
-            bundled,
-            user_demo,
-            dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns(WORKBENCH_DIR_NAME, "*.pdf", "*.aux", "*.log", "*.synctex*"),
-        )
-    return user_demo
+    base = Path.home() / WORKBENCH_DIR_NAME
+    base.mkdir(parents=True, exist_ok=True)
+    # Never merge templates into a user's existing directory, even after a rename.
+    for index in range(1, 1001):
+        dest = base / ("demo-paper" if index == 1 else f"demo-paper-{index}")
+        if (dest / "main.tex").is_file():
+            return dest.resolve()
+        if dest.exists() or dest.is_symlink():
+            continue
+        try:
+            shutil.copytree(bundled, dest, ignore=shutil.ignore_patterns(WORKBENCH_DIR_NAME, "*.pdf", "*.aux", "*.log", "*.synctex*"))
+            return dest.resolve()
+        except FileExistsError:
+            continue
+    raise FileExistsError("无法创建空白演示目录，请检查本地演示工程。")
 
 
 @dataclass

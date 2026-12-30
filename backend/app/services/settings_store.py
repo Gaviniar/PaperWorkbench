@@ -10,6 +10,9 @@ from typing import Any, Dict, List, Literal, Optional, Tuple
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
+from app.services.secrets_store import protect, reveal
+
+_SECRET_FIELDS = (("translation", "api_key"), ("providers", "custom_api_key"))
 
 GLOBAL_DIR = (Path.home() / ".paper-workbench").resolve()
 GLOBAL_SETTINGS_PATH = GLOBAL_DIR / "settings.json"
@@ -149,7 +152,7 @@ class ProviderSettings(BaseModel):
 
 
 class GlobalTranslationSettings(BaseModel):
-    provider: Literal["deepseek", "ollama", "custom"] = "deepseek"
+    provider: Literal["deepseek", "deepl", "ollama", "custom"] = "deepseek"
     base_url: str = "https://api.deepseek.com"
     api_key: str = ""
     api_key_env: str = "DEEPSEEK_API_KEY"
@@ -216,6 +219,7 @@ class SettingsStore:
 
     def __init__(self, path: Path = GLOBAL_SETTINGS_PATH) -> None:
         self.path = path
+        self._unreadable = False
         self._needs_persist = False
         self._settings = self._load()
         if self._needs_persist:
@@ -229,6 +233,12 @@ class SettingsStore:
         if self.path.exists():
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
+                for section, key in _SECRET_FIELDS:
+                    obj = raw.get(section, {})
+                    if blob := obj.pop(key + "_dpapi", ""):
+                        obj[key] = reveal(blob)
+                    elif obj.get(key) and os.name == "nt":
+                        self._needs_persist = True
                 loaded = GlobalSettings.model_validate(raw)
                 # Ensure all default shortcut keys exist
                 merged_sc = default_shortcuts()
@@ -264,7 +274,8 @@ class SettingsStore:
                     self._needs_persist = True
                 return loaded
             except Exception:
-                pass
+                self._unreadable = True
+                self._needs_persist = False
         return GlobalSettings()
 
     @property
@@ -273,12 +284,23 @@ class SettingsStore:
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps(self._settings.model_dump(), indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        os.replace(tmp, self.path)
+        if self._unreadable:
+            raise OSError("原设置或凭据无法读取，已阻止覆盖。请先备份 settings.json 并检查用户账户。")
+        data = self._settings.model_dump()
+        for section, key in _SECRET_FIELDS:
+            value = data[section].pop(key, "")
+            if value and os.name == "nt":
+                blob = protect(value)
+                if reveal(blob) != value:
+                    raise OSError("凭据加密验证失败。")
+                data[section][key + "_dpapi"] = blob
+        import tempfile
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, delete=False) as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        try:
+            os.replace(f.name, self.path)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
 
     def to_public_dict(self) -> Dict[str, Any]:
         """Serialize settings for frontend with API keys masked and accurate origin-bound env-fallback metadata."""
@@ -359,6 +381,13 @@ class SettingsStore:
             for extra in ("api_key_masked", "has_stored_api_key", "has_env_api_key"):
                 tp.pop(extra, None)
             cur["translation"].update(tp)
+            if cur["translation"]["provider"] == "deepl":
+                from app.services.deepl import endpoint
+                endpoint(cur["translation"]["base_url"])
+                cur["translation"]["model"] = "DeepL"
+                if submitted_env.upper() == "DEEPL_AUTH_KEY":
+                    cur["translation"]["api_key_env"] = "DEEPL_AUTH_KEY"
+                    cur["translation"]["api_key_env_bound_origin"] = new_origin_str
 
         if "providers" in patch and isinstance(patch["providers"], dict):
             pp = dict(patch["providers"])
@@ -394,8 +423,13 @@ class SettingsStore:
             merged.update(patch["shortcuts"])
             cur["shortcuts"] = merged
 
+        previous = self._settings
         self._settings = GlobalSettings.model_validate(cur)
-        self.save()
+        try:
+            self.save()
+        except Exception:
+            self._settings = previous
+            raise
         return self._settings
 
     def resolve_translation_api_key(self) -> Optional[str]:
@@ -412,7 +446,12 @@ class SettingsStore:
         cur_origin_str = f"{cur_origin[0]}://{cur_origin[1]}:{cur_origin[2]}" if cur_origin else ""
         # Strict Origin binding for default DEEPSEEK_API_KEY env fallback:
         # NEVER leak DEEPSEEK_API_KEY to a non-DeepSeek provider or third-party base_url!
-        if env_name == "DEEPSEEK_API_KEY":
+        if env_name.upper() == "DEEPL_AUTH_KEY":
+            if t.provider != "deepl" or cur_origin not in (
+                ("https", "api-free.deepl.com", 443), ("https", "api.deepl.com", 443)
+            ):
+                return None
+        elif env_name.upper() == "DEEPSEEK_API_KEY":
             if t.provider != "deepseek" or cur_origin != ("https", "api.deepseek.com", 443):
                 return None
         else:
@@ -424,6 +463,8 @@ class SettingsStore:
 
     def _can_share_translation_key_with_custom(self) -> bool:
         """Allow reusing the translation API key ONLY when custom URL is empty or matches exact (scheme, host, port)."""
+        if self._settings.translation.provider == "deepl":
+            return False
         custom_url = (self._settings.providers.custom_api_base_url or "").strip()
         if not custom_url:
             return True

@@ -37,6 +37,11 @@ _SEMVER_RE = re.compile(
 _update_apply_lock = asyncio.Lock()
 
 
+def _pending(root: Path) -> Path:
+    identity = hashlib.sha256(str(root.resolve()).encode()).hexdigest()
+    return root / ".paper-workbench" / f"upgrade-{identity}.pending"
+
+
 def get_updates_download_dir() -> Path:
     return (Path.home() / WORKBENCH_DIR_NAME / "updates").resolve()
 
@@ -50,6 +55,11 @@ def get_current_version(repo_root: Optional[Path] = None) -> str:
         candidates.append(get_bundle_root() / "VERSION")
         candidates.append(REPO_ROOT / "VERSION")
     for ver_file in candidates:
+        marker = _pending(ver_file.parent)
+        if not is_frozen_runtime() and marker.is_file():
+            version = marker.read_text(encoding="utf-8").strip()
+            if _SEMVER_RE.fullmatch(version):
+                return version
         if ver_file.exists():
             raw = ver_file.read_text(encoding="utf-8", errors="ignore").strip()
             if raw:
@@ -200,12 +210,18 @@ def _inspect_git_checkout(repo_root: Path = REPO_ROOT, *, packaged: Optional[boo
         }
     try:
         rc_s, out_s, _ = _run_cmd_sync([git_bin, "status", "--porcelain"], cwd=repo_root, timeout=10.0)
+        if rc_s != 0:
+            raise RuntimeError("git status failed")
         dirty_files = [line[3:].strip() for line in out_s.splitlines() if line.strip()][:12] if rc_s == 0 else []
         rc_b, out_b, _ = _run_cmd_sync(
             [git_bin, "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_root, timeout=10.0
         )
-        branch = out_b if rc_b == 0 else ""
+        if rc_b != 0 or not out_b:
+            raise RuntimeError("git branch unavailable")
+        branch = out_b
         rc_r, out_r, _ = _run_cmd_sync([git_bin, "remote"], cwd=repo_root, timeout=10.0)
+        if rc_r != 0:
+            raise RuntimeError("git remote unavailable")
         remotes = {line.strip() for line in out_r.splitlines() if line.strip()} if rc_r == 0 else set()
         return {
             "git_available": True,
@@ -371,6 +387,7 @@ async def check_for_updates(
                 {
                     "name": str(a.get("name") or ""),
                     "size": int(a.get("size") or 0),
+                    "digest": str(a.get("digest") or "").lower(),
                     "download_url": str(a.get("browser_download_url") or ""),
                 }
             )
@@ -434,6 +451,7 @@ async def download_and_verify_installer(
     allowed_download_hosts: FrozenSet[str] = ALLOWED_GITHUB_DOWNLOAD_HOSTS,
     require_https_downloads: bool = True,
     timeout: float = 300.0,
+    expected: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Download latest Windows/platform installer from official GitHub domains and strictly verify SHA-256."""
     async with _update_apply_lock:
@@ -482,6 +500,13 @@ async def download_and_verify_installer(
                 "error": "该 Release 缺少 SHA256SUMS.txt 校验文件，已拒绝未经校验的安装包自动下载。",
             }
 
+        if expected is not None and (
+            any(expected.get(k) != check.get(k) for k in ("github_repo", "tag_name", "recommended_asset", "checksums_asset"))
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", installer_asset.get("digest", ""))
+            or installer_asset["name"] != f"PaperWorkbench-Setup-{check['latest_version']}.exe"
+        ):
+            return {"ok": False, "verified": False, "current_version": current_version,
+                    "latest_version": check["latest_version"], "error": "发布目标已变更或缺少摘要，请重新检查更新。"}
         raw_name = Path(str(installer_asset["name"])).name
         if not _SAFE_FILENAME_RE.match(raw_name):
             return {
@@ -500,14 +525,16 @@ async def download_and_verify_installer(
 
         try:
             async with httpx.AsyncClient(timeout=timeout, trust_env=True) as client:
-                sums_bytes, _ = await _fetch_verified_stream(
+                sums_bytes, sums_sha = await _fetch_verified_stream(
                     client,
                     str(checksums_asset["download_url"]),
                     headers=headers,
                     allowed_hosts=allowed_download_hosts,
                     require_https=require_https_downloads,
                 )
-                sums_map = parse_sha256sums((sums_bytes or b"").decode("utf-8", errors="ignore"))
+                if checksums_asset.get("digest") and checksums_asset["digest"] != "sha256:" + sums_sha:
+                    raise ValueError("GitHub 校验文件摘要不一致。")
+                sums_map = parse_sha256sums((sums_bytes or b"").decode("utf-8"))
                 expected_sha = sums_map.get(raw_name.lower())
                 if not expected_sha:
                     return {
@@ -527,6 +554,8 @@ async def download_and_verify_installer(
                     dest_file=part_path,
                 )
 
+                if installer_asset.get("digest") and installer_asset["digest"] != "sha256:" + actual_sha.lower():
+                    raise ValueError("GitHub 安装包摘要不一致。")
                 if actual_sha.lower() != expected_sha.lower():
                     try:
                         part_path.unlink(missing_ok=True)
@@ -547,6 +576,7 @@ async def download_and_verify_installer(
                 return {
                     "ok": True,
                     "verified": True,
+                    "github_repo": check["github_repo"],
                     "current_version": current_version,
                     "latest_version": check["latest_version"],
                     "tag_name": check["tag_name"],
@@ -692,7 +722,8 @@ async def apply_github_update(
                 "error": f"未找到 Release 标签 {target_tag} 对应的提交：{err_rev}",
             }
 
-        if target_commit == prev_head:
+        marker = _pending(repo_root)
+        if target_commit == prev_head and not marker.exists():
             return {
                 "ok": True,
                 "already_up_to_date": True,
@@ -719,6 +750,28 @@ async def apply_github_update(
                 "error": f"本地分支与 {target_tag} 存在分叉（无法安全快进合并），已中止以保护本地提交。",
             }
 
+        def failed(message):
+            return dict(ok=False, previous_version=previous_version, updated_to=previous_version,
+                        tag_name=target_tag, needs_restart=False, steps=steps, error=message)
+
+        jobs = []
+        if not skip_install_steps:
+            npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+            uv = shutil.which("uv")
+            if not npm or not uv:
+                return failed("更新需要 uv 和 npm，请先安装。")
+            rc, version, _ = await _run_cmd([git_bin, "show", f"{target_commit}:VERSION"], cwd=repo_root, timeout=15)
+            if rc or version.strip().lstrip("vV") != target_tag.lstrip("vV"):
+                return failed("目标提交的版本号与标签不一致。")
+            jobs = [
+                ("backend", [uv, "sync", "--frozen", "--inexact"]),
+                ("frontend", [npm, "ci"]),
+                ("frontend", [npm, "run", "build"]),
+                ("desktop", [npm, "install", "--no-save", "--no-audit"]),
+            ]
+            marker.parent.mkdir(exist_ok=True)
+            marker.write_text(previous_version, encoding="utf-8")
+
         if git_info["git_branch"] and git_info["git_branch"] != "HEAD":
             rc_upd, _, err_upd = await _run_cmd(
                 [git_bin, "merge", "--ff-only", target_commit],
@@ -742,52 +795,15 @@ async def apply_github_update(
             }
         steps.append(f"已快进更新源码至 {target_tag}")
 
-        rc_diff, diff_out, _ = await _run_cmd(
-            [git_bin, "diff", "--name-only", f"{prev_head}..HEAD"],
-            cwd=repo_root,
-            timeout=15.0,
-        )
-        changed_files = [ln.strip() for ln in diff_out.splitlines() if ln.strip()] if rc_diff == 0 else []
-
-        if not skip_install_steps:
-            npm_bin = shutil.which("npm.cmd" if os.name == "nt" else "npm") or shutil.which("npm")
-            uv_bin = shutil.which("uv")
-
-            if any(f in ("backend/pyproject.toml", "backend/uv.lock") for f in changed_files) and uv_bin:
-                rc_uv, _, err_uv = await _run_cmd([uv_bin, "sync"], cwd=repo_root / "backend", timeout=300.0)
-                if rc_uv == 0:
-                    steps.append("已同步后端 Python 依赖 (uv sync)")
-                else:
-                    steps.append(f"提示：后端依赖同步返回非零状态（{err_uv[:120]}）")
-
-            if npm_bin and any(f in ("frontend/package.json", "frontend/package-lock.json") for f in changed_files):
-                rc_ni, _, err_ni = await _run_cmd([npm_bin, "install"], cwd=repo_root / "frontend", timeout=300.0)
-                if rc_ni == 0:
-                    steps.append("已更新前端 npm 依赖")
-                else:
-                    steps.append(f"提示：前端依赖更新返回非零状态（{err_ni[:120]}）")
-
-            if npm_bin and any(f in ("desktop/package.json", "desktop/package-lock.json") for f in changed_files):
-                rc_di, _, err_di = await _run_cmd([npm_bin, "install"], cwd=repo_root / "desktop", timeout=300.0)
-                if rc_di == 0:
-                    steps.append("已更新桌面端 npm 依赖")
-                else:
-                    steps.append(f"提示：桌面端依赖更新返回非零状态（{err_di[:120]}）")
-
-            frontend_dist_index = repo_root / "frontend" / "dist" / "index.html"
-            if npm_bin and (any(f.startswith("frontend/") for f in changed_files) or not frontend_dist_index.exists()):
-                rc_bd, _, err_bd = await _run_cmd([npm_bin, "run", "build"], cwd=repo_root / "frontend", timeout=300.0)
-                if rc_bd != 0:
-                    return {
-                        "ok": False,
-                        "previous_version": previous_version,
-                        "updated_to": get_current_version(repo_root),
-                        "tag_name": target_tag,
-                        "needs_restart": False,
-                        "steps": steps,
-                        "error": f"源码已更新至 {target_tag}，但前端构建失败：{err_bd[:240]}",
-                    }
-                steps.append("已重新构建前端生产包 (frontend/dist)")
+        for folder, cmd in jobs:
+            try:
+                rc, _, err = await _run_cmd(cmd, cwd=repo_root / folder, timeout=300.0)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return failed(f"{folder} 更新失败，请重试。{exc}")
+            if rc:
+                return failed(f"{folder} 更新失败，修复后可重试同一版本。{err[:200]}")
+            steps.append(f"{folder} · {cmd[1]} 完成")
+        marker.unlink(missing_ok=True)
 
         new_version = get_current_version(repo_root)
         return {

@@ -1,6 +1,7 @@
-const { app, BrowserWindow, Notification, dialog, ipcMain, nativeTheme, shell } = require('electron')
+const { app, safeStorage, BrowserWindow, Notification, dialog, ipcMain, nativeTheme, shell } = require('electron')
 const { spawn, execFileSync } = require('child_process')
 const fs = require('fs')
+const crypto = require('node:crypto')
 const http = require('http')
 const net = require('net')
 const os = require('os')
@@ -188,6 +189,10 @@ async function ensureBackendRunning() {
   }
 
   activePort = await findFreePort(PREFERRED_PORT)
+  if (IS_DEV && activePort !== PREFERRED_PORT) {
+    backendLogs.push('开发端口被占用，请使用 -Port 指定空闲端口，以便 Vite 和后端使用相同配置。')
+    return { ok: false, reused: false, pid: null }
+  }
   backendUrl = `http://127.0.0.1:${activePort}`
   frontendUrl = IS_DEV ? 'http://127.0.0.1:5173' : backendUrl
 
@@ -271,11 +276,10 @@ function titleBarOverlayForTheme(theme) {
 
 function isAllowedLocalUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') return false
-  if (rawUrl.startsWith('file://')) return true
   try {
     const parsed = new URL(rawUrl)
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
-    return parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost'
+    return parsed.origin === new URL(frontendUrl).origin && parsed.pathname === '/' &&
+      !parsed.username && !parsed.password
   } catch {
     return false
   }
@@ -298,7 +302,7 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   }
 
@@ -309,6 +313,7 @@ function createWindow() {
   }
 
   mainWindow = new BrowserWindow(winOptions)
+  mainWindow.webContents.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false))
   mainWindow.setMenuBarVisibility(false)
 
   // Security: block all non-localhost navigations and popups inside Electron, delegating external http(s) to OS browser
@@ -328,6 +333,17 @@ function createWindow() {
     }
   })
 
+  mainWindow.webContents.on('will-redirect', (event, url) => {
+    if (!isAllowedLocalUrl(url)) event.preventDefault()
+  })
+  mainWindow.webContents.on('will-prevent-unload', event => {
+    const choice = dialog.showMessageBoxSync(mainWindow, {
+      type: 'warning', buttons: ['继续编辑', '离开'], defaultId: 0, cancelId: 0,
+      message: '仍有未保存的源码草稿，确定离开吗？',
+    })
+    if (choice === 1) event.preventDefault()
+  })
+
   mainWindow.loadFile(path.join(__dirname, 'splash.html'))
 
   mainWindow.on('focus', () => {
@@ -344,7 +360,44 @@ function createWindow() {
 }
 
 // IPC Handlers
-ipcMain.handle('pw:open-folder-dialog', async () => {
+function trusted(event) {
+  return !!mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents &&
+    event.senderFrame === event.sender.mainFrame && isAllowedLocalUrl(event.senderFrame.url)
+}
+
+function handleTrusted(channel, handler) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!trusted(event)) throw new Error('无效的桌面请求来源')
+    return handler(event, ...args)
+  })
+}
+
+// Synchronous flush is also available during beforeunload. Never use a renderer-supplied file path.
+ipcMain.on('pw:drafts', (event, root, value) => {
+  const reply = () => {
+    if (!trusted(event) || typeof root !== 'string' || !root) return null
+    try {
+      const dir = path.join(app.getPath('userData'), 'drafts')
+      const file = path.join(dir, crypto.createHash('sha256').update(root).digest('hex') + '.bin')
+      if (value === undefined && !fs.existsSync(file)) return ''
+      if (!safeStorage.isEncryptionAvailable() ||
+          (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text')) return
+      if (value === undefined) return safeStorage.decryptString(fs.readFileSync(file))
+      if (typeof value !== 'string') return
+      if (value) {
+        fs.mkdirSync(dir, { recursive: true })
+        fs.writeFileSync(file + '.tmp', safeStorage.encryptString(value))
+        fs.renameSync(file + '.tmp', file)
+      } else if (fs.existsSync(file)) fs.unlinkSync(file)
+      return true
+    } catch {
+      return null
+    }
+  }
+  event.returnValue = reply() ?? null
+})
+
+handleTrusted('pw:open-folder-dialog', async () => {
   if (!mainWindow) return null
   const result = await dialog.showOpenDialog(mainWindow, {
     title: '选择本地 LaTeX 论文目录',
@@ -354,7 +407,7 @@ ipcMain.handle('pw:open-folder-dialog', async () => {
   return result.filePaths[0]
 })
 
-ipcMain.handle('pw:open-file-dialog', async (_ev, title) => {
+handleTrusted('pw:open-file-dialog', async (_ev, title) => {
   if (!mainWindow) return null
   const result = await dialog.showOpenDialog(mainWindow, {
     title: title || '选择可执行文件',
@@ -364,11 +417,11 @@ ipcMain.handle('pw:open-file-dialog', async (_ev, title) => {
   return result.filePaths[0]
 })
 
-ipcMain.handle('pw:get-recent-projects', () => readRecentProjects())
-ipcMain.handle('pw:add-recent-project', (_ev, dirPath) => addRecentProject(dirPath))
-ipcMain.handle('pw:remove-recent-project', (_ev, dirPath) => removeRecentProject(dirPath))
+handleTrusted('pw:get-recent-projects', () => readRecentProjects())
+handleTrusted('pw:add-recent-project', (_ev, dirPath) => addRecentProject(dirPath))
+handleTrusted('pw:remove-recent-project', (_ev, dirPath) => removeRecentProject(dirPath))
 
-ipcMain.handle('pw:show-item-in-folder', (_ev, targetPath) => {
+handleTrusted('pw:show-item-in-folder', (_ev, targetPath) => {
   if (!targetPath) return false
   try {
     shell.showItemInFolder(path.resolve(String(targetPath)))
@@ -378,7 +431,7 @@ ipcMain.handle('pw:show-item-in-folder', (_ev, targetPath) => {
   }
 })
 
-ipcMain.handle('pw:open-external-url', async (_ev, rawUrl) => {
+handleTrusted('pw:open-external-url', async (_ev, rawUrl) => {
   const urlStr = String(rawUrl || '').trim()
   if (!/^https?:\/\//i.test(urlStr)) return false
   try {
@@ -389,33 +442,37 @@ ipcMain.handle('pw:open-external-url', async (_ev, rawUrl) => {
   }
 })
 
-ipcMain.handle('pw:get-app-version', () => app.getVersion())
+handleTrusted('pw:get-app-version', () => app.getVersion())
 
-ipcMain.handle('pw:relaunch-app', () => {
+handleTrusted('pw:relaunch-app', () => {
   stopBackendSync()
   app.relaunch()
   app.exit(0)
   return true
 })
 
-ipcMain.handle('pw:launch-installer', (_ev, rawPath) => {
+handleTrusted('pw:launch-installer', async (_ev, receipt) => {
   try {
-    const resolved = path.resolve(String(rawPath || '').trim())
-    const updatesRoot = path.resolve(path.join(os.homedir(), '.paper-workbench', 'updates'))
-    const normResolved = process.platform === 'win32' ? resolved.toLowerCase() : resolved
-    const normRoot = process.platform === 'win32' ? updatesRoot.toLowerCase() : updatesRoot
-    const insideUpdatesDir =
-      normResolved.startsWith(normRoot + path.sep) && fs.existsSync(resolved) && fs.statSync(resolved).isFile()
-    if (!insideUpdatesDir || !/\.(exe|msi)$/i.test(resolved)) {
-      return { ok: false, error: '非法或不存在的安装包路径' }
-    }
-    stopBackendSync()
-    const child = spawn(resolved, [], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: false,
+    const name = receipt.file_name
+    if (!/^PaperWorkbench-Setup-\d+\.\d+\.\d+\.exe$/.test(name) ||
+        name !== 'PaperWorkbench-Setup-' + receipt.latest_version + '.exe') throw Error('版本不匹配')
+    const file = path.join(os.homedir(), '.paper-workbench', 'updates', name)
+    if (path.resolve(receipt.installer_path) !== file || fs.realpathSync(file) !== file) throw Error('路径不匹配')
+    const response = await fetch(backendUrl + '/api/updates/verify-launch', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(receipt),
+      redirect: 'error', signal: AbortSignal.timeout(5000),
+    })
+    if (!response.ok || !(await response.json()).ok) throw Error('请重新检查更新并下载')
+    const hash = crypto.createHash('sha256')
+    for await (const chunk of fs.createReadStream(file)) hash.update(chunk)
+    if (hash.digest('hex') !== receipt.sha256) throw Error('安装包已变更，已取消启动')
+    const child = spawn(file, [], { detached: true, stdio: 'ignore', windowsHide: false })
+    await new Promise((resolve, reject) => {
+      child.once('spawn', resolve)
+      child.once('error', reject)
     })
     child.unref()
+    stopBackendSync()
     setTimeout(() => app.exit(0), 250)
     return { ok: true }
   } catch (err) {
@@ -423,12 +480,12 @@ ipcMain.handle('pw:launch-installer', (_ev, rawPath) => {
   }
 })
 
-ipcMain.handle('pw:is-window-focused', () => {
+handleTrusted('pw:is-window-focused', () => {
   if (!mainWindow || mainWindow.isDestroyed()) return false
   return Boolean(mainWindow.isFocused() && mainWindow.isVisible() && !mainWindow.isMinimized())
 })
 
-ipcMain.handle('pw:show-notification', (_ev, payload = {}) => {
+handleTrusted('pw:show-notification', (_ev, payload = {}) => {
   if (!mainWindow || mainWindow.isDestroyed()) return { ok: false, reason: 'no_window' }
   const isFocused = Boolean(
     mainWindow.isFocused() && mainWindow.isVisible() && !mainWindow.isMinimized(),
@@ -472,6 +529,7 @@ ipcMain.handle('pw:show-notification', (_ev, payload = {}) => {
 })
 
 ipcMain.on('pw:set-titlebar-theme', (_ev, theme) => {
+  if (!trusted(_ev)) return
   if (!mainWindow || process.platform === 'darwin') return
   try {
     mainWindow.setTitleBarOverlay(titleBarOverlayForTheme(theme))
@@ -507,7 +565,7 @@ app.whenReady().then(async () => {
     if (IS_SMOKE_TEST) {
       try {
         const ipcCheck = await mainWindow.webContents.executeJavaScript(
-          '(async () => { const h = await fetch("/api/health").then(r => r.json()); return JSON.stringify({ hasDesktop: Boolean(window.paperDesktop && window.paperDesktop.isDesktop), platform: window.paperDesktop && window.paperDesktop.platform, title: document.title, health: h }); })()',
+          '(async () => { const h = await fetch("/api/health").then(r => r.json()); const d=window.paperDesktop; const root=' + JSON.stringify('smoke-'+process.pid) + '; const draftOk=d.drafts(root, "sample") && d.drafts(root)==="sample" && d.drafts(root,""); return JSON.stringify({ draftOk, appVersion: await d.getAppVersion(), hasDesktop: Boolean(window.paperDesktop && window.paperDesktop.isDesktop), platform: window.paperDesktop && window.paperDesktop.platform, title: document.title, health: h }); })()',
         )
         writeSmokeReport({
           ok: true,
@@ -535,10 +593,6 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
     app.quit()
   }
-})
-
-app.on('before-quit', () => {
-  stopBackendSync()
 })
 
 app.on('will-quit', () => {

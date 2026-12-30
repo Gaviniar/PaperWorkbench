@@ -38,6 +38,7 @@ import type {
   SlashCommandTemplate,
 } from '../types'
 import { estimateTokens, formatCompactTokens, formatResetCountdown } from '../utils/tokens'
+import { AgyQuotaDetails, agyQuotaPill } from './AgyQuota'
 import { MarksQueue } from './MarksQueue'
 import { SelectMenu } from './ui/SelectMenu'
 
@@ -442,6 +443,7 @@ export function AgentPane({
         level: 'normal' as const,
       }
     }
+    if (selectedProvider === 'agy') return agyQuotaPill(quota, selectedModel)
     if (quota.primary || quota.secondary) {
       const parts: string[] = []
       if (quota.primary) {
@@ -464,7 +466,7 @@ export function AgentPane({
       return { text: '未获取配额', level: 'normal' as const }
     }
     return { text: quota.summary || '配额正常', level: 'normal' as const }
-  }, [quota, selectedProvider])
+  }, [quota, selectedProvider, selectedModel])
 
   return (
     <div className="h-full flex flex-col bg-[var(--pw-bg-app)]">
@@ -1206,6 +1208,8 @@ export function AgentPane({
                       </span>
                     </div>
                   </div>
+                ) : selectedProvider === 'agy' && quota ? (
+                  <AgyQuotaDetails quota={quota} />
                 ) : quota?.primary || quota?.secondary ? (
                   <div className="space-y-2.5">
                     {[quota.primary, quota.secondary].filter(Boolean).map((win, idx) => {

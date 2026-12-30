@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test'
-import { spawn, type ChildProcess } from 'node:child_process'
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
@@ -309,6 +309,9 @@ test.describe.serial('Real Chromium + Real Local Monaco Editor E2E Regressions',
     const pdf = page.getByTestId('pdf-scroll')
     const first = pdf.locator('[data-page-number="1"]')
     await expect(first.locator('canvas')).toHaveAttribute('width', /\d+/)
+    const crisp = () => first.locator('canvas').evaluate(c =>
+      c.width >= c.clientWidth * 2 && c.height >= c.clientHeight * 2 && c.width * c.height <= 6_000_000)
+    await expect.poll(crisp).toBeTruthy()
     const box = (await first.boundingBox())!
     const x = box.x + box.width * 0.5, y = box.y + box.height * 0.45
     await page.mouse.move(x, y)
@@ -316,6 +319,7 @@ test.describe.serial('Real Chromium + Real Local Monaco Editor E2E Regressions',
     await page.mouse.wheel(0, -190)
     await page.keyboard.up('Control')
     await expect.poll(async () => (await first.boundingBox())!.width).toBeGreaterThan(box.width)
+    await expect.poll(crisp).toBeTruthy()
     const after = (await first.boundingBox())!
     expect(Math.abs(after.y + after.height * 0.45 - y)).toBeLessThan(4)
     expect(Math.abs(after.x + after.width * 0.5 - x)).toBeLessThan(4)
@@ -417,6 +421,7 @@ test.describe.serial('Real Chromium + Real Local Monaco Editor E2E Regressions',
     await page.goto(baseUrl)
     const first = page.locator('[data-block-id="para0"]')
     await expect(first).toContainText('译文 para0')
+    await expect(first).toHaveCSS('content-visibility', 'auto')
     const initial = blockLoads
     const scroll = page.locator('article.pw-paper-prose').locator('..')
     await scroll.evaluate(el => { el.scrollTop = el.scrollHeight * 0.78 })
@@ -443,6 +448,85 @@ test.describe.serial('Real Chromium + Real Local Monaco Editor E2E Regressions',
     await expect(first).toContainText('译文 para0')
     await page.waitForTimeout(650)
     expect(calls.filter(id => id === 'para0')).toHaveLength(1)
+  })
+
+  test('Chinese paragraph clicks highlight the correct PDF lines even when responses arrive late', async ({ page, request }) => {
+    test.skip(spawnSync('pdflatex', ['--version']).status !== 0, 'requires local pdfLaTeX')
+    const root = path.join(tmpRoot, 'two-column')
+    fs.mkdirSync(root)
+    fs.writeFileSync(path.join(root, 'main.tex'), [
+      '\\documentclass[twocolumn]{article}', '\\begin{document}', '\\section{Introduction}',
+      'First target sentence. '.repeat(7), 'Second part sentence. '.repeat(6), 'Third part sentence. '.repeat(4),
+      '', 'Another paragraph here. '.repeat(8), '\\end{document}',
+    ].join('\n'))
+    expect((await request.post(baseUrl + '/api/project/open', { data: { root_dir: root } })).ok()).toBeTruthy()
+    const compiled = await (await request.post(baseUrl + '/api/compile', { data: { compiler: 'pdflatex' } })).json()
+    expect(compiled.ok, compiled.summary_text).toBeTruthy()
+    const blocks = await (await request.get(baseUrl + '/api/blocks')).json()
+    for (const b of blocks) {
+      if (b.kind !== 'paragraph') continue
+      b.translation_status = 'cached'
+      b.translated_text = b.start_line === 4 ? '第一段中文译文' : '第二段中文译文'
+      b.translated_segments = [{ kind: 'text', value: b.translated_text }]
+    }
+    await page.route('**/api/blocks', route => route.fulfill({ json: blocks }))
+    let delay = false, miss = false, pending = false
+    let resume = () => {}
+    const hold = new Promise<void>(resolve => { resume = resolve })
+    await page.route('**/api/sync/forward', async route => {
+      const payload = route.request().postDataJSON()
+      if (miss) return route.fulfill({ json: { found: false, boxes: [] } })
+      const response = await route.fetch()
+      if (delay && payload.line === 4) {
+        pending = true
+        await hold
+      }
+      await route.fulfill({ response })
+    })
+    await page.goto(baseUrl)
+    const first = page.getByText('第一段中文译文', { exact: true })
+    const second = page.getByText('第二段中文译文', { exact: true })
+    const pdf = page.getByTestId('pdf-scroll')
+    const paper = pdf.locator('[data-page-number="1"]')
+    const rows = pdf.getByTestId('pdf-forward-highlight')
+    await expect(paper.locator('.textLayer span').first()).toBeAttached()
+    await first.click()
+    await expect(rows).toHaveCount(8)
+    await second.click()
+    await expect(rows).toHaveCount(4)
+    const checkTarget = async () => {
+      const line = paper.locator('.textLayer span').filter({ hasText: 'Another' }).first()
+      await expect(line).toBeVisible()
+      const text = (await line.boundingBox())!
+      const row = (await rows.first().boundingBox())!
+      expect(row.y).toBeLessThan(text.y + text.height / 2)
+      expect(row.y + row.height).toBeGreaterThan(text.y + text.height / 2)
+      expect(row.x).toBeLessThanOrEqual(text.x + 1)
+      expect(row.x + row.width).toBeGreaterThan(text.x + text.width / 2)
+      expect(row.height).toBeLessThan(text.height * 1.5)
+    }
+    await checkTarget()
+    delay = true
+    await first.click()
+    await expect.poll(() => pending).toBeTruthy()
+    await expect(rows).toHaveCount(4)
+    await Promise.all([
+      page.waitForResponse(r => r.url().endsWith('/api/sync/forward') && r.request().postDataJSON().line === 8),
+      second.click(),
+    ])
+    await expect(rows).toHaveCount(4)
+    resume()
+    const before = (await paper.boundingBox())!
+    await page.mouse.move(before.x + 100, before.y + 170)
+    await page.keyboard.down('Control')
+    await page.mouse.wheel(0, -180)
+    await page.keyboard.up('Control')
+    await expect.poll(async () => (await paper.boundingBox())!.width).toBeGreaterThan(before.width)
+    await expect(rows).toHaveCount(4)
+    await checkTarget()
+    miss = true
+    await first.click()
+    await expect(rows).toHaveCount(0)
   })
 
 })

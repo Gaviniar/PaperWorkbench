@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import shutil
 import time
@@ -19,6 +20,67 @@ from app.models.schemas import (
 )
 from app.services.agents.base import EventCallback, ProviderAdapter, ProviderTurnResult
 from app.services.process_utils import build_clean_env, decode_process_output, resolve_command
+
+
+def _reset_seconds(value: Any) -> Optional[int]:
+    try:
+        if isinstance(value, str) and not value.isdigit():
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return int(stamp.timestamp()) if stamp.tzinfo else None
+        seconds = int(value)
+        return seconds // 1000 if seconds >= 10**12 else seconds
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+def _agy_window(bucket: Any, group: str) -> Optional[QuotaWindow]:
+    if not isinstance(bucket, dict):
+        return None
+    for key in ("remaining_fraction", "remainingFraction", "remainingPercent", "usedPercent", "percentUsed"):
+        raw = bucket.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            n = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        fraction = key in ("remaining_fraction", "remainingFraction")
+        if not math.isfinite(n) or not 0 <= n <= (1 if fraction else 100):
+            continue
+        used = 100 - n * (100 if fraction else 1) if key.startswith("remaining") else n
+        label = str(bucket.get("label") or bucket.get("window") or bucket.get("name") or "窗口")
+        return QuotaWindow(
+            group=group, label={"5h": "5 小时", "weekly": "每周"}.get(label, label),
+            used_percent=round(used, 6),
+            resets_at=_reset_seconds(bucket.get("reset_time") or bucket.get("resetsAt")),
+        )
+    return None
+
+
+def _parse_agy_quota(payload: dict, provider_id: str = "agy") -> ProviderQuota:
+    # agy 1.6.x nests quotas under command.data. Top-level usage counts tokens.
+    command = payload.get("command") or {}
+    data = command.get("data") or payload
+    windows = []
+    groups = data.get("groups") or [data]
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        name = str(group.get("name") or "") if group is not data else ""
+        buckets = group.get("buckets") or group.get("windows") or group.get("quotas") or []
+        for bucket in buckets:
+            win = _agy_window(bucket, name)
+            if win:
+                windows.append(win)
+    return ProviderQuota(
+        provider_id=provider_id, supported=True,
+        plan_type=str(data.get("plan") or data.get("planName") or data.get("tier") or ""),
+        windows=windows, primary=windows[0] if windows else None,
+        secondary=windows[1] if len(windows) > 1 else None,
+        summary=" · ".join(f"{w.group} {w.label} 剩余 {100 - w.used_percent:.0f}%".strip() for w in windows),
+        error="" if windows else "agy 未返回可识别的配额数据，请刷新或运行 agy usage 查看。",
+        fetched_at=datetime.now(timezone.utc).isoformat(),
+    )
 
 
 def _gemini4_fallback_models() -> List[ProviderModelOption]:
@@ -345,7 +407,15 @@ class AcpAdapter(ProviderAdapter):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        try:
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
+            raise
+        if proc.returncode == 0 and "--json" in args:
+            return 0, decode_process_output(out_b).strip()
         combined = (decode_process_output(out_b) + "\n" + decode_process_output(err_b)).strip()
         return int(proc.returncode or 0), combined
 
@@ -439,56 +509,22 @@ class AcpAdapter(ProviderAdapter):
                 quota = ProviderQuota(
                     provider_id=self.provider_id,
                     supported=True,
-                    error="Antigravity CLI 尚未登录（点击设置中的浏览器登录）",
+                    error="agy 配额查询失败，请检查登录及网络状态后刷新。",
                     fetched_at=datetime.now(timezone.utc).isoformat(),
                 )
                 self._cached_quota = quota
                 self._cached_quota_ts = now
                 return quota
 
-            data = json.loads(out)
-            plan = str(data.get("plan") or data.get("planName") or data.get("tier") or "")
-            primary = None
-            secondary = None
-            buckets = data.get("buckets") or data.get("windows") or data.get("quotas") or []
-            if isinstance(buckets, list):
-                for b in buckets[:2]:
-                    if not isinstance(b, dict):
-                        continue
-                    used_pct = float(b.get("usedPercent") or b.get("percentUsed") or 0)
-                    if not used_pct and b.get("remainingPercent") is not None:
-                        used_pct = max(0.0, 100.0 - float(b["remainingPercent"]))
-                    win = QuotaWindow(
-                        label=str(b.get("label") or b.get("window") or "窗口"),
-                        used_percent=used_pct,
-                        resets_at=int(b["resetsAt"]) if isinstance(b.get("resetsAt"), (int, float)) else None,
-                    )
-                    if primary is None:
-                        primary = win
-                    else:
-                        secondary = win
-            summary_parts = []
-            if primary:
-                summary_parts.append(f"{primary.label}: {primary.used_percent:.0f}%")
-            if secondary:
-                summary_parts.append(f"{secondary.label}: {secondary.used_percent:.0f}%")
-            quota = ProviderQuota(
-                provider_id=self.provider_id,
-                supported=True,
-                plan_type=plan,
-                primary=primary,
-                secondary=secondary,
-                summary=" · ".join(summary_parts) or (plan or "已获取配额"),
-                fetched_at=datetime.now(timezone.utc).isoformat(),
-            )
+            quota = _parse_agy_quota(json.loads(out), self.provider_id)
             self._cached_quota = quota
             self._cached_quota_ts = now
             return quota
-        except Exception as exc:
+        except (ValueError, TypeError, AttributeError, OSError, asyncio.TimeoutError) as exc:
             return ProviderQuota(
-                provider_id=self.provider_id,
-                supported=True,
-                error=str(exc)[:200],
+                provider_id=self.provider_id, supported=True,
+                error="agy 查询配额超时，请重试。" if isinstance(exc, asyncio.TimeoutError)
+                else "无法读取 agy 配额，请检查 CLI 版本和输出格式。",
                 fetched_at=datetime.now(timezone.utc).isoformat(),
             )
 
@@ -506,6 +542,7 @@ class AcpAdapter(ProviderAdapter):
             )
             self._cached_info = None
             self._cached_info_ts = 0.0
+            self._cached_quota = None
             return {
                 "ok": True,
                 "message": "已调用 `agy login` 拉起 Google 浏览器登录，完成授权后点击刷新即可生效。",

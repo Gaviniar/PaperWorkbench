@@ -1,3 +1,4 @@
+import { AgyQuotaDetails } from './AgyQuota'
 import packageInfo from '../../package.json'
 import { useEffect, useState } from 'react'
 import {
@@ -216,6 +217,12 @@ export function SettingsModal({
   const [toolchain, setToolchain] = useState<ToolchainStatus | null>(null)
   const [probingToolchain, setProbingToolchain] = useState(false)
   const [refreshingProviders, setRefreshingProviders] = useState(false)
+  const agySignedIn = providers.some(p => p.id === 'agy' && p.authenticated)
+  useEffect(() => {
+    if (open && tab === 'providers' && agySignedIn && !quotas.agy) {
+      void onRefreshQuota('agy').catch(() => {})
+    }
+  }, [open, tab, agySignedIn, quotas.agy, onRefreshQuota])
   const [testingTrans, setTestingTrans] = useState(false)
   const [transTestResult, setTransTestResult] = useState<string>('')
   const [clearingCache, setClearingCache] = useState(false)
@@ -387,12 +394,10 @@ export function SettingsModal({
     setRefreshingProviders(true)
     try {
       await onRefreshProviders()
-      for (const p of providers) {
-        if (p.supports_quota) {
-          onRefreshQuota(p.id).catch(() => {})
-        }
-      }
-      onToast('已动态刷新模型列表与实时配额')
+      await Promise.all(providers.filter(p => p.supports_quota).map(p => onRefreshQuota(p.id)))
+      onToast('模型与配额查询完成')
+    } catch {
+      onToast('部分查询失败，请稍后重试')
     } finally {
       setRefreshingProviders(false)
     }
@@ -1114,19 +1119,11 @@ export function SettingsModal({
                         </div>
                       </div>
 
-                      {q && (q.primary || q.summary || q.error) && (
+                      {q ? (
                         <div className="pt-2 border-t border-[var(--pw-border)]/70 text-[12.5px] text-[var(--pw-text-muted)]">
-                          {q.primary ? (
-                            <QuotaProgressBar
-                              label={q.primary.label}
-                              percent={q.primary.used_percent}
-                              resetsAt={q.primary.resets_at}
-                            />
-                          ) : (
-                            <span>{q.summary || q.error}</span>
-                          )}
+                          <AgyQuotaDetails quota={q} />
                         </div>
-                      )}
+                      ) : agySignedIn && <div className="text-xs text-[var(--pw-text-muted)]">正在读取配额…</div>}
                     </div>
                   )
                 })()}

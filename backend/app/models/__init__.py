@@ -140,6 +140,7 @@ class SyncRegionRequest(BaseModel):
 class SyncForwardRequest(BaseModel):
     file: str
     line: int
+    end_line: Optional[int] = None
 
 
 class HighlightBox(BaseModel):
@@ -286,6 +287,7 @@ class ProviderInfo(BaseModel):
 
 class QuotaWindow(BaseModel):
     label: str
+    group: str = ""
     used_percent: float
     window_mins: int = 0
     resets_at: Optional[int] = None
@@ -297,6 +299,7 @@ class ProviderQuota(BaseModel):
     plan_type: str = ""
     primary: Optional[QuotaWindow] = None
     secondary: Optional[QuotaWindow] = None
+    windows: List[QuotaWindow] = Field(default_factory=list)
     credits_balance: Optional[str] = None
     unlimited: bool = False
     session_input_tokens: int = 0

@@ -277,12 +277,13 @@ def build_electron_installer() -> Path:
     return setup_exe
 
 
-def smoke_test_packaged_app() -> None:
-    unpacked_exe = DESKTOP_DIR / "dist" / "win-unpacked" / "Paper Workbench.exe"
+def smoke_test_packaged_app(unpacked_exe: Path | None = None, *, preview: bool = False) -> None:
+    unpacked_exe = unpacked_exe or DESKTOP_DIR / "dist" / "win-unpacked" / "Paper Workbench.exe"
     if not unpacked_exe.exists():
         raise RuntimeError(f"Unpacked Electron app not found: {unpacked_exe}")
 
     print("\n=== 4/5 Smoke Test Packaged Standalone Desktop App ===", flush=True)
+    subprocess.run(["node", "build/check-icon.cjs", str(unpacked_exe.resolve())], cwd=DESKTOP_DIR, check=True)
     with tempfile.TemporaryDirectory(prefix="pw-packaged-smoke-") as td:
         tmp_home = Path(td) / "home"
         roaming = tmp_home / "AppData" / "Roaming"
@@ -322,6 +323,10 @@ def smoke_test_packaged_app() -> None:
         print("SMOKE REPORT:", json.dumps(report, indent=2, ensure_ascii=False), flush=True)
         if not report.get("ok") or not report.get("packaged"):
             raise RuntimeError(f"Unexpected smoke report payload: {report}")
+        installed_id = json.loads((DESKTOP_DIR / "package.json").read_text(encoding="utf-8"))["build"]["appId"]
+        expected_id = installed_id + (".preview" if preview else "")
+        if report.get("appId") != expected_id:
+            raise RuntimeError(f"Unexpected Windows AppUserModelID, expected {expected_id}")
         if not report.get("renderer", {}).get("hasDesktop"):
             raise RuntimeError(f"window.paperDesktop bridge missing in packaged renderer: {report}")
 

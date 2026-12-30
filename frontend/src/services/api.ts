@@ -167,10 +167,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  syncForward: (file: string, line: number) =>
+  syncForward: (file: string, line: number, endLine?: number, signal?: AbortSignal) =>
     req<{ found: boolean; boxes: HighlightBox[] }>('/api/sync/forward', {
       method: 'POST',
-      body: JSON.stringify({ file, line }),
+      body: JSON.stringify({ file, line, end_line: endLine }),
+      signal,
     }),
   syncRegion: (payload: { page: number; left: number; top: number; width: number; height: number }) =>
     req<SyncReverseResponse>('/api/sync/region', {

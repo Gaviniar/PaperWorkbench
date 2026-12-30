@@ -29,9 +29,13 @@ let activePort = PREFERRED_PORT
 let backendUrl = `http://127.0.0.1:${activePort}`
 let frontendUrl = IS_DEV ? 'http://127.0.0.1:5173' : backendUrl
 
-if (process.platform === 'win32') {
-  app.setAppUserModelId('com.paperworkbench.desktop')
-}
+// Explorer can pick the installed shortcut's icon for every window sharing
+// its AppUserModelID, even if the running EXE has a different icon.
+const installedId = 'com.paperworkbench.desktop'
+const APP_ID = !app.isPackaged ? installedId + '.dev'
+  : require('./package.json').paperWorkbenchChannel === 'preview' ? installedId + '.preview'
+  : installedId
+if (process.platform === 'win32') app.setAppUserModelId(APP_ID)
 
 let mainWindow = null
 let backendProc = null
@@ -294,7 +298,7 @@ function createWindow() {
     height: 920,
     minWidth: 1024,
     minHeight: 660,
-    show: !IS_SMOKE_TEST,
+    show: !IS_SMOKE_TEST && process.platform !== 'win32',
     backgroundColor: initialTheme === 'dark' ? '#09090b' : '#fafafa',
     titleBarStyle: 'hidden',
     ...(fs.existsSync(appIconPath) ? { icon: appIconPath } : {}),
@@ -313,6 +317,20 @@ function createWindow() {
   }
 
   mainWindow = new BrowserWindow(winOptions)
+  if (process.platform === 'win32') {
+    // Set the identity before Explorer creates the taskbar button. Explorer
+    // cannot read the ICO inside app.asar, so use the packaged EXE resource.
+    mainWindow.setAppDetails({
+      appId: APP_ID,
+      appIconPath: app.isPackaged ? process.execPath : appIconPath,
+      appIconIndex: 0,
+      relaunchDisplayName: 'Paper Workbench',
+      relaunchCommand: app.isPackaged
+        ? `"${process.execPath}"`
+        : `"${process.execPath}" "${app.getAppPath()}"`,
+    })
+    if (!IS_SMOKE_TEST) mainWindow.show()
+  }
   mainWindow.webContents.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false))
   mainWindow.setMenuBarVisibility(false)
 
@@ -570,6 +588,7 @@ app.whenReady().then(async () => {
         writeSmokeReport({
           ok: true,
           packaged: app.isPackaged,
+          appId: APP_ID,
           port: activePort,
           backendPid: backendInfo.pid,
           reusedBackend: backendInfo.reused,

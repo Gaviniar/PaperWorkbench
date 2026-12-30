@@ -106,6 +106,11 @@ export default function App() {
   const [sendSignal, setSendSignal] = useState(0)
 
   const [highlightBoxes, setHighlightBoxes] = useState<HighlightBox[]>([])
+  const locationRequest = useRef<AbortController | null>(null)
+  useEffect(() => {
+    setHighlightBoxes([])
+    return () => locationRequest.current?.abort()
+  }, [project?.workspace_id, project?.main_tex, project?.pdf_version, project?.pdf_ready])
   const [activeBlockId, setActiveBlockId] = useState('')
   const [contextChip, setContextChip] = useState<SelectionContext | null>(null)
   const [lockedSelection, setLockedSelection] = useState<ActiveSelectionState | null>(null)
@@ -254,14 +259,23 @@ export default function App() {
     }
   }, [])
 
-  const refreshQuota = useCallback(async (providerId: string, force = false) => {
-    try {
-      const q = await api.getProviderQuota(providerId, force)
-      setQuotas((prev) => ({ ...prev, [providerId]: q }))
-    } catch {
-      // ignore
-    }
+  const quotaRequests = useRef(new Map<string, Promise<void>>())
+  const refreshQuota = useCallback((providerId: string, force = false) => {
+    const existing = quotaRequests.current.get(providerId)
+    if (existing) return existing
+    const task = api.getProviderQuota(providerId, force).then(q => {
+      setQuotas(prev => ({ ...prev, [providerId]: q }))
+    }).catch(() => {
+      setQuotas(prev => ({ ...prev, [providerId]: {
+        provider_id: providerId, supported: true, plan_type: '', unlimited: false,
+        session_input_tokens: 0, session_output_tokens: 0, summary: '', fetched_at: '',
+        error: '配额查询失败，请检查连接后刷新。',
+      } }))
+    }).finally(() => { quotaRequests.current.delete(providerId) })
+    quotaRequests.current.set(providerId, task)
+    return task
   }, [])
+  const refreshSettingsQuota = useCallback((id: string) => refreshQuota(id, true), [refreshQuota])
 
   const refreshProviders = useCallback(async (force = false) => {
     const provs = force ? await api.refreshProviders() : await api.listProviders()
@@ -1001,32 +1015,33 @@ export default function App() {
     await handleTranslateBlocks(pending, false)
   }
 
-  const handleBlockClick = useCallback(async (blk: DocumentBlockView) => {
+  const locatePdf = useCallback(async (file: string, line: number, endLine?: number) => {
+    locationRequest.current?.abort()
+    const request = new AbortController()
+    locationRequest.current = request
+    try {
+      const res = await api.syncForward(file, line, endLine, request.signal)
+      if (!request.signal.aborted) setHighlightBoxes(res.found ? res.boxes : [])
+    } catch {
+      // Keep the current highlight during a pending lookup, clear it on a genuine miss.
+      if (!request.signal.aborted) setHighlightBoxes([])
+    }
+  }, [])
+
+  const handleBlockClick = useCallback((blk: DocumentBlockView) => {
     setActiveBlockId(blk.block_id)
     if (middleMode === 'source') setMiddleMode('translation')
-    try {
-      const res = await api.syncForward(blk.file, blk.start_line)
-      if (res.found) {
-        setHighlightBoxes(res.boxes)
-      }
-    } catch {
-      // ignore before first compile
-    }
-  }, [middleMode])
+    return locatePdf(blk.file, blk.start_line, blk.end_line)
+  }, [middleMode, locatePdf])
 
   const handleJumpToLocation = useCallback(
     async (file: string, line: number) => {
       if (!file) return
       setMiddleMode('source')
       setSourceJumpTarget((prev) => ({ file, line, seq: (prev?.seq ?? 0) + 1 }))
-      try {
-        const res = await api.syncForward(file, line)
-        if (res.found) setHighlightBoxes(res.boxes)
-      } catch {
-        // ignore
-      }
+      await locatePdf(file, line)
     },
-    [],
+    [locatePdf],
   )
 
   // Bidirectional Scroll Sync: PDF page scroll -> Translation block
@@ -1039,16 +1054,8 @@ export default function App() {
   }, [])
 
   // Bidirectional Scroll Sync: Translation visible block -> PDF page
-  const handleTranslationScroll = useCallback(async (blk: DocumentBlockView) => {
-    try {
-      const res = await api.syncForward(blk.file, blk.start_line)
-      if (res.found) {
-        setHighlightBoxes(res.boxes)
-      }
-    } catch {
-      // ignore
-    }
-  }, [])
+  const handleTranslationScroll = useCallback((blk: DocumentBlockView) =>
+    locatePdf(blk.file, blk.start_line, blk.end_line), [locatePdf])
 
   const handleSelectForAgent = (ctx: SelectionContext, mode: 'edit' | 'ask') => {
     setContextChip(ctx)
@@ -1151,14 +1158,10 @@ export default function App() {
       if (middleMode === 'source') setMiddleMode('translation')
     }
     if (mark.pdf_boxes && mark.pdf_boxes.length > 0) {
+      locationRequest.current?.abort()
       setHighlightBoxes(mark.pdf_boxes)
     } else {
-      try {
-        const res = await api.syncForward(mark.file, mark.start_line)
-        if (res.found) setHighlightBoxes(res.boxes)
-      } catch {
-        // ignore
-      }
+      await locatePdf(mark.file, mark.start_line)
     }
   }
 
@@ -1981,7 +1984,7 @@ export default function App() {
         onRefreshProviders={async () => {
           await refreshProviders(true)
         }}
-        onRefreshQuota={(pid) => refreshQuota(pid, true)}
+        onRefreshQuota={refreshSettingsQuota}
         onToast={showToast}
       />
 

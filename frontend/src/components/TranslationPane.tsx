@@ -189,6 +189,7 @@ export function TranslationPane({
 
   useEffect(() => {
     if (!activeBlockId) return
+    if (syncScrollTimerRef.current !== null) window.clearTimeout(syncScrollTimerRef.current)
     const el = blockRefs.current.get(activeBlockId)
     if (el) {
       programmaticScrollUntilRef.current = Date.now() + 700
@@ -356,7 +357,13 @@ export function TranslationPane({
   const readingLineHeight = appearance?.translation_line_height ?? 1.85
 
   const actions = useReadingActions({
-    onBlockClick, onTranslateBlocks, onSelectForAgent, onLockMcpSelection, onClickMarkBadge,
+    onBlockClick: (blk) => {
+      const selection = window.getSelection()
+      if (selection && !selection.isCollapsed && scrollContainerRef.current?.contains(selection.anchorNode)) return
+      if (syncScrollTimerRef.current !== null) window.clearTimeout(syncScrollTimerRef.current)
+      onBlockClick(blk)
+    },
+    onTranslateBlocks, onSelectForAgent, onLockMcpSelection, onClickMarkBadge,
     buildBlockContext, handleMouseUpOnBlock, openBlockMark, setCiteHover, setExpandedBlockIds,
   })
 

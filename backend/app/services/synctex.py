@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import math
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -36,6 +38,94 @@ def _norm_key(path_str: str) -> str:
     return s.lower() if os.name == "nt" else s
 
 
+_HBOX = re.compile(rb"^\((\d{1,10}),(\d{1,10})(?:,\d+)?:(-?\d{1,12}),(-?\d{1,12}):(\d{1,12}),(\d{1,12}),(-?\d{1,12})$")
+_LEAF = re.compile(rb"^[kgxh](\d{1,10}),(\d{1,10})[,:]")
+_SP_TO_PDF = 72 / (72.27 * 65536)
+
+
+@dataclass(slots=True)
+class _TextRow:
+    page: int
+    owner: int
+    left: float
+    top: float
+    width: float
+    height: float
+    first: int = 0
+    last: int = 0
+
+
+class _RowReader:
+    """Collect line-sized horizontal boxes during the existing SyncTeX header scan."""
+
+    def __init__(self):
+        self.rows: Dict[int, List[_TextRow]] = {}
+        self.page = self.depth = self.row_depth = self.tag = self.count = 0
+        self.current: Optional[_TextRow] = None
+        self.sources: Dict[int, List[int]] = {}
+        self.enabled = True
+
+    def feed(self, raw: bytes) -> None:
+        if not self.enabled:
+            return
+        kind = raw[:1]
+        if kind == b"{":
+            number = raw[1:].strip()
+            self.page = int(number) if number.isdigit() and len(number) <= 8 else 0
+            self.depth = 0
+            self.current = None
+        elif kind == b"}":
+            self.page = 0
+        elif not self.page:
+            # Nonstandard offsets/magnifications and post-processing require the CLI.
+            if raw.startswith((b"SyncTeX Version:", b"Magnification:", b"Unit:", b"X Offset:", b"Y Offset:")):
+                if raw.strip() not in (b"SyncTeX Version:1", b"Magnification:1000", b"Unit:1", b"X Offset:0", b"Y Offset:0"):
+                    self.enabled = False
+                    self.rows.clear()
+        elif kind == b"(":
+            self.depth += 1
+            if self.current:
+                return
+            if self.count >= 100_000:
+                self.enabled = False
+                self.rows.clear()
+                return
+            match = _HBOX.match(raw.rstrip())
+            if not match:
+                return
+            tag, owner, x, y, w, h, d = map(int, match.groups())
+            left, top, width, height = (v * _SP_TO_PDF for v in (x, y-h, w, h+d))
+            if 4 <= height <= 30 and width >= 12 and top >= 0:
+                self.tag, self.row_depth = tag, self.depth
+                self.sources.clear()
+                self.current = _TextRow(self.page, owner, left, top, width, height)
+        elif kind == b")":
+            if self.current and self.depth == self.row_depth:
+                # At an input boundary, TeX can close the last paragraph with
+                # the tag of the NEXT chapter. Prefer the actual text nodes.
+                tag = self.tag
+                if self.sources:
+                    tag, (_, first, last) = max(self.sources.items(), key=lambda item: item[1][0])
+                    self.current.first, self.current.last = first, last
+                    if tag != self.tag:
+                        self.current.owner = 0
+                self.rows.setdefault(tag, []).append(self.current)
+                self.count += 1
+                self.current = None
+            self.depth = max(0, self.depth - 1)
+        elif self.current and (m := _LEAF.match(raw)):
+            # TeX assigns the paragraph terminator to the enclosing box. Glyphs,
+            # glue and kern nodes carry the actual source lines.
+            tag, line = int(m[1]), int(m[2])
+            if line and (tag != self.tag or line != self.current.owner):
+                if tag not in self.sources and len(self.sources) >= 32:
+                    return
+                stats = self.sources.setdefault(tag, [0, line, line])
+                stats[0] += 1
+                stats[1] = min(stats[1], line)
+                stats[2] = max(stats[2], line)
+
+
 class SynctexIndex:
     """Bidirectional mapping between canonical project relative paths and exact .synctex.gz Input: strings."""
 
@@ -44,21 +134,26 @@ class SynctexIndex:
         self.rel_to_raw: Dict[str, str] = {}
         self.raw_to_rel: Dict[str, str] = {}
         self.raw_inputs: List[str] = []
+        self._rows: Dict[str, List[_TextRow]] = {}
 
     def load(self, synctex_path: Path) -> None:
         self.rel_to_raw.clear()
         self.raw_to_rel.clear()
         self.raw_inputs.clear()
+        self._rows.clear()
         if not synctex_path.exists():
             return
 
         opener = gzip.open if synctex_path.suffix == ".gz" else open
+        reader = _RowReader()
+        files = {}
         try:
             with opener(synctex_path, "rb") as fh:
                 for raw_line in fh:
                     # Scan the whole file for Input: records because TeX emits Input: lazily
                     # when \input chapters are opened on later pages (after '{1').
                     if not raw_line.startswith(b"Input:"):
+                        reader.feed(raw_line)
                         continue
                     line = decode_process_output(raw_line).strip()
                     m = _INPUT_HEADER_RE.match(line)
@@ -68,10 +163,34 @@ class SynctexIndex:
                     self.raw_inputs.append(raw_path)
                     rel = self._canonicalize_to_rel(raw_path)
                     if rel:
+                        files[int(m[1])] = _norm_key(rel)
                         self.rel_to_raw[_norm_key(rel)] = raw_path
                         self.raw_to_rel[_norm_key(raw_path)] = rel
-        except OSError:
+        except (OSError, EOFError, ValueError):
             return
+        for tag, rows in reader.rows.items():
+            if tag in files:
+                self._rows.setdefault(files[tag], []).extend(rows)
+
+    def paragraph_boxes(self, rel_file: str, start: int, end: int) -> List[HighlightBox]:
+        boxes = []
+        previous = None
+        for row in self._rows.get(_norm_key(rel_file), ()):
+            if row.first:
+                match = start <= row.last and row.first <= end
+            else:
+                # A final one-word line can contain only the paragraph's closing glue.
+                continuation = (previous is not None and row.owner == previous.owner
+                                and previous.page == row.page and abs(previous.left - row.left) < 1
+                                and 0 < row.top - previous.top < 2.5 * previous.height)
+                match = start <= row.owner <= end or continuation
+            previous = row if match else None
+            if match:
+                boxes.append(HighlightBox(page=row.page, left=row.left, top=row.top,
+                                          width=row.width, height=row.height))
+                if len(boxes) >= 512:
+                    break
+        return boxes
 
     def _canonicalize_to_rel(self, raw_path: str) -> Optional[str]:
         cleaned = raw_path.replace("\\", "/")
@@ -144,42 +263,32 @@ def _parse_synctex_edit_records(output: str) -> List[Tuple[str, int]]:
 
 def _parse_synctex_view_boxes(output: str) -> List[HighlightBox]:
     boxes: List[HighlightBox] = []
-    cur: Dict[str, float] = {}
-    for raw_line in output.splitlines():
-        line = raw_line.strip()
-        if line.startswith("Page:"):
-            if all(k in cur for k in ("page", "h", "v", "W", "H")):
-                boxes.append(
-                    HighlightBox(
-                        page=int(cur["page"]),
-                        left=cur["h"],
-                        top=max(0.0, cur["v"] - cur["H"]),
-                        width=max(4.0, cur["W"]),
-                        height=max(8.0, cur["H"]),
-                    )
-                )
-            cur = {}
-            try:
-                cur["page"] = float(line.split(":", 1)[1].strip())
-            except ValueError:
-                pass
-        elif line.startswith(("h:", "v:", "W:", "H:")):
-            key, val = line.split(":", 1)
-            try:
-                cur[key] = float(val.strip())
-            except ValueError:
-                pass
-    if all(k in cur for k in ("page", "h", "v", "W", "H")):
-        boxes.append(
-            HighlightBox(
-                page=int(cur["page"]),
-                left=cur["h"],
-                top=max(0.0, cur["v"] - cur["H"]),
-                width=max(4.0, cur["W"]),
-                height=max(8.0, cur["H"]),
-            )
-        )
-    return boxes
+    seen = set()
+    for record in re.split(r"(?m)^\s*Page:", output)[1:]:
+        fields = record.strip().splitlines()
+        if not fields:
+            continue
+        try:
+            page = int(fields[0])
+            values = {key: float(value) for key, value in re.findall(r"(?m)^\s*([hyvWH]):(.*)$", record)}
+            left, bottom, width, height = (values[k] for k in ("h", "v", "W", "H"))
+        except (ValueError, KeyError):
+            continue
+        if page < 1 or not all(map(math.isfinite, values.values())) or width <= 0:
+            continue
+        if height > 36:
+            # 'view' sometimes reports an enclosing column, repeated for each
+            # baseline. Keep just a line around y, never tint an entire column.
+            if "y" not in values:
+                continue
+            bottom, height = values["y"] + 2, 11
+        top = max(0.0, bottom - height)
+        key = (page, round(left, 1), round(top, 1), round(width, 1))
+        if key not in seen:
+            boxes.append(HighlightBox(page=page, left=left, top=top,
+                                      width=max(4.0, width), height=max(8.0, height)))
+            seen.add(key)
+    return sorted(boxes, key=lambda b: (b.page, b.left, b.top))
 
 
 async def _run_synctex(args: Sequence[str], cwd: Path, synctex_bin: str = "synctex") -> str:
@@ -203,11 +312,16 @@ async def forward_sync(
     synctex_index: SynctexIndex,
     rel_file: str,
     line: int,
+    end_line: Optional[int] = None,
     synctex_bin: str = "synctex",
 ) -> SyncForwardResponse:
     if not pdf_path.exists():
         return SyncForwardResponse(found=False)
 
+    if end_line is not None and end_line >= line > 0:
+        rows = synctex_index.paragraph_boxes(rel_file, line, end_line)
+        if rows:
+            return SyncForwardResponse(found=True, boxes=rows)
     exact_input = synctex_index.to_synctex_input(rel_file)
     try:
         out = await _run_synctex(

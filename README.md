@@ -22,7 +22,7 @@
 
 普通用户无需安装 Python、uv、Node.js 或 Git：
 
-1. 前往本仓库 [GitHub Releases](https://github.com/Gaviniar/PaperWorkbench/releases) 页面，下载最新版本的 **`PaperWorkbench-Setup-0.0.2.exe`**（可选同时下载 `SHA256SUMS.txt` 核验文件完整性）。
+1. 前往本仓库 [GitHub Releases](https://github.com/Gaviniar/PaperWorkbench/releases) 页面，下载最新版本的 **`PaperWorkbench-Setup-0.0.3.exe`**（可选同时下载 `SHA256SUMS.txt` 核验文件完整性）。
 2. 双击运行安装向导，选择安装目录并创建桌面快捷方式，完成后直接启动 **Paper Workbench** 即可使用内置演示论文体验完整功能。
 
 ### 前置依赖：本地 LaTeX 编译环境

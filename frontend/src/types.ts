@@ -246,6 +246,7 @@ export interface ProviderInfo {
 
 export interface QuotaWindow {
   label: string
+  group?: string
   used_percent: number
   window_mins: number
   resets_at?: number | null
@@ -257,6 +258,7 @@ export interface ProviderQuota {
   plan_type: string
   primary?: QuotaWindow | null
   secondary?: QuotaWindow | null
+  windows?: QuotaWindow[]
   credits_balance?: string | null
   unlimited: boolean
   session_input_tokens: number

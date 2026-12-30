@@ -94,8 +94,9 @@ body,
 /* PDF page container and selectable TextLayer */
 .pw-pdf-page {
   position: relative;
+  contain: strict;
   background: #ffffff;
-  border: 1px solid var(--pw-border);
+  outline: 1px solid var(--pw-border);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
   border-radius: 3px;
   overflow: hidden;
@@ -120,7 +121,7 @@ html.dark .pw-pdf-page {
 /* Zotero 7-style Dark Charcoal PDF (#FFFFFF -> #1a1b1e, #000000 -> #e4e4e7, preserving plot hues) */
 .pw-pdf-page.pw-pdf-mode-zotero-dark {
   background: #1a1b1e;
-  border-color: #2e3036;
+  outline-color: #2e3036;
 }
 .pw-pdf-page.pw-pdf-mode-zotero-dark canvas {
   filter: invert(1) hue-rotate(180deg) url(#pw-zotero-dark-filter);
@@ -132,7 +133,7 @@ html.dark .pw-pdf-page {
 /* Warm Eye-Care Sepia PDF (#FFFFFF -> #f4ecd8, #000000 -> #2c241b) */
 .pw-pdf-page.pw-pdf-mode-sepia {
   background: #f4ecd8;
-  border-color: #dfd3b8;
+  outline-color: #dfd3b8;
 }
 .pw-pdf-page.pw-pdf-mode-sepia canvas {
   filter: url(#pw-sepia-filter);
@@ -141,7 +142,21 @@ html.dark .pw-pdf-page {
 /* Scholarly reading typography for TranslationPane */
 .pw-paper-prose {
   font-feature-settings: "kern" 1, "liga" 1;
-  text-rendering: optimizeLegibility;
+}
+
+/* Retain DOM anchors for selection, find and SyncTeX. Chromium remembers
+   measured paragraph heights and can skip offscreen math and controls. */
+@media screen {
+  .pw-paper-prose > [data-block-id] {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 12em;
+    overflow-clip-margin: 24px;
+    transition-property: none;
+  }
+
+  .pw-paper-prose > [data-block-id] .group-hover\:opacity-100 {
+    transition-property: none;
+  }
 }
 
 .pw-font-serif {

@@ -858,6 +858,7 @@ async def api_forward_sync(req: SyncForwardRequest) -> SyncForwardResponse:
         synctex_index=project_manager.synctex,
         rel_file=req.file,
         line=req.line,
+        end_line=req.end_line,
         synctex_bin=settings_store.settings.latex.synctex_bin or cfg.binaries.synctex,
     )
 

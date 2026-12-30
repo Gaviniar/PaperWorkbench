@@ -116,6 +116,13 @@ export function PdfPane({
   const renderedSignatureRef = useRef<Map<number, string>>(new Map())
   const renderTasksRef = useRef<Map<number, pdfjsLib.RenderTask>>(new Map())
   const [paintScale, setPaintScale] = useState(scale)
+  const [pixelRatio, setPixelRatio] = useState(() => window.devicePixelRatio || 1)
+  useEffect(() => {
+    const media = window.matchMedia(`(resolution: ${pixelRatio}dppx)`)
+    const update = () => setPixelRatio(window.devicePixelRatio || 1)
+    media.addEventListener('change', update)
+    return () => media.removeEventListener('change', update)
+  }, [pixelRatio])
   const zoomAnchor = useRef<{ el: HTMLElement; x: number; y: number; fx: number; fy: number } | null>(null)
   const displayScale = useRef(scale)
   const drawQueue = useRef<number[]>([])
@@ -324,16 +331,17 @@ export function PdfPane({
     let cancelled = false
 
     const scale = paintScale
-    const sig = `${pdfVersion}@${scale.toFixed(3)}`
+    const sig = `${pdfVersion}@${scale.toFixed(3)}:${pixelRatio}`
+    let textTask: pdfjsLib.TextLayer | undefined
 
     const renderPage = async (pageNum: number) => {
       if (cancelled) return
       if (renderedSignatureRef.current.get(pageNum) === sig) return
       const wrapper = pageRefs.current.get(pageNum)
       if (!wrapper) return
-      const canvas = wrapper.querySelector('canvas')
+      const surface = wrapper.querySelector('.pw-pdf-surface')
       const textDiv = wrapper.querySelector('.textLayer') as HTMLDivElement | null
-      if (!canvas || !textDiv) return
+      if (!surface || !textDiv) return
 
       // Keep the last complete frame visible while PDF.js paints into a detached canvas.
       const buffer = document.createElement('canvas')
@@ -350,14 +358,21 @@ export function PdfPane({
       })
 
       const viewport = page.getViewport({ scale })
-      const dpr = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(8_000_000 / (viewport.width * viewport.height)))
-      buffer.width = Math.ceil(viewport.width * dpr)
-      buffer.height = Math.ceil(viewport.height * dpr)
-      const ctx = buffer.getContext('2d')
+      // Supersample fine strokes even at 100% Windows display scaling. Match
+      // the rounded page dimensions so each CSS pixel covers an even grid.
+      const width = Math.round(viewport.width)
+      const height = Math.round(viewport.height)
+      const dpr = Math.min(Math.max(2, pixelRatio), 3, Math.sqrt(6_000_000 / (width * height)),
+        8192 / Math.max(width, height))
+      buffer.width = Math.max(1, Math.floor(width * dpr))
+      buffer.height = Math.max(1, Math.floor(height * dpr))
+      buffer.className = 'block w-full h-full'
+      const ctx = buffer.getContext('2d', { alpha: false })
       if (!ctx) return
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-
-      const renderTask = page.render({ canvasContext: ctx, viewport })
+      const renderTask = page.render({
+        canvasContext: ctx, viewport,
+        transform: [buffer.width / viewport.width, 0, 0, buffer.height / viewport.height, 0, 0],
+      })
       renderTasksRef.current.set(pageNum, renderTask)
       try {
         await renderTask.promise
@@ -368,20 +383,21 @@ export function PdfPane({
         if (renderTasksRef.current.get(pageNum) === renderTask) renderTasksRef.current.delete(pageNum)
       }
       if (cancelled || !wrapper.isConnected) return
-      canvas.width = buffer.width
-      canvas.height = buffer.height
-      canvas.getContext('2d')?.drawImage(buffer, 0, 0)
-      buffer.width = buffer.height = 0
+      // Swap the finished canvas instead of allocating and copying it a second time.
+      const previous = surface.querySelector('canvas')
+      surface.replaceChildren(buffer)
+      if (previous) previous.width = previous.height = 0
       textDiv.replaceChildren()
       textDiv.style.setProperty('--scale-factor', String(scale))
       const textContent = await page.getTextContent()
       if (cancelled) return
-      const tl = new pdfjsLib.TextLayer({
+      textTask = new pdfjsLib.TextLayer({
         textContentSource: textContent,
         container: textDiv,
         viewport,
       })
-      await tl.render()
+      await textTask.render()
+      textTask = undefined
       if (!cancelled) {
         renderedSignatureRef.current.set(pageNum, sig)
       }
@@ -406,10 +422,11 @@ export function PdfPane({
     }
     return () => {
       cancelled = true
+      textTask?.cancel()
       renderTasksRef.current.forEach(task => task.cancel())
       kickRenderer.current = () => {}
     }
-  }, [pdfDoc, numPages, paintScale, pdfVersion])
+  }, [pdfDoc, numPages, paintScale, pdfVersion, pixelRatio])
 
   useEffect(() => {
     if (!pdfDoc || !numPages) return
@@ -422,8 +439,11 @@ export function PdfPane({
     const targets = new Set(visiblePages)
     if (maxVis < numPages) targets.add(maxVis + 1)
     if (minVis > 1) targets.add(minVis - 1)
+    for (const [pNum, task] of renderTasksRef.current) {
+      if (!targets.has(pNum)) task.cancel()
+    }
     for (const [pNum] of renderedSignatureRef.current.entries()) {
-      if (pNum < minVis - 3 || pNum > maxVis + 3) {
+      if (pNum < minVis - 2 || pNum > maxVis + 2) {
         const w = pageRefs.current.get(pNum)
         const c = w?.querySelector('canvas')
         const t = w?.querySelector('.textLayer')
@@ -438,18 +458,27 @@ export function PdfPane({
 
     drawQueue.current = [...targets]
     kickRenderer.current()
-  }, [pdfDoc, numPages, visiblePages, scale, paintScale, pdfVersion])
+  }, [pdfDoc, numPages, visiblePages, scale, paintScale, pdfVersion, pixelRatio])
 
   useEffect(() => {
     if (!highlightBoxes.length) return
     const first = highlightBoxes[0]
     const wrapper = pageRefs.current.get(first.page)
-    if (wrapper && containerRef.current) {
+    const root = containerRef.current
+    if (wrapper && root) {
       programmaticScrollUntilRef.current = Date.now() + 700
-      const targetTop = wrapper.offsetTop + first.top * scale - 140
-      containerRef.current.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' })
+      const page = wrapper.getBoundingClientRect()
+      const view = root.getBoundingClientRect()
+      const zoom = page.width / wrapper.offsetWidth || 1
+      const top = root.scrollTop + (page.top - view.top) / zoom + first.top * displayScale.current - 140
+      const x = (page.left - view.left) / zoom + first.left * displayScale.current
+      const width = first.width * displayScale.current
+      const left = x < 0 || x + width > root.clientWidth
+        ? root.scrollLeft + x - Math.max(12, (root.clientWidth - width) / 2)
+        : root.scrollLeft
+      root.scrollTo({ top: Math.max(0, top), left: Math.max(0, left), behavior: 'smooth' })
     }
-  }, [highlightBoxes])
+  }, [highlightBoxes, numPages])
 
   const jumpToPage = useCallback(
     (target: number) => {
@@ -858,14 +887,15 @@ export function PdfPane({
               style={{ width: `${wPx}px`, height: `${hPx}px` }}
               className={`pw-pdf-page shrink-0 mx-auto ${effectivePdfClass}`}
             >
-              <canvas className="block w-full h-full" />
+              <div className="pw-pdf-surface w-full h-full" />
               <div style={{ visibility: scale === paintScale ? undefined : "hidden" }} className={`textLayer ${boxSelectMode ? 'pointer-events-none' : ''}`} />
 
               {/* Forward SyncTeX highlight overlay */}
               {pageBoxes.map((box, idx) => (
                 <div
                   key={`hl-${idx}`}
-                  className="pointer-events-none absolute bg-amber-400/20 border border-amber-500/55 rounded-xs transition-opacity"
+                  data-testid="pdf-forward-highlight"
+                  className="pointer-events-none absolute bg-amber-400/25 rounded-xs"
                   style={{
                     left: `${box.left * scale}px`,
                     top: `${box.top * scale}px`,

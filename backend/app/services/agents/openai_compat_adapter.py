@@ -1,12 +1,13 @@
 """OpenAI-compatible API revision provider with live /v1/models discovery and session token accounting."""
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 
 import httpx
 
@@ -70,6 +71,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
     def __init__(self, settings_store: SettingsStore) -> None:
         self._store = settings_store
         self._cancelled: set[str] = set()
+        self._active_steers: Dict[str, Callable[[str, Sequence[Path]], Awaitable[bool]]] = {}
         self._cached_models: List[ProviderModelOption] = []
         self._cached_models_ts: float = 0.0
         self.session_input_tokens: int = 0
@@ -181,6 +183,17 @@ class OpenAICompatibleAdapter(ProviderAdapter):
     async def interrupt(self, turn_id: str) -> None:
         self._cancelled.add(turn_id)
 
+    async def steer(
+        self,
+        turn_id: str,
+        prompt: str,
+        image_paths: Sequence[Path] = (),
+    ) -> bool:
+        fn = self._active_steers.get(turn_id)
+        if fn is None:
+            return False
+        return await fn(prompt, image_paths)
+
     async def run_turn(
         self,
         *,
@@ -221,87 +234,166 @@ class OpenAICompatibleAdapter(ProviderAdapter):
 
         await emit("tool_call", {"name": "openai_compat_call", "detail": f"请求 {chosen_model} 生成精准改稿补丁..."})
 
+        messages: List[Dict[str, str]] = [
+            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "user", "content": full_user_prompt},
+        ]
+        steer_queue: asyncio.Queue[str] = asyncio.Queue()
+        active_req_task: List[Optional[asyncio.Task[Any]]] = [None]
+
+        async def _do_steer(steer_prompt: str, _imgs: Sequence[Path]) -> bool:
+            if turn_id in self._cancelled:
+                return False
+            await steer_queue.put(steer_prompt)
+            cur = active_req_task[0]
+            if cur is not None and not cur.done():
+                cur.cancel()
+            return True
+
+        self._active_steers[turn_id] = _do_steer
+
         in_tok = 0
         out_tok = 0
-        try:
-            is_local = base_url.startswith(("http://127.0.0.1", "http://localhost"))
-            async with httpx.AsyncClient(timeout=90.0, trust_env=not is_local) as client:
-                resp = await client.post(
-                    url,
-                    headers={
-                        "Authorization": f"Bearer {api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": chosen_model,
-                        "temperature": 0.15,
-                        "messages": [
-                            {"role": "system", "content": _SYSTEM_PROMPT},
-                            {"role": "user", "content": full_user_prompt},
-                        ],
-                    },
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                raw_reply = data["choices"][0]["message"]["content"]
-                usage = data.get("usage") or {}
-                in_tok = int(usage.get("prompt_tokens") or 0)
-                out_tok = int(usage.get("completion_tokens") or 0)
-                self.session_input_tokens += in_tok
-                self.session_output_tokens += out_tok
-                await emit(
-                    "usage_updated",
-                    {
-                        "provider_id": self.provider_id,
-                        "input_tokens": in_tok,
-                        "output_tokens": out_tok,
-                        "session_input_tokens": self.session_input_tokens,
-                        "session_output_tokens": self.session_output_tokens,
-                    },
-                )
-        except Exception as exc:
-            return ProviderTurnResult(ok=False, error=str(exc), stop_reason="error")
-
-        if turn_id in self._cancelled:
-            return ProviderTurnResult(ok=False, error="用户已取消", stop_reason="cancelled")
-
-        parsed = _extract_json_object(raw_reply)
-        summary = str(parsed.get("summary") or "").strip()
-        edits = parsed.get("edits") or []
-
+        summaries: List[str] = []
         applied_count = 0
         failed_notes: List[str] = []
-        if not read_only and isinstance(edits, list):
-            for edit in edits:
-                if not isinstance(edit, dict):
-                    continue
-                rel_file = str(edit.get("file") or "").strip()
-                search = str(edit.get("search") or "")
-                replace = str(edit.get("replace") or "")
-                if not rel_file:
-                    continue
-                target = (cwd / rel_file).resolve()
-                if cwd.resolve() not in target.parents:
-                    failed_notes.append(f"跳过越界路径 {rel_file}")
-                    continue
-                if not target.exists():
-                    atomic_write_text(target, replace)
-                    applied_count += 1
-                    continue
-                old_text = target.read_text(encoding="utf-8")
-                if search and search in old_text:
-                    new_text = old_text.replace(search, replace, 1)
-                    atomic_write_text(target, new_text)
-                    applied_count += 1
-                    await emit("tool_result", {"name": "patch_staging", "status": f"已修改 {rel_file}"})
-                else:
-                    failed_notes.append(f"{rel_file} 未匹配到精确片段")
+        try:
+            is_local = base_url.startswith(("http://127.0.0.1", "http://localhost"))
+            async with httpx.AsyncClient(timeout=120.0, trust_env=not is_local) as client:
+                while True:
+                    if turn_id in self._cancelled:
+                        return ProviderTurnResult(ok=False, error="用户已取消", stop_reason="cancelled")
 
+                    async def _do_post() -> Dict[str, Any]:
+                        resp = await client.post(
+                            url,
+                            headers={
+                                "Authorization": f"Bearer {api_key}",
+                                "Content-Type": "application/json",
+                            },
+                            json={
+                                "model": chosen_model,
+                                "temperature": 0.15,
+                                "messages": messages,
+                            },
+                        )
+                        resp.raise_for_status()
+                        return resp.json()
+
+                    req_task = asyncio.create_task(_do_post())
+                    active_req_task[0] = req_task
+                    raw_reply = ""
+                    try:
+                        data = await req_task
+                        raw_reply = str(data["choices"][0]["message"]["content"] or "")
+                        usage = data.get("usage") or {}
+                        step_in = int(usage.get("prompt_tokens") or 0)
+                        step_out = int(usage.get("completion_tokens") or 0)
+                        in_tok += step_in
+                        out_tok += step_out
+                        self.session_input_tokens += step_in
+                        self.session_output_tokens += step_out
+                        await emit(
+                            "usage_updated",
+                            {
+                                "provider_id": self.provider_id,
+                                "input_tokens": in_tok,
+                                "output_tokens": out_tok,
+                                "session_input_tokens": self.session_input_tokens,
+                                "session_output_tokens": self.session_output_tokens,
+                            },
+                        )
+                    except asyncio.CancelledError:
+                        if turn_id in self._cancelled or steer_queue.empty():
+                            raise
+                        # Interrupted cleanly by steer(): drain guidance and re-request seamlessly
+                        steered_parts: List[str] = []
+                        while not steer_queue.empty():
+                            s_txt = steer_queue.get_nowait().strip()
+                            if s_txt:
+                                steered_parts.append(s_txt)
+                        if steered_parts:
+                            messages.append(
+                                {
+                                    "role": "user",
+                                    "content": "[Mid-turn Steer Guidance]\n" + "\n\n".join(steered_parts),
+                                }
+                            )
+                            await emit("tool_call", {"name": "steer", "detail": "已注入实时引导，重新生成改稿补丁..."})
+                        continue
+                    finally:
+                        active_req_task[0] = None
+
+                    if turn_id in self._cancelled:
+                        return ProviderTurnResult(ok=False, error="用户已取消", stop_reason="cancelled")
+
+                    parsed = _extract_json_object(raw_reply)
+                    step_summary = str(parsed.get("summary") or "").strip()
+                    edits = parsed.get("edits") or []
+
+                    if not read_only and isinstance(edits, list):
+                        for edit in edits:
+                            if not isinstance(edit, dict):
+                                continue
+                            rel_file = str(edit.get("file") or "").strip()
+                            search = str(edit.get("search") or "")
+                            replace = str(edit.get("replace") or "")
+                            if not rel_file:
+                                continue
+                            target = (cwd / rel_file).resolve()
+                            if cwd.resolve() not in target.parents:
+                                failed_notes.append(f"跳过越界路径 {rel_file}")
+                                continue
+                            if not target.exists():
+                                atomic_write_text(target, replace)
+                                applied_count += 1
+                                continue
+                            old_text = target.read_text(encoding="utf-8")
+                            if search and search in old_text:
+                                new_text = old_text.replace(search, replace, 1)
+                                atomic_write_text(target, new_text)
+                                applied_count += 1
+                                await emit("tool_result", {"name": "patch_staging", "status": f"已修改 {rel_file}"})
+                            else:
+                                failed_notes.append(f"{rel_file} 未匹配到精确片段")
+
+                    if step_summary:
+                        summaries.append(step_summary)
+                        await emit("message_delta", {"delta": step_summary + ("\n\n" if not steer_queue.empty() else "")})
+
+                    if steer_queue.empty():
+                        break
+
+                    # Preserve completed step in conversation and continue with steered guidance
+                    messages.append({"role": "assistant", "content": raw_reply})
+                    steered_parts = []
+                    while not steer_queue.empty():
+                        s_txt = steer_queue.get_nowait().strip()
+                        if s_txt:
+                            steered_parts.append(s_txt)
+                    if not steered_parts:
+                        break
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "[Mid-turn Steer Guidance]\n" + "\n\n".join(steered_parts),
+                        }
+                    )
+                    await emit("tool_call", {"name": "steer", "detail": "已注入实时引导，继续在当前轮次补充修改..."})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            err_msg = str(exc).strip() or f"自定义 API 调用异常（{type(exc).__name__}）"
+            return ProviderTurnResult(ok=False, error=err_msg, stop_reason="error")
+        finally:
+            self._active_steers.pop(turn_id, None)
+
+        summary = "\n\n".join(summaries).strip()
         if failed_notes:
             summary = (summary + "\n" if summary else "") + "提示：" + "；".join(failed_notes)
         if not summary:
             summary = f"已完成分析（应用 {applied_count} 处修改）。"
-        await emit("message_delta", {"delta": summary})
+            await emit("message_delta", {"delta": summary})
         return ProviderTurnResult(
             ok=True,
             final_message=summary,

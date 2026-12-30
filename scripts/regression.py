@@ -29,6 +29,8 @@ def copy_backend(dest):
     for part in ("backend/app", "backend/tests", "samples"):
         shutil.copytree(ROOT / part, dest / part, ignore=ignore)
     shutil.copy2(ROOT / "backend/pyproject.toml", dest / "backend")
+    if (ROOT / "backend/run_server.py").exists():
+        shutil.copy2(ROOT / "backend/run_server.py", dest / "backend")
     if (ROOT / "VERSION").exists():
         shutil.copy2(ROOT / "VERSION", dest / "VERSION")
 

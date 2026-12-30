@@ -9,7 +9,7 @@ import shutil
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
 from app.models.schemas import (
     ProviderInfo,
@@ -18,7 +18,13 @@ from app.models.schemas import (
     QuotaWindow,
     ReasoningEffortOption,
 )
-from app.services.agents.base import EventCallback, ProviderAdapter, ProviderTurnResult
+from app.services.agents.base import (
+    EventCallback,
+    ProviderAdapter,
+    ProviderTurnResult,
+    classify_tool_kind,
+    extract_relative_tool_file,
+)
 from app.services.process_utils import build_clean_env, decode_process_output, resolve_command
 
 _EFFORT_LABELS = {
@@ -201,39 +207,105 @@ def _codex_path_inside_cwd(raw_path: str, cwd: Path) -> bool:
     return resolved == cwd_res or cwd_res in resolved.parents
 
 
-def _collect_codex_paths(obj: Any, key_hint: str = "") -> List[str]:
+_CODEX_PATH_KEYS = {
+    "path",
+    "file",
+    "filename",
+    "filepath",
+    "dirpath",
+    "directory",
+    "directorypath",
+    "cwd",
+    "workdir",
+    "workingdirectory",
+    "rootdir",
+    "targetfile",
+    "targetpath",
+    "sourcefile",
+    "sourcepath",
+    "destpath",
+    "destinationpath",
+    "searchpath",
+    "uri",
+}
+
+_CODEX_SKIP_CONTENT_KEYS = {
+    "target",
+    "replacement",
+    "content",
+    "newstring",
+    "oldstring",
+    "text",
+    "patch",
+    "diff",
+    "edits",
+    "prompt",
+    "query",
+    "pattern",
+}
+
+
+def _norm_codex_key(key: Any) -> str:
+    return str(key or "").replace("_", "").strip().lower()
+
+
+def _collect_codex_paths(obj: Any, key_hint: str = "", skip_regex: bool = False) -> List[str]:
     paths: List[str] = []
+    nk = _norm_codex_key(key_hint)
     if isinstance(obj, dict):
         for k, v in obj.items():
-            kl = str(k).lower()
-            if kl in ("changes", "files") and isinstance(v, dict):
+            cnk = _norm_codex_key(k)
+            if cnk in ("changes", "files") and isinstance(v, dict):
                 # Map of {file_path: patch_info}
                 for fpath in v.keys():
                     if isinstance(fpath, str) and fpath.strip():
                         paths.append(fpath.strip())
                 for sub_v in v.values():
-                    paths.extend(_collect_codex_paths(sub_v, kl))
+                    paths.extend(_collect_codex_paths(sub_v, str(k), skip_regex=True))
             else:
-                paths.extend(_collect_codex_paths(v, kl))
+                paths.extend(
+                    _collect_codex_paths(
+                        v,
+                        str(k),
+                        skip_regex=skip_regex or (cnk in _CODEX_SKIP_CONTENT_KEYS),
+                    )
+                )
     elif isinstance(obj, list):
         for item in obj:
-            paths.extend(_collect_codex_paths(item, key_hint))
+            paths.extend(_collect_codex_paths(item, key_hint, skip_regex=skip_regex))
     elif isinstance(obj, str):
         s = obj.strip()
         if not s:
             return paths
-        if any(tok in key_hint for tok in ("path", "file", "dir", "cwd", "root", "target", "dest", "src")):
+        if nk in _CODEX_PATH_KEYS:
             paths.append(s)
-        else:
-            for m in _CODEX_WIN_ABS_RE.finditer(s):
-                paths.append(m.group(0))
-            for m in _CODEX_POSIX_ABS_RE.finditer(s):
-                paths.append(m.group(1))
-            if _CODEX_PARENT_ESC_RE.search(s):
-                for tok in re.split(r"[\s\"'`]+", s):
-                    if ".." in tok:
-                        paths.append(tok)
+            return paths
+        if skip_regex or nk in _CODEX_SKIP_CONTENT_KEYS:
+            return paths
+        for m in _CODEX_WIN_ABS_RE.finditer(s):
+            paths.append(m.group(0))
+        for m in _CODEX_POSIX_ABS_RE.finditer(s):
+            paths.append(m.group(1))
+        if _CODEX_PARENT_ESC_RE.search(s):
+            for tok in re.split(r"[\s\"'`]+", s):
+                if ".." in tok:
+                    paths.append(tok)
     return paths
+
+
+def _format_codex_exception(exc: Exception, last_tool_status: str, stderr_lines: Sequence[str]) -> str:
+    msg = str(exc).strip()
+    if not msg:
+        if isinstance(exc, asyncio.TimeoutError):
+            msg = "Codex (codex app-server) 响应超时（未收到预期 RPC 返回）"
+        else:
+            msg = f"Codex (codex app-server) 执行异常中断（{type(exc).__name__}）"
+    parts = [msg]
+    if last_tool_status:
+        parts.append(f"最近工具状态: {last_tool_status}")
+    if stderr_lines:
+        parts.append("stderr 摘要: " + " ; ".join(stderr_lines[-4:]))
+    return " | ".join(parts)
 
 
 def select_codex_approval_decision(
@@ -314,11 +386,15 @@ class CodexAppServerAdapter(ProviderAdapter):
     provider_id = "codex"
     display_name = "Codex (ChatGPT Subscription)"
     protocol = "codex-app-server"
+    supports_native_resume = True
+    idle_timeout_sec: float = 120.0
+    total_timeout_sec: float = 1200.0
 
     def __init__(self, binary_getter: Optional[Callable[[], str]] = None) -> None:
         self._binary_getter = binary_getter or (lambda: "codex")
         self._active_procs: Dict[str, asyncio.subprocess.Process] = {}
         self._active_threads: Dict[str, tuple[str, str]] = {}
+        self._active_steers: Dict[str, Callable[[str, Sequence[Path]], Awaitable[bool]]] = {}
         self._cached_info: Optional[ProviderInfo] = None
         self._cached_info_ts: float = 0.0
         self._cached_quota: Optional[ProviderQuota] = None
@@ -506,6 +582,17 @@ class CodexAppServerAdapter(ProviderAdapter):
         except Exception as exc:
             return {"ok": False, "message": f"拉起登录失败: {exc}"}
 
+    async def steer(
+        self,
+        turn_id: str,
+        prompt: str,
+        image_paths: Sequence[Path] = (),
+    ) -> bool:
+        fn = self._active_steers.get(turn_id)
+        if fn is None:
+            return False
+        return await fn(prompt, image_paths)
+
     async def interrupt(self, turn_id: str) -> None:
         proc = self._active_procs.get(turn_id)
         info = self._active_threads.get(turn_id)
@@ -536,6 +623,8 @@ class CodexAppServerAdapter(ProviderAdapter):
         model: str = "",
         effort: str = "medium",
         session_id: Optional[str] = None,
+        provider_session_id: Optional[str] = None,
+        fallback_prompt: Optional[str] = None,
         read_only: bool = False,
         image_paths: Optional[Sequence[Path]] = None,
         emit: EventCallback,
@@ -561,6 +650,16 @@ class CodexAppServerAdapter(ProviderAdapter):
         stderr_lines: List[str] = []
         reported_in_tokens = 0
         reported_out_tokens = 0
+        last_activity = time.monotonic()
+        turn_started = last_activity
+        last_tool_status = ""
+        native_resumed = False
+        tool_meta: Dict[str, Tuple[float, str, str, str]] = {}
+        tool_seq = 0
+
+        def _touch_activity() -> None:
+            nonlocal last_activity
+            last_activity = time.monotonic()
 
         async def _send_json(obj: Dict[str, Any]) -> None:
             assert proc.stdin is not None
@@ -587,12 +686,13 @@ class CodexAppServerAdapter(ProviderAdapter):
                     stderr_lines.append(text)
 
         async def _read_stdout() -> None:
-            nonlocal turn_error, stop_reason, reported_in_tokens, reported_out_tokens
+            nonlocal turn_error, stop_reason, reported_in_tokens, reported_out_tokens, last_tool_status, tool_seq
             assert proc.stdout is not None
             while True:
                 raw = await proc.stdout.readline()
                 if not raw:
                     break
+                _touch_activity()
                 line = decode_process_output(raw).strip()
                 if not line:
                     continue
@@ -622,7 +722,31 @@ class CodexAppServerAdapter(ProviderAdapter):
                             cwd=cwd,
                             read_only=read_only,
                         )
-                        await emit("tool_call", {"name": method, "status": reason})
+                        call_id = str(params_req.get("itemId") or params_req.get("callId") or f"codex_perm_{rid}")
+                        rel_file = extract_relative_tool_file(_collect_codex_paths(params_req), cwd)
+                        last_tool_status = f"{method} -> {decision} ({reason})"
+                        await emit(
+                            "tool_call",
+                            {
+                                "call_id": call_id,
+                                "name": method,
+                                "kind": "permission",
+                                "detail": reason,
+                                "file": rel_file,
+                            },
+                        )
+                        await emit(
+                            "tool_result",
+                            {
+                                "call_id": call_id,
+                                "name": method,
+                                "kind": "permission",
+                                "status": "done" if decision == "accept" else "declined",
+                                "detail": reason,
+                                "file": rel_file,
+                                "duration_ms": 0,
+                            },
+                        )
                         await _send_json({"id": rid, "result": {"decision": decision}})
                     else:
                         await _send_json(
@@ -668,13 +792,28 @@ class CodexAppServerAdapter(ProviderAdapter):
                         await emit("thought", {"delta": delta})
                 elif method == "item/started":
                     item = params.get("item", {}) or {}
-                    itype = item.get("type", "step")
+                    itype = str(item.get("type") or "step")
                     if itype not in ("agentMessage", "userMessage"):
-                        summary = item.get("command") or item.get("path") or item.get("toolName") or itype
-                        await emit("tool_call", {"name": str(itype), "detail": str(summary)[:160]})
+                        tool_seq += 1
+                        call_id = str(item.get("id") or item.get("callId") or f"codex_item_{tool_seq}")
+                        summary = item.get("command") or item.get("path") or item.get("file") or item.get("toolName") or itype
+                        rel_file = extract_relative_tool_file(_collect_codex_paths(item), cwd)
+                        kind = classify_tool_kind(itype, str(summary), "")
+                        tool_meta[call_id] = (time.monotonic(), itype, kind, rel_file)
+                        last_tool_status = f"{itype}: {str(summary)[:120]}"
+                        await emit(
+                            "tool_call",
+                            {
+                                "call_id": call_id,
+                                "name": itype,
+                                "kind": kind,
+                                "detail": str(summary)[:160],
+                                "file": rel_file,
+                            },
+                        )
                 elif method == "item/completed":
                     item = params.get("item", {}) or {}
-                    itype = item.get("type", "")
+                    itype = str(item.get("type") or "")
                     if params.get("contentTokenCount"):
                         reported_out_tokens += int(params["contentTokenCount"])
                     if itype == "agentMessage" and not final_chunks:
@@ -683,7 +822,25 @@ class CodexAppServerAdapter(ProviderAdapter):
                             final_chunks.append(text)
                             await emit("message_delta", {"delta": text})
                     elif itype not in ("agentMessage", "userMessage", ""):
-                        await emit("tool_result", {"name": str(itype), "status": str(item.get("status", "done"))})
+                        call_id = str(item.get("id") or item.get("callId") or "")
+                        meta = tool_meta.pop(call_id, None) if call_id else None
+                        tstatus = str(item.get("status", "done"))
+                        rel_file = extract_relative_tool_file(_collect_codex_paths(item), cwd) or (
+                            meta[3] if meta else ""
+                        )
+                        kind = meta[2] if meta else classify_tool_kind(itype, "", "")
+                        duration_ms = int(round((time.monotonic() - meta[0]) * 1000)) if meta else None
+                        last_tool_status = f"{itype} [{tstatus}]"
+                        res_payload: Dict[str, Any] = {
+                            "call_id": call_id,
+                            "name": itype,
+                            "kind": kind,
+                            "status": tstatus,
+                            "file": rel_file,
+                        }
+                        if duration_ms is not None:
+                            res_payload["duration_ms"] = max(0, duration_ms)
+                        await emit("tool_result", res_payload)
                 elif method == "turn/completed":
                     turn_obj = params.get("turn", {}) or {}
                     stop_reason = str(turn_obj.get("status", "completed"))
@@ -702,38 +859,60 @@ class CodexAppServerAdapter(ProviderAdapter):
         reader_task = asyncio.create_task(_read_stdout())
         stderr_task = asyncio.create_task(_drain_stderr())
 
+        def _build_turn_input(text: str, imgs: Optional[Sequence[Path]]) -> List[Dict[str, Any]]:
+            items: List[Dict[str, Any]] = [{"type": "text", "text": text}]
+            for img in imgs or []:
+                img_path = Path(img).resolve()
+                if img_path.exists() and img_path.is_file():
+                    items.append({"type": "localImage", "path": str(img_path)})
+            return items
+
         try:
             await _request(
                 "initialize",
-                {"clientInfo": {"name": "paper-workbench", "version": "0.2.0"}},
+                {"clientInfo": {"name": "paper-workbench", "version": "0.0.4"}},
             )
             await _send_json({"method": "initialized", "params": {}})
 
-            thread_params: Dict[str, Any] = {
-                "cwd": str(cwd),
-                "approvalPolicy": "never",
-                "sandbox": "read-only" if read_only else "workspace-write",
-                "ephemeral": True,
-            }
-            if model:
-                thread_params["model"] = model
+            thread_id = ""
+            sandbox_mode = "read-only" if read_only else "workspace-write"
+            if provider_session_id:
+                resume_params: Dict[str, Any] = {
+                    "threadId": provider_session_id,
+                    "cwd": str(cwd),
+                    "sandbox": sandbox_mode,
+                    "approvalPolicy": "never",
+                    "excludeTurns": True,
+                }
+                if model:
+                    resume_params["model"] = model
+                try:
+                    resumed = await _request("thread/resume", resume_params, timeout=20.0)
+                    thread_id = str((resumed.get("thread") or {}).get("id") or provider_session_id)
+                    native_resumed = bool(thread_id)
+                except Exception:
+                    thread_id = ""
+                    native_resumed = False
 
-            thread_res = await _request("thread/start", thread_params)
-            thread_id = thread_res["thread"]["id"]
+            if not thread_id:
+                thread_params: Dict[str, Any] = {
+                    "cwd": str(cwd),
+                    "approvalPolicy": "never",
+                    "sandbox": sandbox_mode,
+                    "ephemeral": False,
+                }
+                if model:
+                    thread_params["model"] = model
+                thread_res = await _request("thread/start", thread_params)
+                thread_id = thread_res["thread"]["id"]
 
-            turn_input: List[Dict[str, Any]] = [{"type": "text", "text": prompt}]
-            for img in image_paths or []:
-                img_path = Path(img).resolve()
-                if img_path.exists() and img_path.is_file():
-                    turn_input.append({"type": "localImage", "path": str(img_path)})
-
+            effective_prompt = prompt if native_resumed else (fallback_prompt or prompt)
             turn_params: Dict[str, Any] = {
                 "threadId": thread_id,
                 "cwd": str(cwd),
                 "approvalPolicy": "never",
-                "input": turn_input,
+                "input": _build_turn_input(effective_prompt, image_paths),
             }
-            # Allow any model-supported reasoning effort (low/medium/high/xhigh/max/ultra/persistent...)
             if effort and effort.strip():
                 turn_params["effort"] = effort.strip()
             if model:
@@ -743,8 +922,52 @@ class CodexAppServerAdapter(ProviderAdapter):
             codex_turn_id = turn_res["turn"]["id"]
             self._active_threads[turn_id] = (thread_id, codex_turn_id)
 
-            await asyncio.wait_for(turn_done_event.wait(), timeout=240.0)
-            # Invalidate quota cache after turn so UI fetches fresh usage
+            async def _do_steer(steer_prompt: str, steer_imgs: Sequence[Path]) -> bool:
+                nonlocal codex_turn_id
+                if proc.returncode is not None or not proc.stdin or turn_done_event.is_set():
+                    return False
+                _touch_activity()
+                try:
+                    steer_res = await _request(
+                        "turn/steer",
+                        {
+                            "threadId": thread_id,
+                            "expectedTurnId": codex_turn_id,
+                            "input": _build_turn_input(steer_prompt, steer_imgs),
+                        },
+                        timeout=15.0,
+                    )
+                    new_tid = (steer_res.get("turn") or {}).get("id") or steer_res.get("turnId")
+                    if new_tid:
+                        codex_turn_id = str(new_tid)
+                        self._active_threads[turn_id] = (thread_id, codex_turn_id)
+                    return True
+                except Exception:
+                    return False
+
+            self._active_steers[turn_id] = _do_steer
+
+            # Idle activity watchdog (resets on every stdout RPC event) + total turn wall-clock cap
+            idle_lim = max(0.05, float(self.idle_timeout_sec))
+            total_lim = max(idle_lim, float(self.total_timeout_sec))
+            step = min(1.0, max(0.05, idle_lim / 4.0))
+            while not turn_done_event.is_set():
+                now = time.monotonic()
+                if now - turn_started >= total_lim:
+                    raise asyncio.TimeoutError(
+                        f"Codex (codex app-server) 单轮总执行时长超过上限（{total_lim:.0f} 秒）"
+                    )
+                idle_elapsed = now - last_activity
+                if idle_elapsed >= idle_lim:
+                    raise asyncio.TimeoutError(
+                        f"Codex (codex app-server) 空闲超时（连续 {idle_elapsed:.1f} 秒未收到任何流式事件，上限 {idle_lim:.0f} 秒）"
+                    )
+                wait_slice = min(step, max(0.02, idle_lim - idle_elapsed), max(0.02, total_lim - (now - turn_started)))
+                try:
+                    await asyncio.wait_for(turn_done_event.wait(), timeout=wait_slice)
+                except asyncio.TimeoutError:
+                    continue
+
             self._cached_quota_ts = 0.0
             ok = (not turn_error) and stop_reason in ("completed", "done", "")
             return ProviderTurnResult(
@@ -755,15 +978,17 @@ class CodexAppServerAdapter(ProviderAdapter):
                 error=turn_error or ("" if ok else "; ".join(stderr_lines[-5:])),
                 input_tokens=reported_in_tokens,
                 output_tokens=reported_out_tokens,
+                session_resumed=native_resumed,
             )
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            err_detail = f"{exc}"
-            if stderr_lines:
-                err_detail += " | " + " ; ".join(stderr_lines[-4:])
+            err_detail = _format_codex_exception(exc, last_tool_status, stderr_lines)
             return ProviderTurnResult(ok=False, error=err_detail, stop_reason="error")
         finally:
             self._active_procs.pop(turn_id, None)
             self._active_threads.pop(turn_id, None)
+            self._active_steers.pop(turn_id, None)
             if proc.returncode is None:
                 try:
                     proc.terminate()

@@ -2,6 +2,7 @@ import type {
   ActiveSelectionState,
   ActiveTurnState,
   BibEntry,
+  ChatAttachment,
   ChatMessageItem,
   ChatSessionDetail,
   ChatSessionMeta,
@@ -18,6 +19,8 @@ import type {
   ProjectSettingsUpdate,
   ProviderInfo,
   ProviderQuota,
+  RuntimeMcpConfig,
+  SelectionContext,
   StaticCheckReport,
   SyncReverseResponse,
   ToolchainStatus,
@@ -27,6 +30,7 @@ import type {
   UpdateCheckResponse,
   UpdateInstallerDownloadResponse,
   WorkspaceProjectItem,
+  WorkspaceSnapshot,
 } from '../types'
 
 // A tab follows the workspace it opened. Only an explicit open may rebind it.
@@ -46,9 +50,13 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   }
   const result = await res.json()
   if (scoped && owner && owner !== workspaceId) throw switched()
-  if (url === '/api/project/open' || (url === '/api/project' && !workspaceId)) {
-    workspaceId = result.workspace_id
-  } else if (scoped && result?.workspace_id && result.workspace_id !== workspaceId) {
+  const resWorkspaceId: string | undefined = result?.workspace_id ?? result?.project?.workspace_id
+  if (
+    url === '/api/project/open' ||
+    ((url === '/api/project' || url === '/api/workspace/snapshot') && !workspaceId)
+  ) {
+    if (resWorkspaceId) workspaceId = resWorkspaceId
+  } else if (scoped && resWorkspaceId && resWorkspaceId !== workspaceId) {
     throw switched()
   }
   return result as T
@@ -56,6 +64,7 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getProject: () => req<ProjectInfo>('/api/project'),
+  getWorkspaceSnapshot: () => req<WorkspaceSnapshot>('/api/workspace/snapshot'),
   openProject: (root_dir: string, main_tex?: string) =>
     req<ProjectInfo>('/api/project/open', {
       method: 'POST',
@@ -95,6 +104,12 @@ export const api = {
       body: JSON.stringify(patch),
     }),
   getToolchain: () => req<ToolchainStatus>('/api/toolchain'),
+  getRuntimeMcpConfig: () => req<RuntimeMcpConfig>('/api/runtime/mcp-config'),
+  uploadAttachment: (data_url: string, filename = '') =>
+    req<ChatAttachment>('/api/attachments/upload', {
+      method: 'POST',
+      body: JSON.stringify({ data_url, filename }),
+    }),
 
   // GitHub Release Auto-Update
   checkUpdates: () => req<UpdateCheckResponse>('/api/updates/check'),
@@ -290,11 +305,28 @@ export const api = {
       cancelled: boolean
       cancelling?: boolean
       already_finished?: boolean
+      preserved_partial_diff?: boolean
       status?: string
       turn_id: string
     }>('/api/turns/cancel', {
       method: 'POST',
       body: JSON.stringify({ turn_id: turnId || null }),
+    }),
+  steerActiveTurn: (payload: {
+    turn_id?: string
+    prompt: string
+    context?: SelectionContext | null
+    mark_ids?: number[]
+    attachments?: string[]
+  }) =>
+    req<{
+      ok: boolean
+      steered: boolean
+      turn_id: string
+      error?: string
+    }>('/api/turns/steer', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   getLastUndoableTurn: () =>
     req<{ available: boolean; turn: UndoableTurnInfo | null }>('/api/turns/last-undoable'),
@@ -331,6 +363,22 @@ export const api = {
     req<ChatSessionDetail>(`/api/sessions/${encodeURIComponent(sessionId)}`),
   deleteSession: (sessionId: string) =>
     req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }),
+  resetSessionProvider: (
+    sessionId: string,
+    payload?: {
+      messages?: ChatMessageItem[]
+      title?: string
+      provider?: string
+      model?: string
+    },
+  ) =>
+    req<{ ok: boolean; session_id: string; provider_reset: boolean }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/reset-provider`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      },
+    ),
   acceptTurn: (
     turnId: string,
     accepted_files?: string[],

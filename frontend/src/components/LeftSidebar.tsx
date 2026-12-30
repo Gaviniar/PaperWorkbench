@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import {
   FileCode2,
   FolderTree,
@@ -58,7 +58,7 @@ interface OutlineItem {
   openMarksCount: number
 }
 
-export function LeftSidebar({
+export const LeftSidebar = memo(function LeftSidebar({
   open,
   activeTab,
   blocks,
@@ -488,4 +488,4 @@ export function LeftSidebar({
       )}
     </aside>
   )
-}
+})

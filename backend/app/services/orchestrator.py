@@ -8,6 +8,7 @@ import inspect
 import json
 import os
 import re
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -19,8 +20,10 @@ from app.models.schemas import (
     McpProposeEditRequest,
     McpProposeEditResponse,
     TurnDiffResponse,
+    TurnSteerRequest,
 )
 from app.services.agents.base import EventCallback, ProviderAdapter, ProviderRegistry, ProviderTurnResult
+from app.services.attachments import MAX_ATTACHMENTS_PER_TURN, resolve_attachment_path
 from app.services.marks import collect_mark_image_paths, compose_batch_marks_checklist, reanchor_open_marks
 from app.services.paper_checker import run_static_paper_checks
 from app.services.project import ProjectManager, WorkspaceSession, atomic_write_text, sha256_file
@@ -160,11 +163,11 @@ def _compose_agent_prompt(
 
     if attached_images:
         img_lines = [
-            "[Attached Visual Screenshots of Cropped Figures/Tables/Equations]",
-            "Inspect these local PNG crops to verify visual details, axes, legends, or equations:",
+            "[Attached Visual Screenshots & User Attachments]",
+            "Inspect these attached local images to verify visual details, figures, tables, axes, or equations:",
         ]
         for mark_no, img_path in attached_images:
-            prefix = f"Mark #{mark_no}" if mark_no > 0 else "Selection"
+            prefix = f"Mark #{mark_no}" if mark_no > 0 else "User Attachment"
             img_lines.append(f"- {prefix}: `{img_path}`")
         lines.append("\n" + "\n".join(img_lines))
 
@@ -185,6 +188,8 @@ def _compose_agent_prompt(
         lines.append(f"\n{header}\n{req.prompt.strip()}")
     elif marks_checklist:
         lines.append("\n[User Instruction]\nComplete every item in the Batch Revision Checklist above.")
+    elif attached_images:
+        lines.append("\n[User Instruction]\nAnalyze the attached image(s) in context of the current paper and respond accordingly.")
     return "\n".join(lines)
 
 
@@ -337,10 +342,59 @@ class AgentOrchestrator:
         if handle is not None and turn_id and handle.turn_id != turn_id:
             handle = None
 
-        async def _finalize_running_cancel(tid: str, target_db: Any, target_cfg: Any) -> Dict[str, Any]:
+        async def _finalize_running_cancel(
+            tid: str, target_db: Any, target_cfg: Any, *, was_running: bool = False
+        ) -> Dict[str, Any]:
             row = target_db.get_turn(tid)
             if row and row.get("status") not in ("running", "cancelled"):
-                # Turn already transitioned to pending_review/accepted/etc. before cancel took effect!
+                # Case 1: Turn was already finished before cancel was requested -> preserve untouched
+                if not was_running:
+                    return {
+                        "ok": True,
+                        "cancelled": False,
+                        "already_finished": True,
+                        "status": row["status"],
+                        "turn_id": tid,
+                    }
+                # Case 2: Running edit turn was stopped and preserved non-empty partial staging edits!
+                if row.get("status") == "pending_review":
+                    ds = json.loads(row.get("diff_summary_json") or "{}")
+                    if emit is not None:
+                        await emit("marks_updated", {"reason": "partial_preserved", "turn_id": tid})
+                        await emit(
+                            "diff_ready",
+                            {
+                                "turn_id": tid,
+                                "build_status": row.get("build_status") or "unverified",
+                                "build_summary": ds.get("build_summary", "已中止 · 保留已完成局部修改"),
+                                "file_count": len(ds.get("files") or []),
+                                "files": ds.get("files") or [],
+                                "file_stats": ds.get("file_stats") or [],
+                                "added_lines": ds.get("added_lines", 0),
+                                "removed_lines": ds.get("removed_lines", 0),
+                                "partial_aborted": True,
+                                "project_root": str(target_cfg.root_dir),
+                            },
+                        )
+                        await emit(
+                            "turn_done",
+                            {
+                                "turn_id": tid,
+                                "status": "pending_review",
+                                "has_diff": True,
+                                "build_status": row.get("build_status") or "unverified",
+                                "partial_aborted": True,
+                                "final_message": row.get("assistant_reply") or "已中止，已保留已完成的局部修改供审阅。",
+                                "project_root": str(target_cfg.root_dir),
+                            },
+                        )
+                    return {
+                        "ok": True,
+                        "cancelled": True,
+                        "preserved_partial_diff": True,
+                        "status": "pending_review",
+                        "turn_id": tid,
+                    }
                 return {
                     "ok": True,
                     "cancelled": False,
@@ -373,7 +427,9 @@ class AgentOrchestrator:
             target_cfg = handle.session.config
             row = target_db.get_turn(cancelled_turn_id)
             if row and row["status"] not in ("running", "cancelled"):
-                return await _finalize_running_cancel(cancelled_turn_id, target_db, target_cfg)
+                return await _finalize_running_cancel(
+                    cancelled_turn_id, target_db, target_cfg, was_running=False
+                )
             if handle.cancelling and not handle.task.done():
                 return {"ok": True, "cancelled": False, "cancelling": True, "turn_id": cancelled_turn_id}
             handle.cancelling = True
@@ -404,7 +460,11 @@ class AgentOrchestrator:
                         self._active_turns.pop(key, None)
                     try:
                         loop = asyncio.get_running_loop()
-                        loop.create_task(_finalize_running_cancel(cancelled_turn_id, target_db, target_cfg))
+                        loop.create_task(
+                            _finalize_running_cancel(
+                                cancelled_turn_id, target_db, target_cfg, was_running=True
+                            )
+                        )
                     except RuntimeError:
                         # Fallback synchronous cleanup if event loop already closed
                         row = target_db.get_turn(cancelled_turn_id)
@@ -428,7 +488,9 @@ class AgentOrchestrator:
 
             if self._active_turns.get(key) is handle:
                 self._active_turns.pop(key, None)
-            return await _finalize_running_cancel(cancelled_turn_id, target_db, target_cfg)
+            return await _finalize_running_cancel(
+                cancelled_turn_id, target_db, target_cfg, was_running=True
+            )
 
         # No live handle in registry: inspect DB strictly and refuse to touch non-'running' turns!
         target_db = session.db
@@ -560,9 +622,29 @@ class AgentOrchestrator:
         batch_marks: Sequence[Dict[str, Any]],
         root_dir: Path,
     ) -> List[Tuple[int, Path]]:
-        """Collect cropped PNG screenshots from batch marks and any active mark overlapping req.context."""
-        images = collect_mark_image_paths(batch_marks, root_dir)
-        seen = {str(p).lower() for _, p in images}
+        """Collect user-uploaded attachments plus cropped PNG screenshots from batch/overlapping marks."""
+        images: List[Tuple[int, Path]] = []
+        seen: set[str] = set()
+
+        # 1. User-pasted/uploaded multimodal attachments (strictly inside .paper-workbench/attachments/, max 4)
+        workbench_dir = root_dir / ".paper-workbench"
+        for att_id in (req.attachments or [])[:MAX_ATTACHMENTS_PER_TURN]:
+            resolved = resolve_attachment_path(workbench_dir, att_id)
+            if resolved is None:
+                continue
+            att_path, _ = resolved
+            key = str(att_path).lower()
+            if key not in seen:
+                seen.add(key)
+                images.append((0, att_path))
+
+        # 2. Cropped PNG screenshots from batch marks and overlapping active marks
+        for mno, p in collect_mark_image_paths(batch_marks, root_dir):
+            key = str(p).lower()
+            if key not in seen:
+                seen.add(key)
+                images.append((mno, p))
+
         if req.context and self.project.db is not None:
             ctx = req.context
             for m in self.project.db.list_marks(status="active"):
@@ -582,6 +664,112 @@ class AgentOrchestrator:
                             images.append((mno, p))
         return images
 
+    async def steer_active_turn(
+        self,
+        req: TurnSteerRequest,
+        emit: EventCallback,
+    ) -> Dict[str, Any]:
+        """Inject live mid-turn guidance into an actively running Agent turn."""
+        session = self.project.current_session()
+        cfg = session.config
+        db = session.db
+        handle = self.get_running_turn_for_project(cfg.root_dir)
+        if handle is None or handle.cancelling:
+            return {"ok": False, "steered": False, "turn_id": req.turn_id or "", "error": "当前没有可引导的运行中任务。"}
+        if req.turn_id and handle.turn_id != req.turn_id:
+            return {
+                "ok": False,
+                "steered": False,
+                "turn_id": handle.turn_id,
+                "error": f"运行中轮次已变更（当前为 {handle.turn_id}）。",
+            }
+        if handle.provider_id == "external-mcp":
+            return {
+                "ok": False,
+                "steered": False,
+                "turn_id": handle.turn_id,
+                "error": "外部 MCP 提案暂不支持实时引导。",
+            }
+
+        steer_prompt_parts: List[str] = []
+        batch_marks = db.list_marks(mark_ids=req.mark_ids) if req.mark_ids else []
+        newly_bound_ids: List[int] = []
+        if batch_marks:
+            open_ids = [m["id"] for m in batch_marks if m.get("status") == "open"]
+            if open_ids:
+                db.bind_marks_to_turn(open_ids, handle.turn_id, "in_review")
+                newly_bound_ids = open_ids
+            steer_prompt_parts.append(compose_batch_marks_checklist(batch_marks, cfg.root_dir))
+
+        if req.context:
+            ctx = req.context
+            steer_prompt_parts.append(
+                f"[Focused Selection ({ctx.source})]\n"
+                f"File: {ctx.file}\nLines: {ctx.start_line}-{ctx.end_line}\n"
+                f"Target LaTeX:\n```latex\n{ctx.raw_tex[:2000]}\n```"
+            )
+
+        if req.prompt.strip():
+            steer_prompt_parts.append(req.prompt.strip())
+
+        combined_prompt = "\n\n".join(p for p in steer_prompt_parts if p).strip()
+        if not combined_prompt and not req.attachments:
+            return {"ok": False, "steered": False, "turn_id": handle.turn_id, "error": "引导内容为空。"}
+        if not combined_prompt and req.attachments:
+            combined_prompt = "请结合新附带的截图调整当前修改。"
+
+        dummy_req = AgentTurnRequest(
+            provider=handle.provider_id,
+            prompt=req.prompt,
+            context=req.context,
+            mark_ids=req.mark_ids,
+            attachments=req.attachments,
+        )
+        attached_images = self._collect_turn_images(dummy_req, batch_marks, cfg.root_dir)
+        image_paths = [p for _, p in attached_images]
+
+        adapter = self.registry.get(handle.provider_id)
+        try:
+            steered = await adapter.steer(handle.turn_id, combined_prompt, image_paths)
+        except Exception as exc:
+            steered = False
+            err_msg = str(exc) or type(exc).__name__
+        else:
+            err_msg = ""
+
+        if not steered:
+            if newly_bound_ids:
+                for mid in newly_bound_ids:
+                    db.update_mark(mid, status="open", turn_id="")
+            return {
+                "ok": False,
+                "steered": False,
+                "turn_id": handle.turn_id,
+                "error": err_msg or "当前运行任务已进入收尾阶段或不支持实时引导。",
+            }
+
+        if newly_bound_ids:
+            await emit(
+                "marks_updated",
+                {
+                    "reason": "steered_bound_in_review",
+                    "turn_id": handle.turn_id,
+                    "project_root": str(cfg.root_dir),
+                    "workspace_id": session.workspace_id,
+                },
+            )
+        await emit(
+            "turn_steered",
+            {
+                "turn_id": handle.turn_id,
+                "prompt": req.prompt.strip(),
+                "mark_ids": req.mark_ids,
+                "project_root": str(cfg.root_dir),
+                "workspace_id": session.workspace_id,
+            },
+        )
+        return {"ok": True, "steered": True, "turn_id": handle.turn_id}
+
     @staticmethod
     async def _invoke_adapter_turn(
         adapter: ProviderAdapter,
@@ -592,6 +780,8 @@ class AgentOrchestrator:
         model: str,
         effort: str,
         session_id: Optional[str],
+        provider_session_id: Optional[str] = None,
+        fallback_prompt: Optional[str] = None,
         read_only: bool,
         image_paths: Sequence[Path],
         emit: EventCallback,
@@ -607,10 +797,13 @@ class AgentOrchestrator:
             "emit": emit,
         }
         sig = inspect.signature(adapter.run_turn)
-        if "image_paths" in sig.parameters or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        ):
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if "image_paths" in sig.parameters or has_varkw:
             kwargs["image_paths"] = list(image_paths)
+        if "provider_session_id" in sig.parameters or has_varkw:
+            kwargs["provider_session_id"] = provider_session_id
+        if "fallback_prompt" in sig.parameters or has_varkw:
+            kwargs["fallback_prompt"] = fallback_prompt
         return await adapter.run_turn(**kwargs)
 
     def _build_numbered_target_snippet(self, req: AgentTurnRequest) -> str:
@@ -697,9 +890,16 @@ class AgentOrchestrator:
         is_check_cmd = bool(re.match(r"^/check(?:\s|$)", stripped_prompt, re.IGNORECASE))
         is_fix_cmd = bool(re.match(r"^/fix(?:\s|$)", stripped_prompt, re.IGNORECASE))
 
-        display_prompt = stripped_prompt or (
-            f"批量处理 {len(batch_marks)} 条批注 (" + ", ".join(f"#{m['mark_no']}" for m in batch_marks) + ")"
-        )
+        if stripped_prompt:
+            display_prompt = stripped_prompt
+        elif batch_marks:
+            display_prompt = (
+                f"批量处理 {len(batch_marks)} 条批注 (" + ", ".join(f"#{m['mark_no']}" for m in batch_marks) + ")"
+            )
+        elif attached_images:
+            display_prompt = f"附带 {len(attached_images)} 张图片进行分析/改稿"
+        else:
+            display_prompt = "论文改稿指令"
 
         gs = self.project.settings_store.settings
         global_rules = gs.commands.global_rules
@@ -709,6 +909,36 @@ class AgentOrchestrator:
         staging_dir: Optional[Path] = None
         baseline_hashes: Dict[str, str] = {}
         turn_created = False
+        prev_tid: Optional[str] = None
+        prev_staging_dir: Optional[Path] = None
+        pre_edit_staging_tree_hash: str = ""
+        newly_bound_mark_ids: List[int] = []
+
+        # Native warm-session resolution: if adapter supports native resume and this chat session
+        # already has a provider_session_id for the same provider, pass it and omit duplicate text history.
+        native_resume_supported = bool(getattr(adapter, "supports_native_resume", False))
+        provider_session_id = ""
+        if req.new_session:
+            if req.session_id:
+                try:
+                    await adapter.close_session(req.session_id)
+                except Exception:
+                    pass
+        elif native_resume_supported and req.session_id:
+            provider_session_id = start_db.get_session_provider_id(req.session_id, req.provider)
+
+        def _persist_native_session(res: ProviderTurnResult) -> None:
+            if native_resume_supported and res.ok and res.session_id:
+                try:
+                    start_db.update_session_provider_id(
+                        session_id,
+                        provider=req.provider,
+                        model=req.model,
+                        provider_session_id=res.session_id,
+                        title=display_prompt[:60],
+                    )
+                except Exception:
+                    pass
 
         async def _emit_fresh_quota() -> None:
             if _is_stale():
@@ -718,6 +948,90 @@ class AgentOrchestrator:
                 await _safe_emit("quota_updated", q.model_dump())
             except Exception:
                 pass
+
+        def _build_diff_payload(
+            diffs_list: List[FileDiffItem],
+            build_summary_txt: str,
+            page_count: int = 0,
+            *,
+            partial_aborted: bool = False,
+        ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], int, int]:
+            total_added = sum(d.added_lines for d in diffs_list)
+            total_removed = sum(d.removed_lines for d in diffs_list)
+            file_stats = [
+                {"file": d.file, "status": d.status, "added": d.added_lines, "removed": d.removed_lines}
+                for d in diffs_list
+            ]
+            diff_summary: Dict[str, Any] = {
+                "files": [d.file for d in diffs_list],
+                "file_stats": file_stats,
+                "added_lines": total_added,
+                "removed_lines": total_removed,
+                "build_summary": build_summary_txt,
+                "page_count": page_count,
+            }
+            if partial_aborted:
+                diff_summary["partial_aborted"] = True
+            return diff_summary, file_stats, total_added, total_removed
+
+        def _has_meaningful_partial_edits() -> Tuple[bool, List[FileDiffItem]]:
+            if _is_stale() or staging_dir is None or not staging_dir.exists() or not baseline_hashes:
+                return False, []
+            try:
+                diffs_now = compute_staging_diffs(start_cfg.root_dir, staging_dir, baseline_hashes)
+            except Exception:
+                return False, []
+            if not diffs_now:
+                return False, []
+            if prev_tid is not None and pre_edit_staging_tree_hash:
+                try:
+                    now_hash = compute_dir_tree_hash(
+                        staging_dir,
+                        baseline_hashes.keys(),
+                        orig_root_dir=start_cfg.root_dir,
+                        main_tex=start_cfg.main_tex,
+                    )
+                    if now_hash == pre_edit_staging_tree_hash:
+                        return False, diffs_now
+                except Exception:
+                    return False, diffs_now
+            return True, diffs_now
+
+        def _preserve_partial_diff_sync(reason_summary: str, assistant_text: str = "") -> Optional[Dict[str, Any]]:
+            """Synchronously preserve non-empty partial staging edits as pending_review (build_status='unverified')."""
+            if not turn_created:
+                return None
+            has_partial, diffs_now = _has_meaningful_partial_edits()
+            if not has_partial:
+                return None
+            row = start_db.get_turn(turn_id)
+            if not row or row.get("status") != "running":
+                return None
+            diff_summary, file_stats, total_added, total_removed = _build_diff_payload(
+                diffs_now, reason_summary, partial_aborted=True
+            )
+            start_db.supersede_and_publish_turn(
+                turn_id,
+                prev_turn_id=prev_tid,
+                build_status="unverified",
+                diff_summary=diff_summary,
+                diffs=[d.model_dump() for d in diffs_now],
+                verified_tree_hash="",
+                assistant_reply=assistant_text or reason_summary,
+            )
+            if prev_tid and prev_staging_dir is not None:
+                safe_discard_staging(start_cfg.staging_root, prev_tid, prev_staging_dir)
+            return {
+                "turn_id": turn_id,
+                "build_status": "unverified",
+                "build_summary": reason_summary,
+                "file_count": len(diffs_now),
+                "files": [d.file for d in diffs_now],
+                "file_stats": file_stats,
+                "added_lines": total_added,
+                "removed_lines": total_removed,
+                "partial_aborted": True,
+            }
 
         def _cleanup_aborted_turn(final_status: str = "cancelled") -> None:
             if turn_created and not start_db.cas_turn_status(turn_id, ("running",), final_status):
@@ -757,10 +1071,14 @@ class AgentOrchestrator:
                 )
                 turn_created = True
                 await _safe_emit("turn_started", {"turn_id": turn_id, "provider": req.provider, "mode": "ask"})
+                check_cid = f"static_check_{turn_id}"
+                check_t0 = time.monotonic()
                 await _safe_emit(
                     "tool_call",
                     {
+                        "call_id": check_cid,
                         "name": "static_paper_check",
+                        "kind": "check",
                         "detail": "执行零 Token 确定性静态扫描（cite/ref/label/孤立图表/缩写/Overfull/页数）...",
                     },
                 )
@@ -774,9 +1092,12 @@ class AgentOrchestrator:
                 await _safe_emit(
                     "tool_result",
                     {
+                        "call_id": check_cid,
                         "name": "static_paper_check",
+                        "kind": "check",
                         "status": "done",
                         "detail": f"静态扫描发现 {len(static_findings)} 项（{static_report['counts']['errors']} 错误 / {static_report['counts']['warnings']} 警告）",
+                        "duration_ms": max(0, int(round((time.monotonic() - check_t0) * 1000))),
                     },
                 )
                 await _safe_emit(
@@ -793,14 +1114,18 @@ class AgentOrchestrator:
                     global_rules=global_rules,
                     reply_language=reply_lang,
                 )
-                result = await adapter.run_turn(
+                result = await self._invoke_adapter_turn(
+                    adapter,
                     turn_id=turn_id,
                     cwd=start_cfg.root_dir,
                     prompt=check_prompt,
                     model=req.model,
                     effort=req.effort,
-                    session_id=None if req.new_session else req.session_id,
+                    session_id=None if req.new_session else session_id,
+                    provider_session_id=provider_session_id or None,
+                    fallback_prompt=check_prompt,
                     read_only=True,
+                    image_paths=(),
                     emit=_safe_emit,
                 )
                 if _is_stale():
@@ -812,6 +1137,7 @@ class AgentOrchestrator:
                     await _safe_emit("turn_done", {"turn_id": turn_id, "status": "failed", "has_diff": False})
                     return {"turn_id": turn_id, "status": "failed", "error": result.error}
 
+                _persist_native_session(result)
                 agent_findings = _extract_agent_check_findings(result.final_message)
                 merged_findings = static_findings + agent_findings
                 await _safe_emit(
@@ -850,7 +1176,7 @@ class AgentOrchestrator:
                 )
                 turn_created = True
                 await _safe_emit("turn_started", {"turn_id": turn_id, "provider": req.provider, "mode": req.mode})
-                prompt = _compose_agent_prompt(
+                prompt_with_history = _compose_agent_prompt(
                     req,
                     self.project.read_summary(),
                     marks_checklist,
@@ -859,14 +1185,29 @@ class AgentOrchestrator:
                     session_history=session_history,
                     attached_images=attached_images,
                 )
+                prompt_slim = (
+                    _compose_agent_prompt(
+                        req,
+                        self.project.read_summary(),
+                        marks_checklist,
+                        global_rules,
+                        reply_lang,
+                        session_history="",
+                        attached_images=attached_images,
+                    )
+                    if provider_session_id
+                    else prompt_with_history
+                )
                 result = await self._invoke_adapter_turn(
                     adapter,
                     turn_id=turn_id,
                     cwd=start_cfg.root_dir,
-                    prompt=prompt,
+                    prompt=prompt_slim,
                     model=req.model,
                     effort=req.effort,
-                    session_id=None if req.new_session else req.session_id,
+                    session_id=None if req.new_session else session_id,
+                    provider_session_id=provider_session_id or None,
+                    fallback_prompt=prompt_with_history,
                     read_only=True,
                     image_paths=image_path_list,
                     emit=_safe_emit,
@@ -880,6 +1221,7 @@ class AgentOrchestrator:
                     await _safe_emit("turn_done", {"turn_id": turn_id, "status": "failed", "has_diff": False})
                     return {"turn_id": turn_id, "status": "failed", "error": result.error}
 
+                _persist_native_session(result)
                 start_db.update_turn(
                     turn_id,
                     status="completed",
@@ -898,16 +1240,73 @@ class AgentOrchestrator:
                 )
                 return {"turn_id": turn_id, "status": "completed", "has_diff": False}
 
-            # --- Edit mode: single-pending-proposal guard + lightweight text-only staging copy ---
+            # --- Edit mode: supports continuous stacked revisions on top of an active pending_review candidate ---
+            stacked_note = ""
+            inherited_mark_ids: List[int] = []
+            prev_candidate_overlay: Optional[Dict[str, Optional[str]]] = None
             blocking_tid = self._find_blocking_pending_turn(session)
             if blocking_tid:
-                msg = (
-                    f"当前已有待审阅的改稿 Diff（{blocking_tid}）尚未处理，"
-                    "请先接受或放弃后再发起新一轮改稿。"
+                try:
+                    prev_row, prev_sdir, prev_baselines = self._require_pending_staging(session, blocking_tid)
+                except (KeyError, TurnStateError) as exc:
+                    msg = str(exc)
+                    await _safe_emit("error", {"turn_id": turn_id, "message": msg})
+                    await _safe_emit("turn_done", {"turn_id": turn_id, "status": "failed", "has_diff": False})
+                    return {"turn_id": turn_id, "status": "blocked_pending_review", "has_diff": False, "error": msg}
+
+                prev_diffs = compute_staging_diffs(start_cfg.root_dir, prev_sdir, prev_baselines)
+                carry_overrides = req.carry_overrides or {}
+                if carry_overrides:
+                    try:
+                        self._validate_overrides(prev_row, prev_diffs, carry_overrides)
+                    except TurnStateError as exc:
+                        msg = str(exc)
+                        await _safe_emit("error", {"turn_id": turn_id, "message": msg})
+                        await _safe_emit("turn_done", {"turn_id": turn_id, "status": "failed", "has_diff": False})
+                        return {"turn_id": turn_id, "status": "failed", "has_diff": False, "error": msg}
+                    for rel in carry_overrides.keys():
+                        clean_rel = rel.replace("\\", "/")
+                        cand_p = (prev_sdir / clean_rel).resolve()
+                        if prev_sdir != cand_p and prev_sdir not in cand_p.parents:
+                            msg = f"Path escapes staging workspace: {rel}"
+                            await _safe_emit("error", {"turn_id": turn_id, "message": msg})
+                            await _safe_emit("turn_done", {"turn_id": turn_id, "status": "failed", "has_diff": False})
+                            return {"turn_id": turn_id, "status": "failed", "has_diff": False, "error": msg}
+
+                # Consistency check: real files modified by prev_tid must still match prev_baselines on disk
+                prev_targets = planned_targets((d.file for d in prev_diffs), None, carry_overrides)
+                real_snap = tx.snapshot(start_cfg.root_dir, prev_targets)
+                drifted = [
+                    rel for rel, val in real_snap.items()
+                    if tx.digest(val) != prev_baselines.get(rel, "__DELETED__")
+                ]
+                if drifted:
+                    msg = (
+                        f"叠加改稿被阻止：以下待审文件在真实工程中已被外部修改（{', '.join(drifted)}），"
+                        "请先处理或放弃当前待审 Diff 后再发起新轮次。"
+                    )
+                    await _safe_emit("error", {"turn_id": turn_id, "message": msg})
+                    await _safe_emit("turn_done", {"turn_id": turn_id, "status": "failed", "has_diff": False})
+                    return {"turn_id": turn_id, "status": "failed", "has_diff": False, "error": msg}
+
+                prev_candidate_tree, _ = build_candidate_tree_snapshot(
+                    root_dir=start_cfg.root_dir,
+                    staging_dir=prev_sdir,
+                    baseline_hashes=prev_baselines,
+                    target_files=prev_targets,
+                    file_overrides=carry_overrides,
+                    main_tex=start_cfg.main_tex,
                 )
-                await _safe_emit("error", {"turn_id": turn_id, "message": msg})
-                await _safe_emit("turn_done", {"turn_id": turn_id, "status": "failed", "has_diff": False})
-                return {"turn_id": turn_id, "status": "blocked_pending_review", "has_diff": False, "error": msg}
+                prev_candidate_overlay = {rel: prev_candidate_tree.get(rel) for rel in prev_targets}
+                prev_tid = blocking_tid
+                prev_staging_dir = prev_sdir
+                inherited_mark_ids = start_db.list_turn_mark_ids(prev_tid, status="in_review")
+                if prev_targets:
+                    stacked_note = (
+                        f"[Stacked Revision Notice]\n"
+                        f"This staging workspace already includes pending unaccepted revisions from turn {prev_tid} "
+                        f"in: {', '.join(prev_targets)}. Build directly on top of these files without reverting prior pending edits unless requested."
+                    )
 
             diagnostics_note = ""
             if is_fix_cmd or "Overfull" in stripped_prompt or "编译" in stripped_prompt:
@@ -923,8 +1322,24 @@ class AgentOrchestrator:
                     if f["category"] in ("compile_error", "undefined_cite", "undefined_ref", "duplicate_label", "overfull"):
                         diag_parts.append(f"- [{f['category']}] {f['file']}:{f['start_line']}: {f['title']} — {f['detail']}")
                 diagnostics_note = "\n".join(diag_parts)
+            if stacked_note:
+                diagnostics_note = f"{stacked_note}\n\n{diagnostics_note}".strip()
 
             staging_dir, baseline_hashes = prepare_staging(start_cfg.root_dir, start_cfg.staging_root, turn_id)
+            if prev_candidate_overlay:
+                for rel, content in prev_candidate_overlay.items():
+                    clean_rel = rel.replace("\\", "/")
+                    dst_p = (staging_dir / clean_rel).resolve()
+                    if staging_dir != dst_p and staging_dir not in dst_p.parents:
+                        raise ValueError(f"Path escapes staging workspace: {rel}")
+                    _sync_staging_file(dst_p, content)
+                pre_edit_staging_tree_hash = compute_dir_tree_hash(
+                    staging_dir,
+                    baseline_hashes.keys(),
+                    orig_root_dir=start_cfg.root_dir,
+                    main_tex=start_cfg.main_tex,
+                )
+
             start_db.create_turn(
                 turn_id=turn_id,
                 session_id=session_id,
@@ -936,13 +1351,15 @@ class AgentOrchestrator:
                 baseline_hashes=baseline_hashes,
             )
             turn_created = True
-            if batch_marks:
-                start_db.bind_marks_to_turn([m["id"] for m in batch_marks], turn_id, "in_review")
+            inherited_set = set(inherited_mark_ids)
+            newly_bound_mark_ids = [m["id"] for m in batch_marks if m["id"] not in inherited_set]
+            if newly_bound_mark_ids:
+                start_db.bind_marks_to_turn(newly_bound_mark_ids, turn_id, "in_review")
                 await _safe_emit("marks_updated", {"reason": "bound_in_review", "turn_id": turn_id})
 
             await _safe_emit("turn_started", {"turn_id": turn_id, "provider": req.provider, "mode": req.mode})
 
-            prompt = _compose_agent_prompt(
+            prompt_with_history = _compose_agent_prompt(
                 req,
                 self.project.read_summary(),
                 marks_checklist,
@@ -952,14 +1369,30 @@ class AgentOrchestrator:
                 session_history=session_history,
                 attached_images=attached_images,
             )
+            prompt_slim = (
+                _compose_agent_prompt(
+                    req,
+                    self.project.read_summary(),
+                    marks_checklist,
+                    global_rules,
+                    reply_lang,
+                    diagnostics_note=diagnostics_note,
+                    session_history="",
+                    attached_images=attached_images,
+                )
+                if provider_session_id
+                else prompt_with_history
+            )
             result = await self._invoke_adapter_turn(
                 adapter,
                 turn_id=turn_id,
                 cwd=staging_dir,
-                prompt=prompt,
+                prompt=prompt_slim,
                 model=req.model,
                 effort=req.effort,
-                session_id=None if req.new_session else req.session_id,
+                session_id=None if req.new_session else session_id,
+                provider_session_id=provider_session_id or None,
+                fallback_prompt=prompt_with_history,
                 read_only=False,
                 image_paths=image_path_list,
                 emit=_safe_emit,
@@ -970,20 +1403,63 @@ class AgentOrchestrator:
                 return {"turn_id": turn_id, "status": "cancelled", "has_diff": False, "stale": True}
 
             if not result.ok:
+                err_txt = result.error or "Agent execution failed"
+                partial_payload = _preserve_partial_diff_sync(
+                    f"执行中止（{err_txt[:140]}）· 保留已完成局部修改（尚未验证编译）",
+                    assistant_text=result.final_message or f"执行中断：{err_txt}",
+                )
+                if partial_payload is not None:
+                    await _safe_emit("error", {"turn_id": turn_id, "message": err_txt})
+                    if inherited_mark_ids:
+                        await _safe_emit("marks_updated", {"reason": "superseded_inherited", "turn_id": turn_id})
+                    await _safe_emit("diff_ready", partial_payload)
+                    await _safe_emit(
+                        "turn_done",
+                        {
+                            "turn_id": turn_id,
+                            "status": "pending_review",
+                            "has_diff": True,
+                            "build_status": "unverified",
+                            "partial_aborted": True,
+                            "final_message": result.final_message or f"已保留局部修改：{err_txt}",
+                        },
+                    )
+                    return {
+                        "turn_id": turn_id,
+                        "status": "pending_review",
+                        "has_diff": True,
+                        "partial_aborted": True,
+                        "error": err_txt,
+                    }
+
                 safe_discard_staging(start_cfg.staging_root, turn_id, staging_dir)
-                if batch_marks:
+                if newly_bound_mark_ids:
                     start_db.transition_turn_marks(turn_id, "open")
                     await _safe_emit("marks_updated", {"reason": "reverted_failed", "turn_id": turn_id})
                 start_db.update_turn(turn_id, status="failed", build_status="skipped")
-                await _safe_emit("error", {"turn_id": turn_id, "message": result.error or "Agent execution failed"})
+                await _safe_emit("error", {"turn_id": turn_id, "message": err_txt})
                 await _safe_emit("turn_done", {"turn_id": turn_id, "status": "failed", "has_diff": False})
-                return {"turn_id": turn_id, "status": "failed", "error": result.error}
+                return {"turn_id": turn_id, "status": "failed", "error": err_txt}
 
+            _persist_native_session(result)
             diffs: List[FileDiffItem] = compute_staging_diffs(start_cfg.root_dir, staging_dir, baseline_hashes)
 
-            if not diffs:
+            # In stacked edit mode, if the Agent produced zero changes beyond prev_tid's pre-copied candidate
+            # (and carried no manual diff overrides), keep prev_tid's pending_review completely intact.
+            unchanged_stacked = False
+            if prev_tid is not None and pre_edit_staging_tree_hash and not (req.carry_overrides or {}):
+                now_tree_hash = compute_dir_tree_hash(
+                    staging_dir,
+                    baseline_hashes.keys(),
+                    orig_root_dir=start_cfg.root_dir,
+                    main_tex=start_cfg.main_tex,
+                )
+                if now_tree_hash == pre_edit_staging_tree_hash:
+                    unchanged_stacked = True
+
+            if not diffs or unchanged_stacked:
                 safe_discard_staging(start_cfg.staging_root, turn_id, staging_dir)
-                if batch_marks:
+                if newly_bound_mark_ids:
                     start_db.transition_turn_marks(turn_id, "open")
                     await _safe_emit("marks_updated", {"reason": "reverted_no_diff", "turn_id": turn_id})
                 start_db.update_turn(
@@ -1005,7 +1481,18 @@ class AgentOrchestrator:
                 )
                 return {"turn_id": turn_id, "status": "completed", "has_diff": False}
 
-            await _safe_emit("tool_call", {"name": "staging_compile", "detail": f"正在 staging 副本中验证编译 ({start_cfg.main_tex})..."})
+            comp_cid = f"staging_compile_{turn_id}"
+            comp_t0 = time.monotonic()
+            await _safe_emit(
+                "tool_call",
+                {
+                    "call_id": comp_cid,
+                    "name": "staging_compile",
+                    "kind": "compile",
+                    "file": start_cfg.main_tex,
+                    "detail": f"正在 staging 副本中验证编译 ({start_cfg.main_tex})...",
+                },
+            )
             comp, verified_hash = await self._compile_proposal(staging_dir, start_cfg, baseline_hashes, latexmk_bin)
 
             if _is_stale():
@@ -1013,25 +1500,74 @@ class AgentOrchestrator:
                 return {"turn_id": turn_id, "status": "cancelled", "has_diff": False, "stale": True}
 
             if not comp.ok:
-                await _safe_emit("tool_result", {"name": "staging_compile", "status": "error", "detail": comp.summary_text})
+                await _safe_emit(
+                    "tool_result",
+                    {
+                        "call_id": comp_cid,
+                        "name": "staging_compile",
+                        "kind": "compile",
+                        "file": start_cfg.main_tex,
+                        "status": "error",
+                        "detail": comp.summary_text,
+                        "duration_ms": max(0, int(round((time.monotonic() - comp_t0) * 1000))),
+                    },
+                )
                 repair_prompt = (
                     "The LaTeX compilation of your revision in this staging directory failed.\n"
                     f"Trimmed compiler diagnostics:\n{comp.summary_text}\n\n"
                     "Please fix ONLY the compilation error(s) in the staging files and concisely explain the fix."
                 )
-                await _safe_emit("tool_call", {"name": "auto_repair", "detail": "已回传裁剪日志，Agent 正在 staging 内自动修复编译错误..."})
-                await adapter.run_turn(
+                repair_cid = f"auto_repair_{turn_id}"
+                repair_t0 = time.monotonic()
+                await _safe_emit(
+                    "tool_call",
+                    {
+                        "call_id": repair_cid,
+                        "name": "auto_repair",
+                        "kind": "edit",
+                        "detail": "已回传裁剪日志，Agent 正在 staging 内自动修复编译错误...",
+                    },
+                )
+                await self._invoke_adapter_turn(
+                    adapter,
                     turn_id=f"{turn_id}_fix",
                     cwd=staging_dir,
                     prompt=repair_prompt,
                     model=req.model,
                     effort=req.effort,
+                    session_id=None if req.new_session else session_id,
+                    provider_session_id=result.session_id or provider_session_id or None,
+                    fallback_prompt=repair_prompt,
                     read_only=False,
+                    image_paths=(),
                     emit=_safe_emit,
+                )
+                await _safe_emit(
+                    "tool_result",
+                    {
+                        "call_id": repair_cid,
+                        "name": "auto_repair",
+                        "kind": "edit",
+                        "status": "done",
+                        "detail": "自动修复完成，正在重新验证编译",
+                        "duration_ms": max(0, int(round((time.monotonic() - repair_t0) * 1000))),
+                    },
                 )
                 if _is_stale():
                     _cleanup_aborted_turn("cancelled")
                     return {"turn_id": turn_id, "status": "cancelled", "has_diff": False, "stale": True}
+                comp_cid = f"staging_compile_retry_{turn_id}"
+                comp_t0 = time.monotonic()
+                await _safe_emit(
+                    "tool_call",
+                    {
+                        "call_id": comp_cid,
+                        "name": "staging_compile",
+                        "kind": "compile",
+                        "file": start_cfg.main_tex,
+                        "detail": f"正在复检 staging 编译 ({start_cfg.main_tex})...",
+                    },
+                )
                 comp, verified_hash = await self._compile_proposal(staging_dir, start_cfg, baseline_hashes, latexmk_bin)
                 if _is_stale():
                     _cleanup_aborted_turn("cancelled")
@@ -1043,33 +1579,34 @@ class AgentOrchestrator:
             build_status = "ok" if comp.ok else "error"
             await _safe_emit(
                 "tool_result",
-                {"name": "staging_compile", "status": build_status, "detail": comp.summary_text},
+                {
+                    "call_id": comp_cid,
+                    "name": "staging_compile",
+                    "kind": "compile",
+                    "file": start_cfg.main_tex,
+                    "status": build_status,
+                    "detail": comp.summary_text,
+                    "duration_ms": max(0, int(round((time.monotonic() - comp_t0) * 1000))),
+                },
             )
 
-            total_added = sum(d.added_lines for d in diffs)
-            total_removed = sum(d.removed_lines for d in diffs)
-            file_stats = [
-                {"file": d.file, "status": d.status, "added": d.added_lines, "removed": d.removed_lines}
-                for d in diffs
-            ]
-            diff_summary = {
-                "files": [d.file for d in diffs],
-                "file_stats": file_stats,
-                "added_lines": total_added,
-                "removed_lines": total_removed,
-                "build_summary": comp.summary_text,
-                "page_count": comp.page_count,
-            }
+            diff_summary, file_stats, total_added, total_removed = _build_diff_payload(
+                diffs, comp.summary_text, page_count=comp.page_count
+            )
             self._check_publish(session, turn_id)
-            start_db.update_turn(
+            start_db.supersede_and_publish_turn(
                 turn_id,
-                status="pending_review",
+                prev_turn_id=prev_tid,
                 build_status=build_status,
                 diff_summary=diff_summary,
                 diffs=[d.model_dump() for d in diffs],
                 verified_tree_hash=verified_hash,
                 assistant_reply=result.final_message,
             )
+            if prev_tid and prev_staging_dir is not None:
+                safe_discard_staging(start_cfg.staging_root, prev_tid, prev_staging_dir)
+                if inherited_mark_ids:
+                    await _safe_emit("marks_updated", {"reason": "superseded_inherited", "turn_id": turn_id})
 
             await _safe_emit(
                 "diff_ready",
@@ -1082,6 +1619,7 @@ class AgentOrchestrator:
                     "file_stats": file_stats,
                     "added_lines": total_added,
                     "removed_lines": total_removed,
+                    "superseded_turn_id": prev_tid or "",
                 },
             )
             await _safe_emit(
@@ -1094,8 +1632,12 @@ class AgentOrchestrator:
                     "final_message": result.final_message,
                 },
             )
-            return {"turn_id": turn_id, "status": "pending_review", "has_diff": True}
+            return {"turn_id": turn_id, "status": "pending_review", "has_diff": True, "superseded_turn_id": prev_tid or ""}
         except asyncio.CancelledError:
+            if req.mode == "edit" and not is_check_cmd and not _is_stale():
+                preserved = _preserve_partial_diff_sync("已中止 · 保留已完成局部修改（尚未验证编译）")
+                if preserved is not None:
+                    raise
             _cleanup_aborted_turn("cancelled")
             raise
 
@@ -1198,6 +1740,8 @@ class AgentOrchestrator:
         candidate_dir: Optional[Path] = None
 
         async with session.write_lock:
+            if self.get_running_turn_for_project(cfg.root_dir) is not None:
+                raise TurnStateError("当前有新一轮改稿正在运行，请等待完成或停止后再验证编译。")
             row, staging_dir, baseline_hashes = self._require_pending_staging(session, turn_id)
             self._validate_overrides(row, compute_staging_diffs(cfg.root_dir, staging_dir, baseline_hashes), file_overrides)
             if not db.cas_turn_status(turn_id, ("pending_review",), "verifying"):
@@ -1302,6 +1846,8 @@ class AgentOrchestrator:
 
         # Phase 1a: Acquire write lock & atomically CAS pending_review -> accepting
         async with session.write_lock:
+            if self.get_running_turn_for_project(cfg.root_dir) is not None:
+                raise TurnStateError("当前有新一轮改稿正在基于待审稿运行，请等待完成或停止后再接受写回。")
             row, staging_dir, baseline_hashes = self._require_pending_staging(session, turn_id)
             if not db.cas_turn_status(turn_id, ("pending_review",), "accepting"):
                 raise TurnStateError(f"Turn {turn_id} 正在执行其他状态变更，已拒绝并发接受。")
@@ -1908,6 +2454,8 @@ class AgentOrchestrator:
         db = session.db
 
         async with session.write_lock:
+            if self.get_running_turn_for_project(cfg.root_dir) is not None:
+                raise TurnStateError("当前有新一轮改稿正在基于待审稿运行，请等待完成或停止后再放弃待审稿。")
             row, staging_dir, baseline_hashes = self._require_pending_staging(session, turn_id)
             if not db.cas_turn_status(turn_id, ("pending_review",), "rejecting"):
                 raise TurnStateError(f"Turn {turn_id} 正在执行其他状态变更，已拒绝并发放弃。")

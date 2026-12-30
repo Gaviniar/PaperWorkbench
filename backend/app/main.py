@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -24,7 +25,10 @@ from app.config import DEFAULT_DEMO_DIR, WORKBENCH_DIR_NAME, get_bundle_root, ge
 from app.models.schemas import (
     ActiveSelectionState,
     AgentTurnRequest,
+    AttachmentInfo,
+    AttachmentUploadRequest,
     BinariesConfigUpdate,
+    ChatSessionResetRequest,
     ChatSessionSaveRequest,
     CompileRequest,
     CompileResult,
@@ -55,6 +59,7 @@ from app.models.schemas import (
     TurnAcceptResponse,
     TurnCancelRequest,
     TurnDiffResponse,
+    TurnSteerRequest,
     TurnVerifyCompileRequest,
     UndoLastTurnRequest,
 )
@@ -62,13 +67,20 @@ from app.services.agents.acp_adapter import create_agy_adapter
 from app.services.agents.base import ProviderRegistry
 from app.services.agents.codex_adapter import CodexAppServerAdapter
 from app.services.agents.openai_compat_adapter import OpenAICompatibleAdapter
+from app.services.attachments import resolve_attachment_path, save_attachment
 from app.services.bibtex_parser import parse_project_bib_entries
 from app.services.marks import compose_batch_marks_checklist, enrich_marks_for_mcp, reanchor_open_marks
 from app.services.orchestrator import AgentOrchestrator, TurnStateError
 from app.services.paper_checker import run_static_paper_checks
 from app.services.process_utils import build_clean_env, decode_process_output, resolve_command
 from app.services.project import ProjectManager, WorkspaceSession, atomic_write_text, sha256_file
-from app.services.settings_store import ProjectsRegistry, SettingsStore
+from app.services.settings_store import (
+    ProjectsRegistry,
+    SettingsStore,
+    get_runtime_info_path,
+    read_runtime_info,
+    write_runtime_info,
+)
 from app.services.staging import safe_discard_staging, validate_staging_dir
 from app.services.synctex import forward_sync, reverse_sync, reverse_sync_region
 from app.services.updater import (
@@ -211,7 +223,7 @@ async def _run_file_watcher(root_dir: Path, stop_event: asyncio.Event) -> None:
                 continue
 
             rev = project_manager.bump_revision()
-            project_manager.refresh_structure()
+            await project_manager.refresh_structure_async()
             try:
                 await reanchor_open_marks(project_manager)
             except Exception:
@@ -237,6 +249,15 @@ async def _restart_file_watcher(root_dir: Path) -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    try:
+        host = os.environ.get("PW_HOST", "127.0.0.1").strip() or "127.0.0.1"
+        raw_port = os.environ.get("PW_PORT", "8765").strip()
+        port = int(raw_port) if raw_port.isdigit() else 8765
+        packaged = bool(getattr(sys, "frozen", False) or os.environ.get("PW_PACKAGED") == "1")
+        backend_exe = os.environ.get("PW_BACKEND_EXE", "").strip() or (sys.executable if getattr(sys, "frozen", False) else "")
+        write_runtime_info(f"http://{host}:{port}", pid=os.getpid(), packaged=packaged, backend_exe=backend_exe)
+    except Exception:
+        pass
     opened = False
     if settings_store.settings.general.restore_last_project and projects_registry.last_active:
         last_dir = Path(projects_registry.last_active)
@@ -257,6 +278,8 @@ async def lifespan(_app: FastAPI):
     finally:
         await _cancel_active_project_tasks()
         await _stop_file_watcher()
+        await provider_registry.close_all_sessions()
+        project_manager.close()
 
 
 app = FastAPI(title="Paper Workbench API", version=get_current_version(), lifespan=lifespan)
@@ -290,6 +313,72 @@ async def enforce_localhost_origin(request: Request, call_next: Any):
 @app.get("/api/health")
 async def health() -> Dict[str, Any]:
     return {"ok": True, "version": get_current_version()}
+
+
+@app.get("/api/runtime/mcp-config")
+async def api_runtime_mcp_config(request: Request) -> Dict[str, Any]:
+    """Return live backend URL and ready-to-paste T3 Code MCP server configuration."""
+    runtime = read_runtime_info()
+    req_base = str(request.base_url).rstrip("/")
+    backend_url = req_base or str(runtime.get("backend_url") or "http://127.0.0.1:8765").rstrip("/")
+    packaged = bool(
+        getattr(sys, "frozen", False)
+        or os.environ.get("PW_PACKAGED") == "1"
+        or runtime.get("packaged")
+    )
+    backend_exe = (
+        str(runtime.get("backend_exe") or "").strip()
+        or os.environ.get("PW_BACKEND_EXE", "").strip()
+        or (sys.executable if getattr(sys, "frozen", False) else "")
+    )
+    if packaged and backend_exe:
+        command = backend_exe
+        args = ["--mcp"]
+        cwd = ""
+        server_entry: Dict[str, Any] = {"command": command, "args": args}
+    else:
+        backend_dir = str((Path(__file__).resolve().parent.parent).resolve())
+        command = sys.executable
+        args = ["-m", "app.mcp_server"]
+        cwd = backend_dir
+        server_entry = {
+            "command": command,
+            "args": args,
+            "cwd": cwd,
+            "env": {"PYTHONPATH": backend_dir},
+        }
+
+    mcp_config = {"mcpServers": {"paper-workbench": server_entry}}
+    return {
+        "backend_url": backend_url,
+        "runtime_json_path": str(get_runtime_info_path()),
+        "packaged": packaged,
+        "command": command,
+        "args": args,
+        "cwd": cwd,
+        "mcp_config": mcp_config,
+        "mcp_config_json": json.dumps(mcp_config, indent=2, ensure_ascii=False),
+    }
+
+
+@app.post("/api/attachments/upload", response_model=AttachmentInfo)
+async def api_upload_attachment(req: AttachmentUploadRequest) -> AttachmentInfo:
+    cfg = project_manager.ensure_open()
+    try:
+        saved = save_attachment(cfg.workbench_dir, req.data_url, req.filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return AttachmentInfo(**saved)
+
+
+@app.get("/api/attachments/{attachment_id}")
+async def api_get_attachment(attachment_id: str) -> FileResponse:
+    cfg = project_manager.ensure_open()
+    resolved = resolve_attachment_path(cfg.workbench_dir, attachment_id)
+    if resolved is None:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    att_path, mime_type = resolved
+    return FileResponse(path=str(att_path), media_type=mime_type, headers={"Cache-Control": "max-age=3600"})
 
 
 @app.get("/api/updates/check")
@@ -351,6 +440,61 @@ async def get_project_info() -> ProjectInfoResponse:
     return project_manager.get_info()
 
 
+def _get_last_undoable_payload() -> Dict[str, Any]:
+    project_manager.ensure_open()
+    assert project_manager.db is not None
+    row = project_manager.db.get_last_undoable_turn()
+    if not row:
+        return {"available": False, "turn": None}
+    backups = json.loads(row.get("backup_files_json") or "{}")
+    session = project_manager.current_session()
+    return {
+        "available": True,
+        "turn": {
+            "workspace_id": session.workspace_id,
+            "project_root": str(session.config.root_dir),
+            "accept_seq": row["accept_seq"],
+            "turn_id": row["turn_id"],
+            "provider": row["provider"],
+            "model": row["model"],
+            "user_prompt": row["user_prompt"],
+            "files": sorted(backups.keys()),
+            "created_at": row["created_at"],
+        },
+    }
+
+
+@app.get("/api/workspace/snapshot")
+async def get_workspace_snapshot() -> Dict[str, Any]:
+    """Single-round-trip aggregated workspace payload for initial boot and project refreshes."""
+    cfg = project_manager.ensure_open()
+    assert project_manager.db is not None
+    await project_manager.refresh_structure_async()
+    text_sig = await asyncio.to_thread(project_manager._compute_text_signature, cfg.root_dir)
+    info = project_manager.get_info(_text_sig=text_sig)
+    blocks = project_manager.get_block_views()
+    marks = [MarkItem(**r).model_dump() for r in project_manager.db.list_marks(status="active")]
+    try:
+        summary = project_manager.read_summary()
+    except UnicodeDecodeError:
+        summary = ""
+    bib_entries = project_manager.list_bib_entries(_text_sig=text_sig)
+    figures = await asyncio.to_thread(project_manager.list_figure_assets)
+    sessions = project_manager.db.list_sessions()
+    last_undoable = _get_last_undoable_payload()
+    return {
+        "workspace_id": info.workspace_id,
+        "project": info.model_dump(),
+        "blocks": [b.model_dump() for b in blocks],
+        "marks": marks,
+        "summary": summary,
+        "bib_entries": bib_entries,
+        "figures": figures,
+        "sessions": sessions,
+        "last_undoable": last_undoable,
+    }
+
+
 @app.post("/api/project/open", response_model=ProjectInfoResponse)
 async def open_project(req: ProjectOpenRequest) -> ProjectInfoResponse:
     try:
@@ -361,6 +505,7 @@ async def open_project(req: ProjectOpenRequest) -> ProjectInfoResponse:
             except Exception:
                 pass
         await _cancel_active_project_tasks()
+        await provider_registry.close_all_sessions()
         info = project_manager.open_project(
             Path(req.root_dir),
             main_tex=req.main_tex,
@@ -525,8 +670,8 @@ async def reveal_project_pdf() -> Dict[str, Any]:
 
 @app.get("/api/bib")
 async def list_bib_entries() -> List[Dict[str, Any]]:
-    cfg = project_manager.ensure_open()
-    return parse_project_bib_entries(cfg.root_dir)
+    project_manager.ensure_open()
+    return project_manager.list_bib_entries()
 
 
 @app.get("/api/project/check/static")
@@ -545,36 +690,11 @@ _FIGURE_EXTS = _IMAGE_EXTS | {".pdf", ".eps"}
 
 @app.get("/api/project/assets")
 async def list_project_assets() -> Dict[str, Any]:
-    cfg = project_manager.ensure_open()
-    source_files = project_manager.list_source_files()
-    figures: List[Dict[str, Any]] = []
-    for p in sorted(cfg.root_dir.rglob("*")):
-        if not p.is_file():
-            continue
-        rel_parts = p.relative_to(cfg.root_dir).parts
-        if ".paper-workbench" in rel_parts or ".git" in rel_parts:
-            continue
-        ext = p.suffix.lower()
-        if ext in _FIGURE_EXTS:
-            rel = p.relative_to(cfg.root_dir).as_posix()
-            # Skip compiled main pdf if sitting at project root
-            if ext == ".pdf" and p.stem == Path(cfg.main_tex).stem and len(rel_parts) == 1:
-                continue
-            try:
-                size = p.stat().st_size
-            except OSError:
-                size = 0
-            figures.append(
-                {
-                    "file": rel,
-                    "name": p.name,
-                    "ext": ext.lstrip("."),
-                    "size": size,
-                    "is_image": ext in _IMAGE_EXTS,
-                    "url": f"/api/files/asset?file={rel}",
-                }
-            )
-    return {"sources": source_files, "figures": figures}
+    project_manager.ensure_open()
+    return {
+        "sources": project_manager.list_source_files(),
+        "figures": project_manager.list_figure_assets(),
+    }
 
 
 @app.get("/api/files/asset")
@@ -1174,7 +1294,7 @@ async def mcp_diagnostics(turn_id: Optional[str] = Query(default=None)) -> Dict[
 
 @app.get("/api/blocks", response_model=List[DocumentBlockView])
 async def get_blocks() -> List[DocumentBlockView]:
-    project_manager.refresh_structure()
+    await project_manager.refresh_structure_async()
     return project_manager.get_block_views()
 
 
@@ -1366,28 +1486,15 @@ async def cancel_active_turn(req: TurnCancelRequest | None = None) -> Dict[str, 
     return await orchestrator.cancel_active_turn(turn_id=tid, emit=ws_hub.broadcast)
 
 
+@app.post("/api/turns/steer")
+async def steer_active_turn(req: TurnSteerRequest) -> Dict[str, Any]:
+    """Inject live mid-turn guidance into the currently running Agent turn."""
+    return await orchestrator.steer_active_turn(req, ws_hub.broadcast)
+
+
 @app.get("/api/turns/last-undoable")
 async def get_last_undoable_turn() -> Dict[str, Any]:
-    project_manager.ensure_open()
-    assert project_manager.db is not None
-    row = project_manager.db.get_last_undoable_turn()
-    if not row:
-        return {"available": False, "turn": None}
-    backups = json.loads(row.get("backup_files_json") or "{}")
-    return {
-        "available": True,
-        "turn": {
-            "workspace_id": project_manager.current_session().workspace_id,
-            "project_root": str(project_manager.current_session().config.root_dir),
-            "accept_seq": row["accept_seq"],
-            "turn_id": row["turn_id"],
-            "provider": row["provider"],
-            "model": row["model"],
-            "user_prompt": row["user_prompt"],
-            "files": sorted(backups.keys()),
-            "created_at": row["created_at"],
-        },
-    }
+    return _get_last_undoable_payload()
 
 
 @app.post("/api/turns/undo-last")
@@ -1474,8 +1581,28 @@ async def get_chat_session(session_id: str) -> Dict[str, Any]:
 async def delete_chat_session(session_id: str) -> Dict[str, Any]:
     project_manager.ensure_open()
     assert project_manager.db is not None
+    await provider_registry.close_session(session_id)
     deleted = project_manager.db.delete_session(session_id)
     return {"ok": deleted}
+
+
+@app.post("/api/sessions/{session_id}/reset-provider")
+async def reset_chat_session_provider(
+    session_id: str,
+    req: ChatSessionResetRequest | None = None,
+) -> Dict[str, Any]:
+    """Close warm provider session, clear provider_session_id, and optionally persist truncated branch messages."""
+    project_manager.ensure_open()
+    assert project_manager.db is not None
+    await provider_registry.close_session(session_id)
+    updated = project_manager.db.reset_session_provider(
+        session_id,
+        messages=req.messages if req else None,
+        title=req.title if req else None,
+        provider=req.provider if req else None,
+        model=req.model if req else None,
+    )
+    return {"ok": True, "session_id": session_id, "provider_reset": True, "session": updated}
 
 
 @app.get("/api/turns/{turn_id}/diff", response_model=TurnDiffResponse)
@@ -1554,6 +1681,12 @@ async def ws_events(ws: WebSocket) -> None:
                     handle.task.add_done_callback(_active_project_tasks.discard)
                 except TurnStateError as exc:
                     await ws_hub.send(ws, "error", {"message": str(exc)})
+
+            elif action == "agent_steer":
+                req = TurnSteerRequest(**msg.get("payload", {}))
+                res = await orchestrator.steer_active_turn(req, ws_hub.broadcast)
+                if not res.get("ok"):
+                    await ws_hub.send(ws, "error", {"message": res.get("error") or "实时引导失败"})
 
             elif action == "agent_interrupt":
                 payload = msg.get("payload") or {}

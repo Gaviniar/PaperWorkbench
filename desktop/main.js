@@ -138,7 +138,8 @@ function checkHealth(port = activePort) {
 }
 
 async function waitForHealth(timeoutMs = 30000, port = activePort) {
-  const deadline = Date.now() + timeoutMs
+  const start = Date.now()
+  const deadline = start + timeoutMs
   while (Date.now() < deadline) {
     if (backendProc && backendProc.exitCode !== null) {
       return false
@@ -146,7 +147,8 @@ async function waitForHealth(timeoutMs = 30000, port = activePort) {
     if (await checkHealth(port)) {
       return true
     }
-    await new Promise((r) => setTimeout(r, 200))
+    const interval = Date.now() - start < 3000 ? 40 : 150
+    await new Promise((r) => setTimeout(r, interval))
   }
   return false
 }
@@ -182,6 +184,26 @@ function resolveBackendLaunch(port) {
   }
 }
 
+function writeRuntimeInfo(url, pid, backendExe = '') {
+  try {
+    const homeDir = (process.env.PAPER_WORKBENCH_HOME || '').trim() || path.join(os.homedir(), '.paper-workbench')
+    fs.mkdirSync(homeDir, { recursive: true })
+    const target = path.join(homeDir, 'runtime.json')
+    const tmp = `${target}.${process.pid}.tmp`
+    const payload = {
+      backend_url: String(url || '').replace(/\/+$/, ''),
+      pid: Number(pid || process.pid),
+      packaged: Boolean(app.isPackaged),
+      backend_exe: String(backendExe || ''),
+      updated_at: new Date().toISOString(),
+    }
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf-8')
+    fs.renameSync(tmp, target)
+  } catch {
+    // ignore non-fatal runtime discovery write errors
+  }
+}
+
 async function ensureBackendRunning() {
   // In packaged mode (or smoke test), always launch our own isolated backend on a clean free port
   if (!app.isPackaged && !IS_SMOKE_TEST && (await checkHealth(PREFERRED_PORT))) {
@@ -189,6 +211,7 @@ async function ensureBackendRunning() {
     backendUrl = `http://127.0.0.1:${activePort}`
     frontendUrl = IS_DEV ? 'http://127.0.0.1:5173' : backendUrl
     ownsBackend = false
+    writeRuntimeInfo(backendUrl, process.pid, '')
     return { ok: true, reused: true, pid: null }
   }
 
@@ -211,6 +234,7 @@ async function ensureBackendRunning() {
     PW_HOST: '127.0.0.1',
     PW_PORT: String(activePort),
     PW_PACKAGED: app.isPackaged ? '1' : process.env.PW_PACKAGED || '0',
+    PW_BACKEND_EXE: app.isPackaged ? command : '',
     PYTHONUTF8: '1',
     PYTHONIOENCODING: 'utf-8',
   }
@@ -235,6 +259,9 @@ async function ensureBackendRunning() {
   backendProc.stderr?.on('data', captureLog)
 
   const ready = await waitForHealth(30000, activePort)
+  if (ready) {
+    writeRuntimeInfo(backendUrl, backendProc.pid, app.isPackaged ? command : '')
+  }
   return { ok: ready, reused: false, pid: backendProc.pid }
 }
 

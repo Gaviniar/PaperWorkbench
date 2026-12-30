@@ -53,6 +53,7 @@ class _TextRow:
     height: float
     first: int = 0
     last: int = 0
+    file: str = ""
 
 
 class _RowReader:
@@ -135,18 +136,23 @@ class SynctexIndex:
         self.raw_to_rel: Dict[str, str] = {}
         self.raw_inputs: List[str] = []
         self._rows: Dict[str, List[_TextRow]] = {}
+        self._rows_by_page: Dict[int, List[_TextRow]] = {}
+        self.rows_enabled: bool = False
 
     def load(self, synctex_path: Path) -> None:
         self.rel_to_raw.clear()
         self.raw_to_rel.clear()
         self.raw_inputs.clear()
         self._rows.clear()
+        self._rows_by_page.clear()
+        self.rows_enabled = False
         if not synctex_path.exists():
             return
 
         opener = gzip.open if synctex_path.suffix == ".gz" else open
         reader = _RowReader()
-        files = {}
+        files: Dict[int, str] = {}
+        rel_by_tag: Dict[int, str] = {}
         try:
             with opener(synctex_path, "rb") as fh:
                 for raw_line in fh:
@@ -163,14 +169,153 @@ class SynctexIndex:
                     self.raw_inputs.append(raw_path)
                     rel = self._canonicalize_to_rel(raw_path)
                     if rel:
-                        files[int(m[1])] = _norm_key(rel)
+                        tag_id = int(m[1])
+                        files[tag_id] = _norm_key(rel)
+                        rel_by_tag[tag_id] = rel
                         self.rel_to_raw[_norm_key(rel)] = raw_path
                         self.raw_to_rel[_norm_key(raw_path)] = rel
         except (OSError, EOFError, ValueError):
             return
+        self.rows_enabled = reader.enabled and bool(reader.rows)
         for tag, rows in reader.rows.items():
             if tag in files:
+                canonical_rel = rel_by_tag[tag]
                 self._rows.setdefault(files[tag], []).extend(rows)
+                for row in rows:
+                    row.file = canonical_rel
+                    self._rows_by_page.setdefault(row.page, []).append(row)
+        for page_rows in self._rows_by_page.values():
+            page_rows.sort(key=lambda r: (r.top, r.left))
+
+    def block_anchor(self, rel_file: str, start: int, end: int) -> Tuple[int, float]:
+        """Return (pdf_page, pdf_top) of the first SyncTeX line box belonging to [start, end]."""
+        if start <= 0:
+            return 0, 0.0
+        end_eff = max(start, end)
+        for row in self._rows.get(_norm_key(rel_file), ()):
+            if row.first:
+                match = start <= row.last and row.first <= end_eff
+            else:
+                match = start <= row.owner <= end_eff
+            if match:
+                return row.page, round(row.top, 2)
+        return 0, 0.0
+
+    @staticmethod
+    def _row_line_at_x(row: _TextRow, x: float) -> int:
+        if row.first:
+            if row.last > row.first and row.width > 0:
+                frac = min(1.0, max(0.0, (x - row.left) / row.width))
+                return row.first + round(frac * (row.last - row.first))
+            return row.first
+        return row.owner
+
+    def reverse_lookup_point(
+        self, page: int, x: float, y: float, root_dir: Path
+    ) -> Optional[Tuple[str, int]]:
+        """In-memory geometric reverse SyncTeX lookup (<1 ms, 0 subprocesses)."""
+        if not self.rows_enabled:
+            return None
+        rows = self._rows_by_page.get(page)
+        if not rows:
+            return None
+
+        best_hit: Optional[Tuple[float, _TextRow]] = None
+        best_near: Optional[Tuple[float, _TextRow]] = None
+        pad = 2.5
+
+        for row in rows:
+            if not row.file:
+                continue
+            line = row.first or row.owner
+            if line <= 0:
+                continue
+            r_right = row.left + row.width
+            r_bottom = row.top + row.height
+            if row.left - pad <= x <= r_right + pad and row.top - pad <= y <= r_bottom + pad:
+                cy = row.top + row.height * 0.5
+                score = abs(cy - y)
+                if best_hit is None or score < best_hit[0]:
+                    best_hit = (score, row)
+            elif best_hit is None:
+                dx = max(0.0, row.left - x, x - r_right)
+                dy = max(0.0, row.top - y, y - r_bottom)
+                # Penalize horizontal distance more strongly to respect multi-column gutters
+                dist = math.hypot(dx * 1.5, dy)
+                if dist <= 36.0 and (best_near is None or dist < best_near[0]):
+                    best_near = (dist, row)
+
+        chosen = best_hit[1] if best_hit is not None else (best_near[1] if best_near is not None else None)
+        if chosen is None:
+            return None
+        if not (root_dir / chosen.file).exists():
+            return None
+        lno = self._row_line_at_x(chosen, x)
+        if lno <= 0:
+            return None
+        return chosen.file, lno
+
+    def reverse_lookup_region(
+        self, page: int, left: float, top: float, width: float, height: float, root_dir: Path
+    ) -> List[Tuple[str, int]]:
+        """In-memory geometric intersection lookup for a dragged PDF rectangle (<1 ms, 0 subprocesses)."""
+        if not self.rows_enabled:
+            return []
+        rows = self._rows_by_page.get(page)
+        if not rows:
+            return []
+
+        right = left + max(4.0, width)
+        bottom = top + max(4.0, height)
+        hits: List[Tuple[str, int]] = []
+        existing_cache: Dict[str, bool] = {}
+
+        def _file_exists(rel: str) -> bool:
+            cached = existing_cache.get(rel)
+            if cached is None:
+                cached = (root_dir / rel).exists()
+                existing_cache[rel] = cached
+            return cached
+
+        for row in rows:
+            if not row.file:
+                continue
+            r_right = row.left + row.width
+            r_bottom = row.top + row.height
+            if row.left <= right and r_right >= left and row.top <= bottom and r_bottom >= top:
+                if not _file_exists(row.file):
+                    continue
+                if row.first:
+                    hits.append((row.file, row.first))
+                    if row.last > row.first:
+                        hits.append((row.file, row.last))
+                elif row.owner > 0:
+                    hits.append((row.file, row.owner))
+
+        if hits:
+            return hits
+
+        # Nearest horizontally-overlapping line (e.g. figure caption directly above/below graphic)
+        best_near: Optional[Tuple[float, _TextRow]] = None
+        for row in rows:
+            if not row.file:
+                continue
+            r_right = row.left + row.width
+            r_bottom = row.top + row.height
+            h_overlap = min(right, r_right) - max(left, row.left)
+            if h_overlap < -12.0:
+                continue
+            dy = max(0.0, row.top - bottom, top - r_bottom)
+            if dy <= 28.0 and (best_near is None or dy < best_near[0]):
+                if _file_exists(row.file):
+                    best_near = (dy, row)
+
+        if best_near is not None:
+            row = best_near[1]
+            lno = row.first or row.owner
+            if lno > 0:
+                return [(row.file, lno)]
+        return []
 
     def paragraph_boxes(self, rel_file: str, start: int, end: int) -> List[HighlightBox]:
         boxes = []
@@ -428,10 +573,31 @@ async def reverse_sync(
                 return rel, lno
         return None
 
-    hit_start = await _query_point(page, x, y)
-    hit_end = None
-    if end_page is not None and end_x is not None and end_y is not None:
-        hit_end = await _query_point(end_page, end_x, end_y)
+    has_end = end_page is not None and end_x is not None and end_y is not None
+    hit_start = synctex_index.reverse_lookup_point(page, x, y, root_dir)
+    hit_end: Optional[Tuple[str, int]] = (
+        synctex_index.reverse_lookup_point(end_page, end_x, end_y, root_dir)  # type: ignore[arg-type]
+        if has_end
+        else None
+    )
+
+    # Fall back to external synctex CLI only when in-memory index is disabled or missed;
+    # run both endpoint queries in parallel via asyncio.gather when needed.
+    cli_tasks = []
+    need_start_cli = hit_start is None
+    need_end_cli = has_end and hit_end is None
+    if need_start_cli:
+        cli_tasks.append(_query_point(page, x, y))
+    if need_end_cli:
+        cli_tasks.append(_query_point(end_page, end_x, end_y))  # type: ignore[arg-type]
+    if cli_tasks:
+        cli_results = await asyncio.gather(*cli_tasks)
+        idx = 0
+        if need_start_cli:
+            hit_start = cli_results[idx]
+            idx += 1
+        if need_end_cli:
+            hit_end = cli_results[idx]
 
     if not hit_start and not hit_end:
         return SyncReverseResponse(found=False)
@@ -521,38 +687,43 @@ async def reverse_sync_region(
 
     w = max(4.0, width)
     h = max(4.0, height)
-    sample_points = [
-        (left + w * 0.5, top + h * 0.5),
-        (left + w * 0.25, top + h * 0.25),
-        (left + w * 0.75, top + h * 0.75),
-        (left + w * 0.25, top + h * 0.75),
-        (left + w * 0.75, top + h * 0.25),
-        # Also sample slightly below/above center to catch figure/table captions near graphics
-        (left + w * 0.5, top + h * 0.92),
-        (left + w * 0.5, top + h * 0.08),
-    ]
+    hits: List[Tuple[str, int]] = synctex_index.reverse_lookup_region(page, left, top, w, h, root_dir)
 
-    hits: List[Tuple[str, int]] = []
-    for px, py in sample_points:
-        try:
-            out = await _run_synctex(
-                [
-                    "edit",
-                    "-o",
-                    f"{page}:{px:.2f}:{py:.2f}:{pdf_path}",
-                    "-d",
-                    str(build_dir),
-                ],
-                cwd=root_dir,
-                synctex_bin=synctex_bin,
-            )
-        except Exception:
-            continue
-        for raw_input, lno in _parse_synctex_edit_records(out):
-            rel = synctex_index.from_synctex_input(raw_input)
-            if rel and (root_dir / rel).exists():
-                hits.append((rel, lno))
-                break
+    if not hits:
+        sample_points = [
+            (left + w * 0.5, top + h * 0.5),
+            (left + w * 0.25, top + h * 0.25),
+            (left + w * 0.75, top + h * 0.75),
+            (left + w * 0.25, top + h * 0.75),
+            (left + w * 0.75, top + h * 0.25),
+            # Also sample slightly below/above center to catch figure/table captions near graphics
+            (left + w * 0.5, top + h * 0.92),
+            (left + w * 0.5, top + h * 0.08),
+        ]
+
+        async def _query_sample(px: float, py: float) -> Optional[Tuple[str, int]]:
+            try:
+                out = await _run_synctex(
+                    [
+                        "edit",
+                        "-o",
+                        f"{page}:{px:.2f}:{py:.2f}:{pdf_path}",
+                        "-d",
+                        str(build_dir),
+                    ],
+                    cwd=root_dir,
+                    synctex_bin=synctex_bin,
+                )
+            except Exception:
+                return None
+            for raw_input, lno in _parse_synctex_edit_records(out):
+                rel = synctex_index.from_synctex_input(raw_input)
+                if rel and (root_dir / rel).exists():
+                    return (rel, lno)
+            return None
+
+        results = await asyncio.gather(*(_query_sample(px, py) for px, py in sample_points))
+        hits = [r for r in results if r is not None]
 
     if not hits:
         return SyncReverseResponse(found=False)

@@ -1,0 +1,473 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import '@testing-library/jest-dom/vitest'
+import { AgentPane } from '../components/AgentPane'
+import { SettingsModal } from '../components/SettingsModal'
+import { api } from '../services/api'
+import { findRetryUserMessageIndex, findTruncatedPendingTurnId } from '../utils/turnSync'
+import type { ChatMessageItem, TurnDiffResponse } from '../types'
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
+
+describe('AgentPane Live Steer & Queued Messages', () => {
+  it('unlocks composer during running turns for Queue (Enter), Steer (Alt+Enter), and declined/steered badges', async () => {
+    const onSendMock = vi.fn(() => true)
+    const onEnqueueMock = vi.fn()
+    const onSteerMock = vi.fn(async () => true)
+    const onEditQueuedMock = vi.fn()
+    const onRemoveQueuedMock = vi.fn()
+    const onSteerQueuedMock = vi.fn(async () => {})
+
+    render(
+      <AgentPane
+        providers={[
+          {
+            id: 'codex',
+            name: 'Codex',
+            protocol: 'codex-app-server',
+            available: true,
+            authenticated: true,
+            status_message: 'ok',
+            models: [
+              {
+                id: 'gpt-test',
+                label: 'GPT Test',
+                supported_efforts: [{ effort: 'medium', label: 'Medium' }],
+                context_window: 128000,
+              },
+            ],
+            default_model: 'gpt-test',
+            supports_login: true,
+            supports_quota: false,
+          },
+        ]}
+        selectedProvider="codex"
+        selectedModel="gpt-test"
+        effort="medium"
+        mode="edit"
+        running={true}
+        messages={[
+          {
+            id: 'm1',
+            role: 'user',
+            text: '只改公式 2',
+            steered: true,
+          },
+          {
+            id: 'm2',
+            role: 'assistant',
+            text: '正在修改',
+            tools: [{ name: 'edit_file', status: 'declined', detail: '拒绝越界路径 ../../secret.tex' }],
+            status: 'streaming',
+          },
+        ]}
+        queuedMessages={[
+          {
+            id: 'q1',
+            prompt: '改完后顺便润色摘要',
+            mode: 'edit',
+            contextChip: null,
+            markIds: [],
+            markNos: [],
+            createdAt: 1,
+          },
+        ]}
+        contextChip={null}
+        marks={[]}
+        activeMarkId={null}
+        slashCommands={[]}
+        globalRules=""
+        paperSummary=""
+        lang="zh"
+        onChangeProvider={() => {}}
+        onChangeModel={() => {}}
+        onChangeEffort={() => {}}
+        onChangeMode={() => {}}
+        onClearContext={() => {}}
+        onNewSession={() => {}}
+        onSend={onSendMock}
+        onEnqueue={onEnqueueMock}
+        onSteer={onSteerMock}
+        onEditQueued={onEditQueuedMock}
+        onRemoveQueued={onRemoveQueuedMock}
+        onSteerQueued={onSteerQueuedMock}
+        onInterrupt={() => {}}
+        onOpenDiff={() => {}}
+        onRefreshQuota={async () => {}}
+        onOpenProviderSettings={() => {}}
+        onSummarySaved={() => {}}
+        onToggleMark={async () => {}}
+        onToggleAllMarks={async () => {}}
+        onEditMarkInstruction={async () => {}}
+        onDeleteMark={async () => {}}
+        onJumpToMark={() => {}}
+      />,
+    )
+
+    expect(screen.getByText('实时引导 Steer')).toBeInTheDocument()
+    expect(screen.getByText('已拦截')).toBeInTheDocument()
+    expect(screen.getByText(/拒绝越界路径/)).toBeInTheDocument()
+    expect(screen.getByTestId('agent-queued-messages')).toBeInTheDocument()
+    expect(screen.getByText('改完后顺便润色摘要')).toBeInTheDocument()
+
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement
+    // Enter while running -> enqueues (NOT onSend)
+    fireEvent.change(textarea, { target: { value: '下一轮压缩导言字数' } })
+    fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: false })
+    expect(onEnqueueMock).toHaveBeenCalledWith('下一轮压缩导言字数', [])
+    expect(onSendMock).not.toHaveBeenCalled()
+    expect(textarea.value).toBe('')
+
+    // Alt+Enter while running -> steers active turn
+    fireEvent.change(textarea, { target: { value: '优先保留定理 1 原有符号' } })
+    fireEvent.keyDown(textarea, { key: 'Enter', altKey: true, shiftKey: false })
+    await waitFor(() => {
+      expect(onSteerMock).toHaveBeenCalledWith('优先保留定理 1 原有符号', [])
+    })
+    expect(textarea.value).toBe('')
+
+    // One-click steer on queued message
+    fireEvent.click(screen.getByRole('button', { name: /立即引导/ }))
+    await waitFor(() => {
+      expect(onSteerQueuedMock).toHaveBeenCalledWith('q1')
+    })
+  })
+
+  it('renders thinking timer, structured tool timeline with file jump, Edit & Resend, Retry, and Ctrl+V paste images', async () => {
+    const onSendMock = vi.fn(() => true)
+    const onEditAndResendMock = vi.fn(async () => {})
+    const onRetryMock = vi.fn(async () => {})
+    const onJumpMock = vi.fn()
+    const onUploadMock = vi.fn(async (_dataUrl: string, filename: string) => ({
+      id: 'att_0123456789abcdef.png',
+      name: filename || 'paste.png',
+      mime_type: 'image/png',
+      size: 68,
+      url: '/api/attachments/att_0123456789abcdef.png',
+    }))
+
+    render(
+      <AgentPane
+        providers={[
+          {
+            id: 'codex',
+            name: 'Codex',
+            protocol: 'codex-app-server',
+            available: true,
+            authenticated: true,
+            status_message: 'ok',
+            models: [
+              {
+                id: 'gpt-test',
+                label: 'GPT Test',
+                supported_efforts: [{ effort: 'medium', label: 'Medium' }],
+                context_window: 128000,
+              },
+            ],
+            default_model: 'gpt-test',
+            supports_login: true,
+            supports_quota: false,
+          },
+        ]}
+        selectedProvider="codex"
+        selectedModel="gpt-test"
+        effort="medium"
+        mode="edit"
+        running={false}
+        messages={[
+          {
+            id: 'u1',
+            role: 'user',
+            text: '请润色引言第一段',
+          },
+          {
+            id: 'a1',
+            role: 'assistant',
+            text: '处理失败，请重试。',
+            thoughts: '先核对公式符号一致性再润色段落。',
+            thoughtStartedAt: Date.now() - 3200,
+            thoughtDurationMs: 3200,
+            thoughtDone: true,
+            tools: [
+              {
+                call_id: 'tc_1',
+                name: 'read_file',
+                kind: 'read',
+                file: 'sections/intro.tex',
+                status: 'done',
+                duration_ms: 180,
+              },
+              {
+                call_id: 'tc_2',
+                name: 'edit_file',
+                kind: 'permission',
+                detail: 'blocked path escaping staging workspace',
+                status: 'declined',
+                duration_ms: 2400,
+              },
+            ],
+            status: 'error',
+          },
+        ]}
+        contextChip={null}
+        marks={[]}
+        activeMarkId={null}
+        slashCommands={[]}
+        globalRules=""
+        paperSummary=""
+        lang="zh"
+        onChangeProvider={() => {}}
+        onChangeModel={() => {}}
+        onChangeEffort={() => {}}
+        onChangeMode={() => {}}
+        onClearContext={() => {}}
+        onNewSession={() => {}}
+        onSend={onSendMock}
+        onEditAndResend={onEditAndResendMock}
+        onRetryMessage={onRetryMock}
+        onJumpToLocation={onJumpMock}
+        onUploadAttachment={onUploadMock}
+        onInterrupt={() => {}}
+        onOpenDiff={() => {}}
+        onRefreshQuota={async () => {}}
+        onOpenProviderSettings={() => {}}
+        onSummarySaved={() => {}}
+        onToggleMark={async () => {}}
+        onToggleAllMarks={async () => {}}
+        onEditMarkInstruction={async () => {}}
+        onDeleteMark={async () => {}}
+        onJumpToMark={() => {}}
+      />,
+    )
+
+    // 1. Thinking block shows finished timer (`已思考 3.2s`) and expands on click
+    const thinkingBtn = screen.getByRole('button', { name: /已思考 3\.2s/ })
+    expect(thinkingBtn).toBeInTheDocument()
+    fireEvent.click(thinkingBtn)
+    expect(screen.getByText(/先核对公式符号一致性/)).toBeInTheDocument()
+
+    // 2. Structured ToolTimeline group with clickable file jump, duration, and amber declined badge
+    expect(screen.getByTestId('tool-timeline-group')).toBeInTheDocument()
+    expect(screen.getByText('180ms')).toBeInTheDocument()
+    expect(screen.getByText('2.4s')).toBeInTheDocument()
+    expect(screen.getByText('2.6s')).toBeInTheDocument()
+    expect(screen.getByText('已拦截')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'sections/intro.tex' }))
+    expect(onJumpMock).toHaveBeenCalledWith('sections/intro.tex', 1)
+
+    // 3. Assistant Retry button triggers onRetryMessage('a1')
+    fireEvent.click(screen.getByRole('button', { name: /重试本轮/ }))
+    await waitFor(() => {
+      expect(onRetryMock).toHaveBeenCalledWith('a1')
+    })
+
+    // 4. User Edit & Resend opens inline editor and submits truncated branch prompt
+    fireEvent.click(screen.getByRole('button', { name: /编辑并重发/ }))
+    const editBox = screen.getByTestId('edit-resend-textarea') as HTMLTextAreaElement
+    fireEvent.change(editBox, { target: { value: '改为精简引言第一段并保留公式' } })
+    fireEvent.click(screen.getByRole('button', { name: '确认重发' }))
+    await waitFor(() => {
+      expect(onEditAndResendMock).toHaveBeenCalledWith('u1', '改为精简引言第一段并保留公式')
+    })
+
+    // 5. Ctrl+V paste image uploads attachment, shows thumbnail strip, and sends attachment with prompt
+    const composer = screen.getByRole('textbox') as HTMLTextAreaElement
+    const fakePng = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'clip.png', {
+      type: 'image/png',
+    })
+    fireEvent.paste(composer, {
+      clipboardData: {
+        items: [
+          {
+            kind: 'file',
+            type: 'image/png',
+            getAsFile: () => fakePng,
+          },
+        ],
+      },
+    })
+    await waitFor(() => {
+      expect(onUploadMock).toHaveBeenCalledTimes(1)
+      expect(screen.getByTestId('composer-attachments-strip')).toBeInTheDocument()
+    })
+
+    fireEvent.change(composer, { target: { value: '请核对这张截图里的坐标轴' } })
+    fireEvent.keyDown(composer, { key: 'Enter', shiftKey: false })
+    expect(onSendMock).toHaveBeenCalledWith('请核对这张截图里的坐标轴', [], [
+      {
+        id: 'att_0123456789abcdef.png',
+        name: 'clip.png',
+        mime_type: 'image/png',
+        size: 68,
+        url: '/api/attachments/att_0123456789abcdef.png',
+      },
+    ])
+  })
+
+  it('displays live backend URL and packaged --mcp JSON config in SettingsModal', async () => {
+    vi.spyOn(api, 'getRuntimeMcpConfig').mockResolvedValue({
+      backend_url: 'http://127.0.0.1:49210',
+      runtime_json_path: 'C:\\Users\\Test\\.paper-workbench\\runtime.json',
+      packaged: true,
+      command: 'C:\\App\\paper-workbench-backend.exe',
+      args: ['--mcp'],
+      cwd: '',
+      mcp_config: {
+        mcpServers: {
+          'paper-workbench': {
+            command: 'C:\\App\\paper-workbench-backend.exe',
+            args: ['--mcp'],
+          },
+        },
+      },
+      mcp_config_json: JSON.stringify(
+        {
+          mcpServers: {
+            'paper-workbench': {
+              command: 'C:\\App\\paper-workbench-backend.exe',
+              args: ['--mcp'],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    })
+
+    render(
+      <SettingsModal
+        open={true}
+        initialTab="general"
+        settings={{
+          general: {
+            ui_language: 'zh',
+            agent_reply_language: 'zh',
+            translation_target_language: 'zh',
+            restore_last_project: true,
+            auto_translate_on_accept: true,
+          },
+          appearance: {
+            theme: 'light',
+            translation_font: 'sans',
+            translation_font_size: 17,
+            translation_line_height: 1.85,
+            diff_font_size: 13,
+            pdf_dark_filter: false,
+          },
+          providers: {
+            codex_bin: 'codex',
+            agy_bin: 'agy',
+            agy_app_data_dir: '',
+            custom_api_base_url: 'https://api.deepseek.com',
+            custom_api_key: '',
+            custom_api_model: 'deepseek-chat',
+          },
+          translation: {
+            provider: 'deepseek',
+            base_url: 'https://api.deepseek.com',
+            api_key: '',
+            api_key_env: 'DEEPSEEK_API_KEY',
+            model: 'deepseek-chat',
+            concurrency: 3,
+            timeout_seconds: 45,
+            auto_cloud_translation: true,
+            auto_viewport_lazy_translate: false,
+          },
+          latex: {
+            latexmk_bin: 'latexmk',
+            synctex_bin: 'synctex',
+            sync_pdf_to_root: true,
+          },
+          commands: {
+            global_rules: '',
+            quick_mark_tags: [],
+            slash_commands: [],
+          },
+          notifications: {
+            trigger_mode: 'unfocused',
+            notify_agent_done: true,
+            notify_mcp_diff: true,
+            notify_errors: true,
+            sound_enabled: true,
+            sound_volume: 0.45,
+            sound_tone: 'chime',
+          },
+          shortcuts: {},
+        }}
+        providers={[]}
+        quotas={{}}
+        onCacheCleared={async () => {}}
+        onClose={() => {}}
+        onSaveSettings={async (p) => p as any}
+        onRefreshProviders={async () => {}}
+        onRefreshQuota={async () => {}}
+        onToast={() => {}}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByTestId('settings-mcp-config-card')).toBeInTheDocument()
+      expect(screen.getByText('http://127.0.0.1:49210')).toBeInTheDocument()
+      expect(screen.getByText('打包版零依赖 (.exe --mcp)')).toBeInTheDocument()
+      expect(screen.getByText(/paper-workbench-backend\.exe/)).toBeInTheDocument()
+    })
+  })
+
+  it('detects truncated pending_review diff for rollback and preserves user markIds on Retry / Edit & Resend', () => {
+    const messages: ChatMessageItem[] = [
+      { id: 'u1', role: 'user', text: '第一轮提问', mode: 'ask' },
+      { id: 'a1', role: 'assistant', text: '第一轮回答', turnId: 'turn_1', status: 'done' },
+      {
+        id: 'u2',
+        role: 'user',
+        text: '批量处理 2 条批注：#1 #2',
+        rawPrompt: '',
+        mode: 'edit',
+        markIds: [11, 12],
+      },
+      {
+        id: 'a2',
+        role: 'assistant',
+        text: '已完成两处批注修改',
+        turnId: 'turn_2',
+        diffSummary: {
+          turn_id: 'turn_2',
+          build_status: 'ok',
+          build_summary: 'ok',
+          file_count: 1,
+          files: ['sections/intro.tex'],
+        },
+        status: 'done',
+      },
+    ]
+
+    const activePending: TurnDiffResponse = {
+      turn_id: 'turn_2',
+      status: 'pending_review',
+      build_status: 'ok',
+      build_summary: 'ok',
+      files: [],
+    }
+
+    // 1. Retrying a2 locates u2 (preserving markIds [11, 12] and rawPrompt '') and flags turn_2 for rejectTurn
+    const retryUserIdx = findRetryUserMessageIndex(messages, 3)
+    expect(retryUserIdx).toBe(2)
+    expect(messages[retryUserIdx].markIds).toEqual([11, 12])
+    expect(messages[retryUserIdx].rawPrompt).toBe('')
+    expect(findTruncatedPendingTurnId(messages.slice(retryUserIdx), activePending)).toBe('turn_2')
+
+    // 2. Editing u1 truncates [u1, a1, u2, a2], which ALSO contains turn_2 -> must roll back turn_2!
+    expect(findTruncatedPendingTurnId(messages.slice(0), activePending)).toBe('turn_2')
+
+    // 3. If pending diff belongs to an earlier/external turn NOT in dropped messages, or is already accepted -> null!
+    expect(
+      findTruncatedPendingTurnId(messages.slice(2), { ...activePending, turn_id: 'turn_ext_99' }),
+    ).toBeNull()
+    expect(
+      findTruncatedPendingTurnId(messages.slice(2), { ...activePending, status: 'accepted' }),
+    ).toBeNull()
+  })
+})

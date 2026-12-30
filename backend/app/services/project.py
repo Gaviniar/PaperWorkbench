@@ -14,7 +14,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from app.config import (
     DEFAULT_DEMO_DIR,
@@ -24,6 +24,7 @@ from app.config import (
 )
 from app.db import WorkbenchDB
 from app.models.schemas import ActiveSelectionState, CompileResult, DocumentBlockView, ProjectInfoResponse
+from app.services.bibtex_parser import parse_project_bib_entries
 from app.services.compiler import compile_latex_project
 from app.services.latex_parser import ParsedBlock, parse_project
 from app.services.settings_store import ProjectsRegistry, SettingsStore
@@ -31,6 +32,43 @@ from app.services.synctex import SynctexIndex
 from app.services.translator import IncrementalTranslator, match_glossary_terms
 
 TEXT_EXTENSIONS = {".tex", ".bib", ".cls", ".sty", ".bst", ".txt", ".md"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"}
+FIGURE_EXTENSIONS = IMAGE_EXTENSIONS | {".pdf", ".eps"}
+_SKIP_SCAN_DIRS = {WORKBENCH_DIR_NAME, ".git"}
+FileSigTuple = Tuple[Tuple[str, int, int], ...]
+
+
+def _scan_dir_signatures(root_dir: Path, extensions: Set[str]) -> FileSigTuple:
+    """Fast pruned os.scandir walk returning sorted (rel_posix, size, mtime_ns) tuples."""
+    root_res = root_dir.resolve()
+    out: List[Tuple[str, int, int]] = []
+
+    def _walk(cur_dir: Path, rel_prefix: str) -> None:
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = list(it)
+        except OSError:
+            return
+        for entry in entries:
+            name = entry.name
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if name in _SKIP_SCAN_DIRS:
+                        continue
+                    next_prefix = f"{rel_prefix}/{name}" if rel_prefix else name
+                    _walk(Path(entry.path), next_prefix)
+                elif entry.is_file(follow_symlinks=False):
+                    ext = os.path.splitext(name)[1].lower()
+                    if ext in extensions:
+                        st = entry.stat(follow_symlinks=False)
+                        rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                        out.append((rel, st.st_size, st.st_mtime_ns))
+            except OSError:
+                continue
+
+    _walk(root_res, "")
+    out.sort(key=lambda item: item[0])
+    return tuple(out)
 
 
 @dataclass(frozen=True)
@@ -95,6 +133,23 @@ class ProjectManager:
         self.last_compile: Optional[CompileResult] = None
         self._last_compile_files: Optional[Set[str]] = None
         self._last_internal_write_ts: float = 0.0
+        self._source_files_cache: Optional[Tuple[FileSigTuple, List[str]]] = None
+        self._tex_candidates_cache: Optional[Tuple[FileSigTuple, List[Dict[str, Any]]]] = None
+        self._parse_cache_sig: Optional[Tuple[str, FileSigTuple]] = None
+        self._bib_cache: Optional[Tuple[FileSigTuple, List[Dict[str, Any]]]] = None
+        self._figures_cache: Optional[Tuple[Tuple[str, FileSigTuple], List[Dict[str, Any]]]] = None
+
+    def invalidate_file_caches(self) -> None:
+        self._source_files_cache = None
+        self._tex_candidates_cache = None
+        self._parse_cache_sig = None
+        self._bib_cache = None
+        self._figures_cache = None
+
+    def close(self) -> None:
+        """Close the active workspace SQLite handle cleanly (e.g. on server shutdown)."""
+        if self.db is not None:
+            self.db.close()
 
     def _norm_project_key(self, root_dir: Path) -> str:
         s = str(root_dir.resolve())
@@ -160,28 +215,38 @@ class ProjectManager:
         candidate = copy(self)
         candidate.project_epoch += 1
         candidate.config = cfg
-        candidate.db = WorkbenchDB(cfg.db_path)
-        candidate._heal_interrupted_project_state(cfg, candidate.db)
-        candidate.session = WorkspaceSession(
-            workspace_id=uuid.uuid4().hex,
-            epoch=candidate.project_epoch,
-            config=cfg,
-            db=candidate.db,
-            write_lock=candidate.get_write_lock(cfg.root_dir),
-        )
-        candidate.synctex = SynctexIndex(cfg.root_dir)
-        candidate.translator = IncrementalTranslator(candidate.db, cfg.translation, candidate.settings_store)
-        candidate.pdf_version = 1 if cfg.pdf_path.exists() else 0
-        candidate.doc_revision += 1
-        candidate.active_selection = None
-        candidate.last_compile = None
-        candidate._last_compile_files = None
-        candidate.refresh_structure()
-        if cfg.synctex_path.exists():
-            candidate.synctex.load(cfg.synctex_path)
-        info = candidate.get_info()
-        self.projects_registry.touch(resolved)
+        candidate.db = None
+        candidate.invalidate_file_caches()
+        try:
+            candidate.db = WorkbenchDB(cfg.db_path)
+            candidate._heal_interrupted_project_state(cfg, candidate.db)
+            candidate.session = WorkspaceSession(
+                workspace_id=uuid.uuid4().hex,
+                epoch=candidate.project_epoch,
+                config=cfg,
+                db=candidate.db,
+                write_lock=candidate.get_write_lock(cfg.root_dir),
+            )
+            candidate.synctex = SynctexIndex(cfg.root_dir)
+            candidate.translator = IncrementalTranslator(candidate.db, cfg.translation, candidate.settings_store)
+            candidate.pdf_version = 1 if cfg.pdf_path.exists() else 0
+            candidate.doc_revision += 1
+            candidate.active_selection = None
+            candidate.last_compile = None
+            candidate._last_compile_files = None
+            candidate.refresh_structure()
+            if cfg.synctex_path.exists():
+                candidate.synctex.load(cfg.synctex_path)
+            info = candidate.get_info()
+            self.projects_registry.touch(resolved)
+        except Exception:
+            if candidate.db is not None:
+                candidate.db.close()
+            raise
+        prev_db = self.db
         vars(self).update(vars(candidate))
+        if prev_db is not None and prev_db is not candidate.db:
+            prev_db.close()
         return info
 
     @staticmethod
@@ -218,22 +283,75 @@ class ProjectManager:
         assert self.config is not None
         return self.config
 
+    def _compute_text_signature(self, root_dir: Path) -> FileSigTuple:
+        return _scan_dir_signatures(root_dir, TEXT_EXTENSIONS)
+
     def refresh_structure(self) -> None:
         cfg = self.ensure_open()
+        sig = (cfg.main_tex, self._compute_text_signature(cfg.root_dir))
+        if self._parse_cache_sig == sig:
+            return
         self.blocks, self.macros = parse_project(cfg.root_dir, cfg.main_tex)
+        self._parse_cache_sig = sig
 
-    def list_source_files(self) -> List[str]:
+    async def refresh_structure_async(self) -> None:
+        """Refresh parsed LaTeX structure off the FastAPI event loop when managed files changed."""
+        session = self.current_session()
+        cfg = session.config
+        sig = (cfg.main_tex, await asyncio.to_thread(self._compute_text_signature, cfg.root_dir))
+        if not self.is_session_current(session) or self._parse_cache_sig == sig:
+            return
+        blocks, macros = await asyncio.to_thread(parse_project, cfg.root_dir, cfg.main_tex)
+        if not self.is_session_current(session):
+            return
+        self.blocks = blocks
+        self.macros = macros
+        self._parse_cache_sig = sig
+
+    def list_source_files(self, _text_sig: Optional[FileSigTuple] = None) -> List[str]:
         cfg = self.ensure_open()
-        files: List[str] = []
-        for p in sorted(cfg.root_dir.rglob("*")):
-            if not p.is_file():
+        sig = _text_sig if _text_sig is not None else self._compute_text_signature(cfg.root_dir)
+        if self._source_files_cache is not None and self._source_files_cache[0] == sig:
+            return list(self._source_files_cache[1])
+        files = [rel for rel, _, _ in sig]
+        self._source_files_cache = (sig, files)
+        return list(files)
+
+    def list_bib_entries(self, _text_sig: Optional[FileSigTuple] = None) -> List[Dict[str, Any]]:
+        cfg = self.ensure_open()
+        text_sig = _text_sig if _text_sig is not None else self._compute_text_signature(cfg.root_dir)
+        bib_sig = tuple(item for item in text_sig if item[0].lower().endswith(".bib"))
+        if self._bib_cache is not None and self._bib_cache[0] == bib_sig:
+            return [dict(item) for item in self._bib_cache[1]]
+        entries = parse_project_bib_entries(cfg.root_dir)
+        self._bib_cache = (bib_sig, entries)
+        return [dict(item) for item in entries]
+
+    def list_figure_assets(self) -> List[Dict[str, Any]]:
+        cfg = self.ensure_open()
+        fig_sig = _scan_dir_signatures(cfg.root_dir, FIGURE_EXTENSIONS)
+        cache_key = (cfg.main_tex, fig_sig)
+        if self._figures_cache is not None and self._figures_cache[0] == cache_key:
+            return [dict(item) for item in self._figures_cache[1]]
+        main_stem = Path(cfg.main_tex).stem
+        figures: List[Dict[str, Any]] = []
+        for rel, size, _mtime in fig_sig:
+            p_rel = Path(rel)
+            ext = p_rel.suffix.lower()
+            if ext == ".pdf" and p_rel.stem == main_stem and len(p_rel.parts) == 1:
                 continue
-            rel_parts = p.relative_to(cfg.root_dir).parts
-            if WORKBENCH_DIR_NAME in rel_parts or ".git" in rel_parts:
-                continue
-            if p.suffix.lower() in TEXT_EXTENSIONS:
-                files.append(p.relative_to(cfg.root_dir).as_posix())
-        return files
+            figures.append(
+                {
+                    "file": rel,
+                    "name": p_rel.name,
+                    "ext": ext.lstrip("."),
+                    "size": size,
+                    "is_image": ext in IMAGE_EXTENSIONS,
+                    "url": f"/api/files/asset?file={rel}",
+                }
+            )
+        self._figures_cache = (cache_key, figures)
+        return [dict(item) for item in figures]
 
     def safe_resolve_file(self, rel_file: str) -> Path:
         cfg = self.ensure_open()
@@ -255,10 +373,12 @@ class ProjectManager:
         self.mark_internal_write()
         atomic_write_text(p, content)
         self.doc_revision += 1
+        self.invalidate_file_caches()
         self.refresh_structure()
 
     def bump_revision(self) -> int:
         self.doc_revision += 1
+        self.invalidate_file_caches()
         return self.doc_revision
 
     def set_selection(self, sel: ActiveSelectionState) -> ActiveSelectionState:
@@ -282,15 +402,16 @@ class ProjectManager:
             self.read_summary()
         atomic_write_text(cfg.summary_path, content)
 
-    def list_tex_candidates(self) -> List[Dict[str, Any]]:
+    def list_tex_candidates(self, _text_sig: Optional[FileSigTuple] = None) -> List[Dict[str, Any]]:
         """List all .tex files in project, ranking ones containing \\documentclass first."""
         cfg = self.ensure_open()
+        text_sig = _text_sig if _text_sig is not None else self._compute_text_signature(cfg.root_dir)
+        tex_sig = tuple(item for item in text_sig if item[0].lower().endswith(".tex"))
+        if self._tex_candidates_cache is not None and self._tex_candidates_cache[0] == tex_sig:
+            return [dict(item) for item in self._tex_candidates_cache[1]]
         items: List[Dict[str, Any]] = []
-        for p in sorted(cfg.root_dir.rglob("*.tex")):
-            rel_parts = p.relative_to(cfg.root_dir).parts
-            if WORKBENCH_DIR_NAME in rel_parts or ".git" in rel_parts:
-                continue
-            rel = p.relative_to(cfg.root_dir).as_posix()
+        for rel, _, _ in tex_sig:
+            p = cfg.root_dir / rel
             has_docclass = False
             try:
                 head = p.read_text(encoding="utf-8", errors="ignore")[:5000]
@@ -299,7 +420,8 @@ class ProjectManager:
                 pass
             items.append({"file": rel, "has_documentclass": has_docclass})
         items.sort(key=lambda x: (not x["has_documentclass"], x["file"]))
-        return items
+        self._tex_candidates_cache = (tex_sig, items)
+        return [dict(item) for item in items]
 
     def update_project_settings(
         self,
@@ -479,7 +601,7 @@ class ProjectManager:
     def get_block_views(self) -> List[DocumentBlockView]:
         self.ensure_open()
         assert self.translator is not None
-        return self.translator.build_block_views(self.blocks)
+        return self.translator.build_block_views(self.blocks, synctex=self.synctex)
 
     def find_blocks_matching_term(self, source_term: str) -> List[str]:
         self.ensure_open()
@@ -490,10 +612,11 @@ class ProjectManager:
             if blk.translatable and match_glossary_terms(blk.skeleton_text, dummy_gloss)
         ]
 
-    def get_info(self) -> ProjectInfoResponse:
+    def get_info(self, _text_sig: Optional[FileSigTuple] = None) -> ProjectInfoResponse:
         cfg = self.ensure_open()
         assert self.db is not None and self.translator is not None
         gs = self.settings_store.settings
+        text_sig = _text_sig if _text_sig is not None else self._compute_text_signature(cfg.root_dir)
         return ProjectInfoResponse(
             workspace_id=self.current_session().workspace_id,
             recovery_reports=[p.name for p in (cfg.workbench_dir / "recovery").glob("*.json")],
@@ -503,8 +626,8 @@ class ProjectManager:
             shell_escape=cfg.shell_escape,
             trusted_workspace=self.is_workspace_trusted(cfg.root_dir),
             page_limit=cfg.page_limit,
-            files=self.list_source_files(),
-            tex_candidates=self.list_tex_candidates(),
+            files=self.list_source_files(_text_sig=text_sig),
+            tex_candidates=self.list_tex_candidates(_text_sig=text_sig),
             pdf_ready=cfg.pdf_path.exists(),
             pdf_version=self.pdf_version,
             root_pdf_path=str(self.get_root_pdf_path()),

@@ -1,6 +1,7 @@
 """Text-only staging copy isolation (skips binary figures), compile verification, diffing, and atomic write-back."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import difflib
 import hashlib
 import logging
@@ -8,6 +9,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple, Union
 
@@ -215,6 +217,38 @@ def _sync_non_source_assets_mirror(
     return assets_dir
 
 
+_ASSET_HASH_CACHE_MAX = 2048
+# Files smaller than 64 KiB are hashed directly (<0.05 ms from OS page cache) so
+# same-size/same-mtime_ns modifications to small text/inc dependencies are always detected.
+_SMALL_ASSET_ALWAYS_HASH_BYTES = 65536
+_ASSET_HASH_CACHE: "OrderedDict[Tuple[str, int, int], str]" = OrderedDict()
+_ASSET_HASH_CACHE_LOCK = threading.Lock()
+
+
+def clear_asset_hash_cache() -> None:
+    """Clear the module-level non-source asset digest cache."""
+    with _ASSET_HASH_CACHE_LOCK:
+        _ASSET_HASH_CACHE.clear()
+
+
+def _cached_asset_sha256(path: Path, size: int, mtime_ns: int) -> str:
+    if size < _SMALL_ASSET_ALWAYS_HASH_BYTES:
+        return sha256_file(path)
+    key = (str(path.resolve()), size, mtime_ns)
+    with _ASSET_HASH_CACHE_LOCK:
+        cached = _ASSET_HASH_CACHE.get(key)
+        if cached is not None:
+            _ASSET_HASH_CACHE.move_to_end(key)
+            return cached
+    digest = sha256_file(path)
+    with _ASSET_HASH_CACHE_LOCK:
+        _ASSET_HASH_CACHE[key] = digest
+        _ASSET_HASH_CACHE.move_to_end(key)
+        while len(_ASSET_HASH_CACHE) > _ASSET_HASH_CACHE_MAX:
+            _ASSET_HASH_CACHE.popitem(last=False)
+    return digest
+
+
 def compute_assets_fingerprint(
     orig_root_dir: Path,
     main_tex: str = "",
@@ -225,17 +259,39 @@ def compute_assets_fingerprint(
     out: List[Tuple[str, str]] = []
     if not orig_root_dir.is_dir():
         return out
-    for p in sorted(orig_root_dir.rglob("*")):
-        if not p.is_file():
-            continue
-        rel = p.relative_to(orig_root_dir)
-        if any(part in _IGNORED_DIRS for part in rel.parts):
-            continue
-        if _managed_source(p):
-            continue
-        if len(rel.parts) == 1 and root_compiled_pdf and p.name.lower() == root_compiled_pdf:
-            continue
-        out.append((rel.as_posix(), sha256_file(p)))
+
+    found: List[Tuple[str, Path, int, int]] = []
+
+    def _walk(cur_dir: Path, rel_prefix: str) -> None:
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = list(it)
+        except OSError:
+            return
+        for entry in entries:
+            name = entry.name
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if name in _IGNORED_DIRS:
+                        continue
+                    next_prefix = f"{rel_prefix}/{name}" if rel_prefix else name
+                    _walk(Path(entry.path), next_prefix)
+                elif entry.is_file(follow_symlinks=False):
+                    p = Path(entry.path)
+                    if _managed_source(p):
+                        continue
+                    if not rel_prefix and root_compiled_pdf and name.lower() == root_compiled_pdf:
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                    rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                    found.append((rel, p, st.st_size, st.st_mtime_ns))
+            except OSError:
+                continue
+
+    _walk(orig_root_dir, "")
+    found.sort(key=lambda item: item[0])
+    for rel, p, size, mtime_ns in found:
+        out.append((rel, _cached_asset_sha256(p, size, mtime_ns)))
     return out
 
 

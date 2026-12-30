@@ -305,6 +305,10 @@ test.describe.serial('Real Chromium + Real Local Monaco Editor E2E Regressions',
       const info = await (await route.fetch()).json()
       await route.fulfill({ json: { ...info, pdf_ready: true, pdf_version: 2 } })
     })
+    await page.route('**/api/workspace/snapshot', async route => {
+      const snap = await (await route.fetch()).json()
+      await route.fulfill({ json: { ...snap, project: { ...snap.project, pdf_ready: true, pdf_version: 2 } } })
+    })
     await page.goto(baseUrl)
     const pdf = page.getByTestId('pdf-scroll')
     const first = pdf.locator('[data-page-number="1"]')
@@ -385,14 +389,15 @@ test.describe.serial('Real Chromium + Real Local Monaco Editor E2E Regressions',
     const data = await (await request.get(baseUrl + '/api/settings')).json()
     data.translation.auto_viewport_lazy_translate = true
     data.updates.auto_check_on_startup = false
+    const snapBase = await (await request.get(baseUrl + '/api/workspace/snapshot')).json()
+    const patchedProject = { ...info, trusted_workspace: true, translation_configured: true, pdf_ready: true, pdf_version: 0 }
     await page.route('**/api/project', route => route.fulfill({
-      json: { ...info, trusted_workspace: true, translation_configured: true, pdf_ready: true, pdf_version: 0 },
+      json: patchedProject,
     }))
     await page.route('**/api/settings', route => route.fulfill({ json: data }))
-    await page.route('**/api/blocks', async route => {
-      blockLoads++
+    const ensureSyntheticRows = (baseBlocks: any[]) => {
       if (!rows.size) {
-        const base = (await (await route.fetch()).json()).find((b: any) => b.translatable)
+        const base = baseBlocks.find((b: any) => b.translatable)
         for (let i = 0; i < 150; i++) {
           const id = 'para' + i
           const text = 'Sample ' + i + ' uses a microprocessor with a local buffer to evaluate expressions. '
@@ -401,7 +406,18 @@ test.describe.serial('Real Chromium + Real Local Monaco Editor E2E Regressions',
             translation_status: 'pending', source_segments: [{ kind: 'text', value: text }, math, math] })
         }
       }
-      await route.fulfill({ json: [...rows.values()] })
+      return [...rows.values()]
+    }
+    await page.route('**/api/workspace/snapshot', async route => {
+      blockLoads++
+      await route.fulfill({
+        json: { ...snapBase, project: patchedProject, blocks: ensureSyntheticRows(snapBase.blocks) },
+      })
+    })
+    await page.route('**/api/blocks', async route => {
+      blockLoads++
+      const baseBlocks = rows.size ? [] : await (await route.fetch()).json()
+      await route.fulfill({ json: ensureSyntheticRows(baseBlocks) })
     })
     await page.route('**/api/translate/viewport', async route => {
       const ids = route.request().postDataJSON().block_ids
@@ -470,6 +486,10 @@ test.describe.serial('Real Chromium + Real Local Monaco Editor E2E Regressions',
       b.translated_segments = [{ kind: 'text', value: b.translated_text }]
     }
     await page.route('**/api/blocks', route => route.fulfill({ json: blocks }))
+    await page.route('**/api/workspace/snapshot', async route => {
+      const snap = await (await route.fetch()).json()
+      await route.fulfill({ json: { ...snap, blocks } })
+    })
     let delay = false, miss = false, pending = false
     let resume = () => {}
     const hold = new Promise<void>(resolve => { resume = resolve })

@@ -118,25 +118,25 @@ html.dark .pw-pdf-page {
   background: rgba(59, 130, 246, 0.35);
 }
 
-/* Zotero 7-style Dark Charcoal PDF (#FFFFFF -> #1a1b1e, #000000 -> #e4e4e7, preserving plot hues) */
+/* Zotero 7-style Dark Charcoal PDF (#FFFFFF -> #1a1b1e, #000000 -> #e4e4e7, preserving plot hues via GPU CSS filter) */
 .pw-pdf-page.pw-pdf-mode-zotero-dark {
   background: #1a1b1e;
   outline-color: #2e3036;
 }
 .pw-pdf-page.pw-pdf-mode-zotero-dark canvas {
-  filter: invert(1) hue-rotate(180deg) url(#pw-zotero-dark-filter);
+  filter: invert(0.896) hue-rotate(180deg) contrast(0.98);
 }
 .pw-pdf-page.pw-pdf-mode-zotero-dark .textLayer ::selection {
   background: rgba(96, 165, 250, 0.45);
 }
 
-/* Warm Eye-Care Sepia PDF (#FFFFFF -> #f4ecd8, #000000 -> #2c241b) */
+/* Warm Eye-Care Sepia PDF (#FFFFFF -> #f4ecd8, #000000 -> #2c241b via GPU CSS filter) */
 .pw-pdf-page.pw-pdf-mode-sepia {
   background: #f4ecd8;
   outline-color: #dfd3b8;
 }
 .pw-pdf-page.pw-pdf-mode-sepia canvas {
-  filter: url(#pw-sepia-filter);
+  filter: sepia(0.32) brightness(0.96) contrast(0.98);
 }
 
 /* Scholarly reading typography for TranslationPane */

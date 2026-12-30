@@ -231,7 +231,9 @@ class IncrementalTranslator:
         assert_translation_endpoint_allowed(cfg)
         return cfg
 
-    def build_block_views(self, blocks: Sequence[ParsedBlock]) -> List[DocumentBlockView]:
+    def build_block_views(
+        self, blocks: Sequence[ParsedBlock], synctex: Optional[Any] = None
+    ) -> List[DocumentBlockView]:
         """Hydrate parsed blocks against pure content-addressed SQLite cache in one bulk query."""
         glossary = [t for t in self.db.list_glossary() if not t["candidate"]]
         model_id = self.effective_model_id
@@ -251,6 +253,11 @@ class IncrementalTranslator:
         views: List[DocumentBlockView] = []
 
         for blk in blocks:
+            pdf_page, pdf_top = (
+                synctex.block_anchor(blk.file, blk.start_line, blk.end_line)
+                if synctex is not None
+                else (0, 0.0)
+            )
             src_segs = (
                 restore_placeholders(blk.skeleton_text, blk.placeholders).segments
                 if blk.skeleton_text
@@ -278,6 +285,8 @@ class IncrementalTranslator:
                         code_content=blk.code_content,
                         source_segments=src_segs,
                         translation_status="skipped",
+                        pdf_page=pdf_page,
+                        pdf_top=pdf_top,
                     )
                 )
                 continue
@@ -318,6 +327,8 @@ class IncrementalTranslator:
                         translation_status="stale" if row["cache_key"] != ck else ("cached" if restore.integrity_ok else "warning"),
                         integrity_ok=restore.integrity_ok,
                         integrity_warnings=warnings,
+                        pdf_page=pdf_page,
+                        pdf_top=pdf_top,
                     )
                 )
             else:
@@ -342,6 +353,8 @@ class IncrementalTranslator:
                         code_content=blk.code_content,
                         source_segments=src_segs,
                         translation_status="pending",
+                        pdf_page=pdf_page,
+                        pdf_top=pdf_top,
                     )
                 )
         return views

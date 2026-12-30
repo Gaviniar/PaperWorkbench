@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence
@@ -69,6 +70,7 @@ CREATE TABLE IF NOT EXISTS chat_sessions (
     title TEXT NOT NULL DEFAULT '',
     provider TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
+    provider_session_id TEXT NOT NULL DEFAULT '',
     messages_json TEXT NOT NULL DEFAULT '[]',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -101,6 +103,16 @@ CREATE INDEX IF NOT EXISTS idx_marks_turn ON marks(turn_id);
 """
 
 
+def _close_conn_box(box: List[Optional[sqlite3.Connection]]) -> None:
+    conn = box[0]
+    box[0] = None
+    if conn is not None:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+
 class WorkbenchDB:
     """Thread-safe SQLite wrapper stored per paper project inside .paper-workbench/cache.db."""
 
@@ -108,22 +120,48 @@ class WorkbenchDB:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._conn_box: List[Optional[sqlite3.Connection]] = [None]
+        self._tx_depth: int = 0
+        self._finalizer = weakref.finalize(self, _close_conn_box, self._conn_box)
         self._init_schema()
+
+    def _get_connection_locked(self) -> sqlite3.Connection:
+        conn = self._conn_box[0]
+        if conn is None:
+            conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA temp_store = MEMORY;")
+            conn.execute("PRAGMA mmap_size = 67108864;")
+            self._conn_box[0] = conn
+        return conn
+
+    def close(self) -> None:
+        """Explicitly close the persistent SQLite connection (safe to call multiple times)."""
+        with self._lock:
+            _close_conn_box(self._conn_box)
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
-            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON;")
+            conn = self._get_connection_locked()
+            self._tx_depth += 1
+            is_outer = self._tx_depth == 1
             try:
                 yield conn
-                conn.commit()
+                if is_outer:
+                    conn.commit()
             except Exception:
-                conn.rollback()
+                if is_outer:
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        pass
                 raise
             finally:
-                conn.close()
+                self._tx_depth -= 1
 
     def _init_schema(self) -> None:
         with self.connect() as conn:
@@ -151,6 +189,11 @@ class WorkbenchDB:
             mark_cols = {r[1] for r in conn.execute("PRAGMA table_info(marks)").fetchall()}
             if "thumbnail_path" not in mark_cols:
                 conn.execute("ALTER TABLE marks ADD COLUMN thumbnail_path TEXT NOT NULL DEFAULT ''")
+            sess_cols = {r[1] for r in conn.execute("PRAGMA table_info(chat_sessions)").fetchall()}
+            if "provider_session_id" not in sess_cols:
+                conn.execute(
+                    "ALTER TABLE chat_sessions ADD COLUMN provider_session_id TEXT NOT NULL DEFAULT ''"
+                )
 
     # --- Glossary CRUD ---
 
@@ -617,6 +660,72 @@ class WorkbenchDB:
 
     # --- Persistent Short Chat Sessions ---
 
+    def supersede_and_publish_turn(
+        self,
+        new_turn_id: str,
+        *,
+        prev_turn_id: Optional[str],
+        build_status: str,
+        diff_summary: Dict[str, Any],
+        diffs: List[Dict[str, Any]],
+        verified_tree_hash: str,
+        assistant_reply: str,
+    ) -> None:
+        """Atomically supersede an existing pending_review turn (if any), transfer its in_review marks,
+        and publish new_turn_id as the single active pending_review turn inside ONE SQLite transaction."""
+        with self.connect() as conn:
+            if prev_turn_id:
+                conn.execute(
+                    """
+                    UPDATE agent_turns
+                    SET status = CASE
+                        WHEN backup_files_json IS NOT NULL
+                             AND TRIM(backup_files_json) != ''
+                             AND TRIM(backup_files_json) != '{}'
+                        THEN 'partially_accepted'
+                        ELSE 'superseded'
+                    END
+                    WHERE turn_id = ? AND status = 'pending_review'
+                    """,
+                    (prev_turn_id,),
+                )
+                conn.execute(
+                    """
+                    UPDATE marks
+                    SET turn_id = ?, status = 'in_review', updated_at = CURRENT_TIMESTAMP
+                    WHERE turn_id = ? AND status = 'in_review'
+                    """,
+                    (new_turn_id, prev_turn_id),
+                )
+            conn.execute(
+                """
+                UPDATE agent_turns
+                SET status = 'pending_review',
+                    build_status = ?,
+                    diff_summary_json = ?,
+                    diffs_json = ?,
+                    verified_tree_hash = ?,
+                    assistant_reply = ?
+                WHERE turn_id = ?
+                """,
+                (
+                    build_status,
+                    json.dumps(diff_summary, ensure_ascii=False),
+                    json.dumps(diffs, ensure_ascii=False),
+                    verified_tree_hash,
+                    assistant_reply,
+                    new_turn_id,
+                ),
+            )
+
+    def list_turn_mark_ids(self, turn_id: str, status: str = "in_review") -> List[int]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id FROM marks WHERE turn_id = ? AND status = ? ORDER BY mark_no ASC",
+                (turn_id, status),
+            ).fetchall()
+            return [int(r[0]) for r in rows]
+
     def upsert_session(
         self,
         *,
@@ -625,28 +734,98 @@ class WorkbenchDB:
         provider: str,
         model: str,
         messages: List[Dict[str, Any]],
+        provider_session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         clean_title = (title or "").strip()[:120] or "未命名短会话"
         with self.connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO chat_sessions(session_id, title, provider, model, messages_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-                ON CONFLICT(session_id) DO UPDATE SET
-                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE chat_sessions.title END,
-                    provider = excluded.provider,
-                    model = excluded.model,
-                    messages_json = excluded.messages_json,
-                    updated_at = CURRENT_TIMESTAMP
-                """,
-                (session_id, clean_title, provider, model, json.dumps(messages, ensure_ascii=False)),
-            )
+            if provider_session_id is None:
+                conn.execute(
+                    """
+                    INSERT INTO chat_sessions(session_id, title, provider, model, messages_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(session_id) DO UPDATE SET
+                        title = CASE WHEN excluded.title != '' THEN excluded.title ELSE chat_sessions.title END,
+                        provider = excluded.provider,
+                        model = excluded.model,
+                        messages_json = excluded.messages_json,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (session_id, clean_title, provider, model, json.dumps(messages, ensure_ascii=False)),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO chat_sessions(
+                        session_id, title, provider, model, provider_session_id, messages_json, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(session_id) DO UPDATE SET
+                        title = CASE WHEN excluded.title != '' THEN excluded.title ELSE chat_sessions.title END,
+                        provider = excluded.provider,
+                        model = excluded.model,
+                        provider_session_id = excluded.provider_session_id,
+                        messages_json = excluded.messages_json,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (
+                        session_id,
+                        clean_title,
+                        provider,
+                        model,
+                        provider_session_id,
+                        json.dumps(messages, ensure_ascii=False),
+                    ),
+                )
             row = conn.execute(
                 "SELECT * FROM chat_sessions WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
             assert row is not None
             return self._row_to_session(row)
+
+    def get_session_provider_id(self, session_id: str, provider: str) -> str:
+        """Return stored native provider_session_id only if it belongs to the same provider."""
+        if not session_id or not provider:
+            return ""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT provider, provider_session_id FROM chat_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if not row:
+                return ""
+            if str(row["provider"] or "") != provider:
+                return ""
+            return str(row["provider_session_id"] or "")
+
+    def update_session_provider_id(
+        self,
+        session_id: str,
+        *,
+        provider: str,
+        model: str,
+        provider_session_id: str,
+        title: str = "",
+    ) -> None:
+        """Persist native provider thread/session id immediately after a turn completes."""
+        if not session_id:
+            return
+        clean_title = (title or "").strip()[:120] or "短会话记录"
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO chat_sessions(
+                    session_id, title, provider, model, provider_session_id, messages_json, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, '[]', CURRENT_TIMESTAMP)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    provider = excluded.provider,
+                    model = CASE WHEN excluded.model != '' THEN excluded.model ELSE chat_sessions.model END,
+                    provider_session_id = excluded.provider_session_id,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (session_id, clean_title, provider, model, provider_session_id),
+            )
 
     @staticmethod
     def _row_to_session(row: sqlite3.Row) -> Dict[str, Any]:
@@ -657,6 +836,7 @@ class WorkbenchDB:
             "title": d["title"],
             "provider": d["provider"],
             "model": d["model"],
+            "provider_session_id": d.get("provider_session_id") or "",
             "message_count": len(msgs),
             "messages": msgs,
             "created_at": str(d.get("created_at") or ""),
@@ -688,6 +868,75 @@ class WorkbenchDB:
         with self.connect() as conn:
             cur = conn.execute("DELETE FROM chat_sessions WHERE session_id = ?", (session_id,))
             return cur.rowcount > 0
+
+    def reset_session_provider(
+        self,
+        session_id: str,
+        *,
+        messages: Optional[List[Dict[str, Any]]] = None,
+        title: Optional[str] = None,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Clear stored native provider_session_id, detach old agent_turns from session history
+        fallback, and optionally persist truncated branch messages inside one transaction."""
+        if not session_id:
+            return None
+        archived_sid = f"{session_id}__branch_{int(__import__('time').time() * 1000)}"
+        with self.connect() as conn:
+            # Detach prior agent_turns so _build_session_history_context cannot resurrect truncated branches
+            conn.execute(
+                "UPDATE agent_turns SET session_id = ? WHERE session_id = ?",
+                (archived_sid, session_id),
+            )
+            existing = conn.execute(
+                "SELECT * FROM chat_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if existing is not None:
+                new_title = (title or "").strip()[:120] if title is not None else str(existing["title"] or "")
+                new_provider = provider if provider is not None else str(existing["provider"] or "")
+                new_model = model if model is not None else str(existing["model"] or "")
+                new_msgs_json = (
+                    json.dumps(messages, ensure_ascii=False)
+                    if messages is not None
+                    else str(existing["messages_json"] or "[]")
+                )
+                conn.execute(
+                    """
+                    UPDATE chat_sessions
+                    SET title = ?,
+                        provider = ?,
+                        model = ?,
+                        provider_session_id = '',
+                        messages_json = ?,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE session_id = ?
+                    """,
+                    (new_title, new_provider, new_model, new_msgs_json, session_id),
+                )
+            elif messages is not None:
+                clean_title = (title or "").strip()[:120] or "短会话记录"
+                conn.execute(
+                    """
+                    INSERT INTO chat_sessions(
+                        session_id, title, provider, model, provider_session_id, messages_json, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, '', ?, CURRENT_TIMESTAMP)
+                    """,
+                    (
+                        session_id,
+                        clean_title,
+                        provider or "",
+                        model or "",
+                        json.dumps(messages, ensure_ascii=False),
+                    ),
+                )
+            row = conn.execute(
+                "SELECT * FROM chat_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            return self._row_to_session(row) if row else None
 
     # --- Batch Marks Queue CRUD ---
 

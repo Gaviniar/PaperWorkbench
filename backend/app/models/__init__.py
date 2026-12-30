@@ -72,6 +72,8 @@ class DocumentBlockView(BaseModel):
     translation_status: Literal["cached", "stale", "pending", "skipped", "warning", "error"] = "pending"
     integrity_ok: bool = True
     integrity_warnings: List[str] = Field(default_factory=list)
+    pdf_page: int = 0
+    pdf_top: float = 0.0
 
 
 class ProjectInfoResponse(BaseModel):
@@ -187,6 +189,34 @@ class FileSaveRequest(BaseModel):
 
 class TurnCancelRequest(BaseModel):
     turn_id: Optional[str] = None
+
+
+class TurnSteerRequest(BaseModel):
+    turn_id: Optional[str] = None
+    prompt: str = ""
+    context: Optional["SelectionContext"] = None
+    mark_ids: List[int] = Field(default_factory=list)
+    attachments: List[str] = Field(default_factory=list)
+
+
+class AttachmentUploadRequest(BaseModel):
+    data_url: str
+    filename: str = ""
+
+
+class AttachmentInfo(BaseModel):
+    id: str
+    name: str
+    mime_type: str
+    size: int
+    url: str
+
+
+class ChatSessionResetRequest(BaseModel):
+    messages: Optional[List[Dict[str, Any]]] = None
+    title: Optional[str] = None
+    provider: Optional[str] = None
+    model: Optional[str] = None
 
 
 class FileDiffItem(BaseModel):
@@ -330,8 +360,10 @@ class AgentTurnRequest(BaseModel):
     prompt: str = ""
     context: Optional[SelectionContext] = None
     mark_ids: List[int] = Field(default_factory=list)
+    attachments: List[str] = Field(default_factory=list)
     session_id: Optional[str] = None
     new_session: bool = False
+    carry_overrides: Dict[str, str] = Field(default_factory=dict)
 
 
 class MarkCreateRequest(BaseModel):

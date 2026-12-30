@@ -10,7 +10,7 @@
      - **连续译文阅读流**：按段落骨架哈希做内容寻址缓存，修改局部公式或文字仅补译变动段落；悬停 `[cite_key]` 弹出 `.bib` 文献详情卡；支持「纯中文 / 点击展开原句 / 上英下中」切换与双向同步滚动锁。
      - **本地 Monaco 源码编辑器**：内置离线 Monaco 编辑器与乐观锁基线校验，防止外部修改静默覆盖。
      - **Staging Diff 审阅视图**：支持行内（Inline）与并排（Split）对比、手动微调后先在 Staging 验证编译、按文件或整轮原子写回及一键撤回（Undo Last Turn）。
-   - **右侧 Agent 协作与批注队列**：支持本机 `codex app-server`、`agy acp` 与 OpenAI-Compatible API；支持 `/check` 静态+语义核查、`/fix` 编译与排版修复、`/concise` 精简压行、`@` 文件/章节/文献引用以及 Batch Marks 批量批注队列。
+   - **右侧 Agent 协作与批注队列**：支持本机 `codex app-server`、`agy acp` 与 OpenAI-Compatible API；具备原生温会话复用、运行中实时引导（`Alt+Enter` Steer）与待发队列（`Enter` Queue）、思考过程实时计时器、按 `call_id` 精确配对的结构化工具活动流、消息编辑并重发/一键重试、`Ctrl+V` 多模态贴图附件、中止/超时保留局部 Diff 及基于 `pending_review` 的连续叠加改稿；内置 `/check` 静态+语义核查、`/fix` 编译与排版修复、`/concise` 精简压行、`@` 文件/章节/文献引用以及 Batch Marks 批量批注队列。
 2. **双模运行与桌面体验**
    - **开箱即用桌面客户端**：内置冻结后端服务与离线前端资源，无需手动配置 Python 或 Node.js 运行环境；支持系统通知弹窗、完成提示音与多工作区管理。
    - **外部 IDE / MCP 双屏联动**：暴露本地 MCP Server（`paper_get_selection`、`paper_read_context`、`paper_list_marks`、`paper_propose_edit`、`paper_get_build_diagnostics`），支持一键折叠右侧对话进入宽屏双栏审阅模式。
@@ -22,7 +22,7 @@
 
 普通用户无需安装 Python、uv、Node.js 或 Git：
 
-1. 前往本仓库 [GitHub Releases](https://github.com/Gaviniar/PaperWorkbench/releases) 页面，下载最新版本的 **`PaperWorkbench-Setup-0.0.3.exe`**（可选同时下载 `SHA256SUMS.txt` 核验文件完整性）。
+1. 前往本仓库 [GitHub Releases](https://github.com/Gaviniar/PaperWorkbench/releases) 页面，下载最新版本的 **`PaperWorkbench-Setup-0.0.4.exe`**（可选同时下载 `SHA256SUMS.txt` 核验文件完整性）。
 2. 双击运行安装向导，选择安装目录并创建桌面快捷方式，完成后直接启动 **Paper Workbench** 即可使用内置演示论文体验完整功能。
 
 ### 前置依赖：本地 LaTeX 编译环境
@@ -73,6 +73,9 @@ cd ..
 
 ## 连接外部 IDE
 
-桌面客户端启动本机 HTTP 后端。外部 IDE 使用独立的 stdio 桥接进程，需安装源码版后端依赖。将 IDE 的工作目录设为仓库的 backend，命令设为该目录下的 .venv\Scripts\python.exe，参数为 -m app.mcp_server。默认连接 http://127.0.0.1:8765。使用不同端口时，为桥接进程设置 PAPER_WORKBENCH_URL，与正在运行的后端地址保持一致。开发模式可用 .\start-desktop.ps1 -Dev -Port 8766 同时配置后端和 Vite。
+桌面客户端启动本机 HTTP 后端并将实时端口写入 `~/.paper-workbench/runtime.json`，MCP 桥接进程会自动发现当前活跃后端地址（亦可显式通过 `PAPER_WORKBENCH_URL` 覆盖）：
+
+- **安装版用户（零依赖推荐）**：在应用内「设置 → 通用 → 外部 MCP 接入」中一键复制配置 JSON，直接调用打包内置的 `paper-workbench-backend.exe --mcp`，无需额外安装 Python 或 `uv`。
+- **源码运行版**：同一设置卡片会自动生成附带 `cwd` 与 `env.PYTHONPATH` 的 `.venv` Python `-m app.mcp_server` 配置，适配 T3 Code 等任意 MCP 客户端。开发模式可用 `.\start-desktop.ps1 -Dev -Port 8766` 同时配置后端与 Vite。
 
 参见 [隐私与安全说明](SECURITY.md)、[第三方组件](THIRD_PARTY.md) 和 [回归矩阵](REGRESSION.md)。

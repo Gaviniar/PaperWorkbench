@@ -1,6 +1,6 @@
 [project]
 name = "paper-workbench-backend"
-version = "0.0.3"
+version = "0.0.4"
 description = "Local bilingual LaTeX writing workbench with SyncTeX, DeepSeek incremental translation, staging diff, and T3-style Codex/ACP Agent providers."
 requires-python = ">=3.10"
 dependencies = [

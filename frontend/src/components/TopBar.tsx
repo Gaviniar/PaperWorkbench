@@ -1,5 +1,5 @@
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
-import { useEffect, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import {
   AlertTriangle,
   ArrowUpCircle,
@@ -86,7 +86,7 @@ const COMPILER_OPTIONS = [
   { value: 'lualatex', label: 'lualatex', description: '现代 LuaTeX 引擎' },
 ]
 
-export function TopBar({
+export const TopBar = memo(function TopBar({
   project,
   workspaces,
   compiling,
@@ -678,4 +678,4 @@ export function TopBar({
       </div>
     </header>
   )
-}
+})

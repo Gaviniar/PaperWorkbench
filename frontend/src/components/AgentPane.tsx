@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
@@ -7,25 +7,39 @@ import {
   Bookmark,
   BookmarkPlus,
   BookOpen,
+  Brain,
   Check,
+  CheckCircle2,
   ChevronRight,
+  Copy,
   FileCode2,
   FileText,
   Gauge,
   GitCompare,
+  ImagePlus,
+  ListPlus,
   ListTree,
+  Loader2,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   Settings,
+  Shield,
+  ShieldAlert,
   Square,
   Terminal,
+  Trash2,
+  Wrench,
   X,
+  Zap,
 } from 'lucide-react'
 import { t, type UiLanguage } from '../i18n'
 import { api } from '../services/api'
 import type {
   BibEntry,
+  ChatAttachment,
   ChatMessageItem,
   CheckFinding,
   DocumentBlockView,
@@ -34,8 +48,11 @@ import type {
   ProviderInfo,
   ProviderQuota,
   ProviderUsageSnapshot,
+  QueuedAgentMessage,
   SelectionContext,
   SlashCommandTemplate,
+  ToolActivityItem,
+  ToolActivityKind,
 } from '../types'
 import { estimateTokens, formatCompactTokens, formatResetCountdown } from '../utils/tokens'
 import { AgyQuotaDetails, agyQuotaPill } from './AgyQuota'
@@ -50,6 +67,7 @@ interface AgentPaneProps {
   mode: 'edit' | 'ask'
   running: boolean
   messages: ChatMessageItem[]
+  queuedMessages?: QueuedAgentMessage[]
   contextChip: SelectionContext | null
   marks: MarkItem[]
   activeMarkId: number | null
@@ -69,7 +87,16 @@ interface AgentPaneProps {
   onChangeMode: (mode: 'edit' | 'ask') => void
   onClearContext: () => void
   onNewSession: () => void
-  onSend: (prompt: string, markIds: number[]) => boolean
+  onSend: (prompt: string, markIds: number[], attachments?: ChatAttachment[]) => boolean
+  onSteer?: (prompt: string, markIds: number[], attachments?: ChatAttachment[]) => Promise<boolean>
+  onEnqueue?: (prompt: string, markIds: number[], attachments?: ChatAttachment[]) => void
+  onEditQueued?: (id: string, prompt: string) => void
+  onRemoveQueued?: (id: string) => void
+  onSteerQueued?: (id: string) => Promise<void>
+  onEditAndResend?: (messageId: string, newPrompt: string) => Promise<void>
+  onRetryMessage?: (assistantMessageId: string) => Promise<void>
+  onUploadAttachment?: (dataUrl: string, filename: string) => Promise<ChatAttachment>
+  onToast?: (msg: string) => void
   onInterrupt: () => void
   onOpenDiff: (turnId: string) => void
   onRefreshQuota: (providerId: string) => Promise<void>
@@ -96,63 +123,756 @@ const PRECISION_LABEL: Record<PrecisionLevel, { text: string; dot: string }> = {
   ambiguous: { text: '待确认', dot: 'bg-rose-500' },
 }
 
-function ContextRingIcon({ percent }: { percent: number }) {
-  const r = 5.5
-  const c = 2 * Math.PI * r
-  const clamped = Math.max(0, Math.min(100, percent))
-  const offset = c * (1 - clamped / 100)
-  const strokeClass =
-    clamped >= 90
-      ? 'stroke-rose-500'
-      : clamped >= 70
-        ? 'stroke-amber-500'
-        : 'stroke-emerald-500'
+const EMPTY_STRING_ARRAY: string[] = []
+const EMPTY_BLOCKS_ARRAY: DocumentBlockView[] = []
+const EMPTY_BIB_ARRAY: BibEntry[] = []
+const EMPTY_QUEUED_ARRAY: QueuedAgentMessage[] = []
+const MAX_COMPOSER_ATTACHMENTS = 4
+const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
+const ALLOWED_IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/webp'])
+
+function formatToolDuration(ms?: number): string {
+  if (ms === undefined || ms === null || !Number.isFinite(ms)) return ''
+  if (ms < 1000) return `${Math.max(0, Math.round(ms))}ms`
+  return `${(ms / 1000).toFixed(1)}s`
+}
+
+function isTerminalToolStatus(status?: string): boolean {
+  if (!status) return false
+  const low = status.toLowerCase()
+  return low !== 'in_progress' && low !== 'running' && low !== 'pending' && low !== 'started'
+}
+
+function isErrorToolStatus(status?: string): boolean {
+  if (!status) return false
+  const low = status.toLowerCase()
+  return low === 'error' || low === 'failed' || low === 'cancelled'
+}
+
+function ToolKindIcon({ kind }: { kind?: ToolActivityKind }) {
+  switch (kind) {
+    case 'read':
+      return <FileText className="w-3.5 h-3.5 shrink-0 text-[var(--pw-text-muted)]" />
+    case 'edit':
+      return <Pencil className="w-3.5 h-3.5 shrink-0 text-[var(--pw-text-muted)]" />
+    case 'search':
+      return <Search className="w-3.5 h-3.5 shrink-0 text-[var(--pw-text-muted)]" />
+    case 'compile':
+      return <Wrench className="w-3.5 h-3.5 shrink-0 text-[var(--pw-text-muted)]" />
+    case 'check':
+      return <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-[var(--pw-text-muted)]" />
+    case 'permission':
+      return <Shield className="w-3.5 h-3.5 shrink-0 text-[var(--pw-text-muted)]" />
+    default:
+      return <Terminal className="w-3.5 h-3.5 shrink-0 text-[var(--pw-text-muted)]" />
+  }
+}
+
+function ThinkingBlock({
+  thoughts,
+  startedAt,
+  durationMs,
+  isThinkingActive,
+}: {
+  thoughts: string
+  startedAt?: number
+  durationMs?: number
+  isThinkingActive: boolean
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const [elapsedMs, setElapsedMs] = useState<number>(() =>
+    durationMs !== undefined ? durationMs : startedAt ? Math.max(100, Date.now() - startedAt) : 0,
+  )
+  const wasActiveRef = useRef(isThinkingActive)
+
+  useEffect(() => {
+    if (!isThinkingActive) {
+      if (durationMs !== undefined) {
+        setElapsedMs(durationMs)
+      } else if (startedAt) {
+        setElapsedMs((prev) => Math.max(prev, Date.now() - startedAt))
+      }
+      if (wasActiveRef.current) {
+        setExpanded(false)
+      }
+      wasActiveRef.current = false
+      return
+    }
+    wasActiveRef.current = true
+    const anchor = startedAt || Date.now()
+    setElapsedMs(Math.max(100, Date.now() - anchor))
+    const timer = window.setInterval(() => {
+      setElapsedMs(Math.max(100, Date.now() - anchor))
+    }, 100)
+    return () => window.clearInterval(timer)
+  }, [isThinkingActive, startedAt, durationMs])
+
+  const displaySec = (Math.max(100, durationMs ?? elapsedMs) / 1000).toFixed(1)
+
   return (
-    <svg width="14" height="14" viewBox="0 0 14 14" className="shrink-0 -rotate-90">
-      <circle
-        cx="7"
-        cy="7"
-        r={r}
-        fill="none"
-        strokeWidth="2"
-        className="stroke-[var(--pw-border-strong)]"
-      />
-      <circle
-        cx="7"
-        cy="7"
-        r={r}
-        fill="none"
-        strokeWidth="2"
-        strokeDasharray={c}
-        strokeDashoffset={offset}
-        strokeLinecap="round"
-        className={strokeClass}
-      />
-    </svg>
+    <div
+      data-testid="thinking-block"
+      className="rounded-lg border border-[var(--pw-border)]/70 bg-[var(--pw-bg-subtle)]/40 text-[12.5px] text-[var(--pw-text-muted)]"
+    >
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="w-full px-2.5 py-1.5 flex items-center justify-between gap-2 hover:text-[var(--pw-text-primary)] transition-colors text-left"
+      >
+        <span className="inline-flex items-center gap-1.5 min-w-0">
+          <ChevronRight
+            className={`w-3.5 h-3.5 shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`}
+          />
+          {isThinkingActive ? (
+            <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-amber-500" />
+          ) : (
+            <Brain className="w-3.5 h-3.5 shrink-0 text-[var(--pw-text-muted)]" />
+          )}
+          <span className="font-medium text-[var(--pw-text-secondary)]">
+            {isThinkingActive ? `思考中 · ${displaySec}s` : `已思考 ${displaySec}s`}
+          </span>
+        </span>
+        <span className="text-[11px] font-mono text-[var(--pw-text-muted)] shrink-0">
+          {thoughts.length} 字
+        </span>
+      </button>
+      {expanded && (
+        <div className="px-3 pb-2.5 pt-1 border-t border-[var(--pw-border)]/60 whitespace-pre-wrap max-h-48 overflow-auto text-[12.5px] leading-relaxed text-[var(--pw-text-secondary)]">
+          {thoughts}
+        </div>
+      )}
+    </div>
   )
 }
 
-export function AgentPane({
+function ToolTimeline({
+  tools,
+  streaming,
+  onJumpToLocation,
+}: {
+  tools: ToolActivityItem[]
+  streaming: boolean
+  onJumpToLocation?: (file: string, line: number) => void
+}) {
+  const hasDeclinedOrError = tools.some(
+    (tl) => tl.status === 'declined' || isErrorToolStatus(tl.status),
+  )
+  const hasRunning = tools.some((tl) => !isTerminalToolStatus(tl.status))
+  const [collapsed, setCollapsed] = useState(false)
+
+  const totalDurationMs = useMemo(
+    () => tools.reduce((sum, tl) => sum + (tl.duration_ms || 0), 0),
+    [tools],
+  )
+
+  const renderStep = (tl: ToolActivityItem, idx: number) => {
+    const isDeclined = tl.status === 'declined'
+    const isError = isErrorToolStatus(tl.status)
+    const isRunning = !isTerminalToolStatus(tl.status)
+    const durLabel = formatToolDuration(tl.duration_ms)
+
+    return (
+      <div
+        key={tl.call_id ? `${tl.call_id}_${idx}` : idx}
+        data-testid="tool-timeline-item"
+        className={`flex items-start gap-2 px-2.5 py-1.5 rounded-lg border text-[12.5px] ${
+          isDeclined
+            ? 'bg-amber-500/8 border-amber-500/40 text-amber-800 dark:text-amber-200'
+            : isError
+              ? 'bg-rose-500/8 border-rose-500/35 text-rose-700 dark:text-rose-300'
+              : 'bg-[var(--pw-bg-subtle)]/65 border-[var(--pw-border)]/70 text-[var(--pw-text-secondary)]'
+        }`}
+        title={tl.detail || ''}
+      >
+        <div className="mt-0.5 shrink-0 flex items-center gap-1.5">
+          {isRunning ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--pw-text-muted)]" />
+          ) : isDeclined ? (
+            <ShieldAlert className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+          ) : (
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                isError ? 'bg-rose-500' : 'bg-emerald-500'
+              }`}
+            />
+          )}
+          <ToolKindIcon kind={tl.kind} />
+        </div>
+
+        <div className="min-w-0 flex-1 space-y-0.5">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="font-mono text-xs font-medium text-[var(--pw-text-primary)]">
+              {tl.name}
+            </span>
+            {tl.file && (
+              <button
+                type="button"
+                onClick={() => onJumpToLocation?.(tl.file!, 1)}
+                className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-[var(--pw-bg-surface)] border border-[var(--pw-border)] font-mono text-[11.5px] text-[var(--pw-text-secondary)] hover:text-[var(--pw-text-primary)] hover:border-[var(--pw-border-strong)] transition-colors"
+                title={`在中间源码视图打开 ${tl.file}`}
+              >
+                <FileCode2 className="w-3 h-3 shrink-0" />
+                <span className="truncate max-w-[200px]">{tl.file}</span>
+              </button>
+            )}
+            {isDeclined && (
+              <span className="px-1.5 py-0.2 rounded bg-amber-500/18 border border-amber-500/40 text-[11px] font-medium text-amber-800 dark:text-amber-200">
+                已拦截
+              </span>
+            )}
+          </div>
+          {tl.detail && (
+            <div
+              className={`text-xs leading-4 ${
+                isDeclined || isError
+                  ? 'break-words'
+                  : 'truncate text-[var(--pw-text-muted)]'
+              }`}
+            >
+              {tl.detail}
+            </div>
+          )}
+        </div>
+
+        <div className="shrink-0 flex items-center gap-1.5 font-mono text-[11px] text-[var(--pw-text-muted)] mt-0.5">
+          {durLabel && <span>{durLabel}</span>}
+          {!isDeclined && tl.status && !isRunning && <span>{tl.status}</span>}
+        </div>
+      </div>
+    )
+  }
+
+  if (tools.length <= 1) {
+    return <div className="space-y-1">{tools.map(renderStep)}</div>
+  }
+
+  return (
+    <div
+      data-testid="tool-timeline-group"
+      className="rounded-xl border border-[var(--pw-border)]/80 bg-[var(--pw-bg-surface)]/70 overflow-hidden"
+    >
+      <button
+        type="button"
+        onClick={() => setCollapsed((v) => !v)}
+        className="w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs text-[var(--pw-text-secondary)] hover:bg-[var(--pw-bg-hover)]/60 transition-colors"
+      >
+        <span className="inline-flex items-center gap-1.5 font-medium">
+          <ChevronRight
+            className={`w-3.5 h-3.5 transition-transform ${!collapsed ? 'rotate-90' : ''}`}
+          />
+          {hasRunning && streaming ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--pw-text-muted)]" />
+          ) : (
+            <span
+              className={`w-2 h-2 rounded-full ${
+                hasDeclinedOrError ? 'bg-amber-500' : 'bg-emerald-500'
+              }`}
+            />
+          )}
+          <span>工具活动 · {tools.length} 步</span>
+        </span>
+        {totalDurationMs > 0 && (
+          <span className="font-mono text-[11px] text-[var(--pw-text-muted)]">
+            {formatToolDuration(totalDurationMs)}
+          </span>
+        )}
+      </button>
+      {!collapsed && <div className="px-2 pb-2 space-y-1">{tools.map(renderStep)}</div>}
+    </div>
+  )
+}
+
+const COMPLETED_MSG_TOKEN_CACHE_MAX = 500
+const completedMsgTokenCache = new Map<string, { sig: string; tokens: number }>()
+
+function getCachedMessageTokens(m: ChatMessageItem): number {
+  const textLen = m.text?.length || 0
+  const thoughtsLen = m.thoughts?.length || 0
+  if (m.status !== 'streaming') {
+    const sig = `${textLen}:${thoughtsLen}`
+    const hit = completedMsgTokenCache.get(m.id)
+    if (hit && hit.sig === sig) return hit.tokens
+    const tokens = estimateTokens(m.text) + estimateTokens(m.thoughts)
+    completedMsgTokenCache.set(m.id, { sig, tokens })
+    if (completedMsgTokenCache.size > COMPLETED_MSG_TOKEN_CACHE_MAX) {
+      const oldest = completedMsgTokenCache.keys().next().value
+      if (oldest !== undefined) completedMsgTokenCache.delete(oldest)
+    }
+    return tokens
+  }
+  return estimateTokens(m.text) + estimateTokens(m.thoughts)
+}
+
+interface BaseContextBreakdown {
+  systemTokens: number
+  summaryTokens: number
+  historyTokens: number
+  selectionTokens: number
+  marksTokens: number
+  reportedIn: number
+  limit: number
+  messageCount: number
+}
+
+const ChatMessageRow = memo(function ChatMessageRow({
+  m,
+  running,
+  onOpenDiff,
+  onJumpToLocation,
+  onConvertFindingToMark,
+  onEditAndResend,
+  onRetryMessage,
+  onPreviewImage,
+}: {
+  m: ChatMessageItem
+  running: boolean
+  onOpenDiff: (turnId: string) => void
+  onJumpToLocation?: (file: string, line: number) => void
+  onConvertFindingToMark?: (finding: CheckFinding) => Promise<void>
+  onEditAndResend?: (messageId: string, newPrompt: string) => Promise<void>
+  onRetryMessage?: (assistantMessageId: string) => Promise<void>
+  onPreviewImage?: (url: string) => void
+}) {
+  const [convertedFindingIds, setConvertedFindingIds] = useState<Record<string, boolean>>({})
+  const [copied, setCopied] = useState(false)
+  const [editing, setEditing] = useState(false)
+  const [editDraft, setEditDraft] = useState('')
+  const [submittingEdit, setSubmittingEdit] = useState(false)
+
+  const handleCopy = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1500)
+    } catch {
+      // ignore clipboard restrictions
+    }
+  }
+
+  if (m.role === 'user') {
+    const submitEdit = async () => {
+      const next = editDraft.trim()
+      if (!next || !onEditAndResend || submittingEdit) return
+      setSubmittingEdit(true)
+      try {
+        setEditing(false)
+        await onEditAndResend(m.id, next)
+      } finally {
+        setSubmittingEdit(false)
+      }
+    }
+
+    return (
+      <div className="group flex flex-col items-end gap-1.5">
+        {(m.steered || m.contextChip) && (
+          <div className="flex items-center justify-end gap-1.5 max-w-full flex-wrap">
+            {m.steered && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-amber-500/35 bg-amber-500/10 text-[11px] font-medium text-amber-700 dark:text-amber-300 shrink-0">
+                <Zap className="w-3 h-3" />
+                <span>实时引导 Steer</span>
+              </span>
+            )}
+            {m.contextChip && (
+              <div className="inline-flex items-center gap-1.5 max-w-full px-2.5 py-0.5 rounded-full border border-[var(--pw-border)] bg-[var(--pw-bg-surface)] text-xs font-mono text-[var(--pw-text-muted)]">
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    PRECISION_LABEL[m.contextChip.confidence || 'exact'].dot
+                  }`}
+                />
+                <span className="truncate">
+                  {m.contextChip.file}:{m.contextChip.start_line}-{m.contextChip.end_line}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {editing ? (
+          <div className="w-full max-w-[95%] rounded-2xl border border-[var(--pw-border-strong)] bg-[var(--pw-bg-elevated)] p-2.5 space-y-2 shadow-sm">
+            <textarea
+              data-testid="edit-resend-textarea"
+              value={editDraft}
+              onChange={(e) => setEditDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  setEditing(false)
+                } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey || !e.shiftKey)) {
+                  e.preventDefault()
+                  void submitEdit()
+                }
+              }}
+              rows={3}
+              autoFocus
+              className="w-full resize-none bg-transparent text-sm text-[var(--pw-text-primary)] focus:outline-none leading-relaxed"
+            />
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="text-[var(--pw-text-muted)]">将截断此消息之后的分支并重发</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setEditing(false)}
+                  className="px-2.5 py-1 rounded-full border border-[var(--pw-border)] text-[var(--pw-text-secondary)] hover:bg-[var(--pw-bg-hover)]"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={!editDraft.trim() || submittingEdit}
+                  onClick={() => void submitEdit()}
+                  className="px-3 py-1 rounded-full bg-[var(--pw-accent)] text-[var(--pw-accent-fg)] font-medium hover:opacity-90 disabled:opacity-40"
+                >
+                  确认重发
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div
+            className={`max-w-[90%] rounded-2xl rounded-tr-sm border px-3.5 py-2.5 text-sm text-[var(--pw-text-primary)] whitespace-pre-wrap leading-relaxed space-y-2 ${
+              m.steered
+                ? 'bg-amber-500/8 border-amber-500/30'
+                : 'bg-[var(--pw-bg-subtle)] border-[var(--pw-border)]'
+            }`}
+          >
+            {m.attachments && m.attachments.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {m.attachments.map((att) => (
+                  <button
+                    key={att.id}
+                    type="button"
+                    onClick={() => onPreviewImage?.(att.url)}
+                    className="rounded-lg overflow-hidden border border-[var(--pw-border)] bg-[var(--pw-bg-surface)] hover:opacity-90 transition-opacity"
+                    title={`点击查看大图：${att.name}`}
+                  >
+                    <img
+                      src={att.url}
+                      alt={att.name}
+                      className="h-16 w-16 object-cover block"
+                    />
+                  </button>
+                ))}
+              </div>
+            )}
+            {m.text && <div>{m.text}</div>}
+          </div>
+        )}
+
+        {!editing && (
+          <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity text-xs">
+            {onEditAndResend && !m.steered && (
+              <button
+                type="button"
+                disabled={running}
+                onClick={() => {
+                  setEditDraft(m.text)
+                  setEditing(true)
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[var(--pw-text-muted)] hover:text-[var(--pw-text-primary)] hover:bg-[var(--pw-bg-hover)] disabled:opacity-35"
+                title="编辑并重发（截断此分支后重新执行）"
+              >
+                <Pencil className="w-3 h-3" />
+                <span>编辑并重发</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleCopy(m.text)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[var(--pw-text-muted)] hover:text-[var(--pw-text-primary)] hover:bg-[var(--pw-bg-hover)]"
+              title="复制文本"
+            >
+              {copied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+              <span>{copied ? '已复制' : '复制'}</span>
+            </button>
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  const cleanMarkdown = m.text.replace(/```pw-check-findings[\s\S]*?```/gi, '').trim()
+  const isThinkingActive = Boolean(
+    m.status === 'streaming' && !m.thoughtDone && m.thoughts && m.thoughts.length > 0,
+  )
+
+  return (
+    <div className="group space-y-2 pr-1">
+      {m.thoughts && (
+        <ThinkingBlock
+          thoughts={m.thoughts}
+          startedAt={m.thoughtStartedAt}
+          durationMs={m.thoughtDurationMs}
+          isThinkingActive={isThinkingActive}
+        />
+      )}
+
+      {m.tools && m.tools.length > 0 && (
+        <ToolTimeline
+          tools={m.tools}
+          streaming={m.status === 'streaming'}
+          onJumpToLocation={onJumpToLocation}
+        />
+      )}
+
+      <div className="pw-markdown text-sm text-[var(--pw-text-primary)]">
+        {cleanMarkdown ? (
+          <ReactMarkdown remarkPlugins={[remarkGfm]}>{cleanMarkdown}</ReactMarkdown>
+        ) : m.status === 'streaming' ? (
+          <span className="text-[var(--pw-text-muted)] text-[13px]">正在执行...</span>
+        ) : null}
+      </div>
+
+      {/* Structured /check Problem Cards with one-click [+ 转为 Mark] */}
+      {m.checkFindings && m.checkFindings.length > 0 && (
+        <div className="space-y-2 pt-1">
+          <div className="text-xs font-medium text-[var(--pw-text-muted)] flex items-center justify-between">
+            <span>核查问题卡片 ({m.checkFindings.length})</span>
+            <span>点击「+ 转为 Mark」加入批注队列</span>
+          </div>
+          {m.checkFindings.map((f) => {
+            const added = Boolean(convertedFindingIds[f.id])
+            const dotClass =
+              f.severity === 'error'
+                ? 'bg-rose-500'
+                : f.severity === 'warning'
+                  ? 'bg-amber-500'
+                  : 'bg-zinc-400'
+            return (
+              <div
+                key={f.id}
+                className="rounded-xl border border-[var(--pw-border)] bg-[var(--pw-bg-surface)] p-3 space-y-1.5"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <span className={`w-2 h-2 rounded-full mt-1.5 shrink-0 ${dotClass}`} />
+                    <div className="min-w-0">
+                      <div className="font-medium text-[13px] text-[var(--pw-text-primary)] leading-snug">
+                        {f.title}
+                      </div>
+                      <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--pw-bg-subtle)] border border-[var(--pw-border)] text-xs text-[var(--pw-text-muted)]">
+                          {f.source === 'static' ? '静态扫描 · 0 tok' : 'Agent 核查'}
+                        </span>
+                        {f.file && (
+                          <button
+                            type="button"
+                            onClick={() => onJumpToLocation?.(f.file, f.start_line)}
+                            className="font-mono text-xs text-[var(--pw-text-muted)] hover:text-[var(--pw-text-primary)] underline-offset-2 hover:underline"
+                          >
+                            {f.file}:{f.start_line}
+                            {f.end_line > f.start_line ? `-${f.end_line}` : ''}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  {onConvertFindingToMark && (
+                    <button
+                      type="button"
+                      disabled={added}
+                      onClick={async () => {
+                        await onConvertFindingToMark(f)
+                        setConvertedFindingIds((prev) => ({ ...prev, [f.id]: true }))
+                      }}
+                      className={`shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-xs font-medium transition-colors ${
+                        added
+                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                          : 'border-[var(--pw-border-strong)] bg-[var(--pw-bg-subtle)] hover:bg-[var(--pw-bg-hover)] text-[var(--pw-text-primary)]'
+                      }`}
+                    >
+                      {added ? (
+                        <>
+                          <Check className="w-3.5 h-3.5" />
+                          <span>已转 Mark</span>
+                        </>
+                      ) : (
+                        <>
+                          <BookmarkPlus className="w-3.5 h-3.5" />
+                          <span>+ 转为 Mark</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+                <div className="text-[12.5px] text-[var(--pw-text-secondary)] leading-5 pl-4">
+                  {f.detail}
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+
+      {m.diffSummary && (
+        <button
+          onClick={() => onOpenDiff(m.diffSummary!.turn_id)}
+          className="w-full text-left rounded-xl border border-[var(--pw-border)] bg-[var(--pw-bg-surface)] hover:bg-[var(--pw-bg-hover)] p-3 transition-colors space-y-2"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-medium text-[var(--pw-text-primary)] text-[13px]">
+              <GitCompare className="w-4 h-4 text-[var(--pw-text-muted)]" />
+              <span>审阅变更 ({m.diffSummary.file_count} 文件)</span>
+              {m.diffSummary.partial_aborted && (
+                <span className="px-1.5 py-0.5 rounded bg-amber-500/12 border border-amber-500/35 text-[11px] font-normal text-amber-700 dark:text-amber-300">
+                  中止保留
+                </span>
+              )}
+            </span>
+            <div className="flex items-center gap-2 font-mono text-xs">
+              {(m.diffSummary.added_lines !== undefined ||
+                m.diffSummary.removed_lines !== undefined) && (
+                <span className="inline-flex items-center gap-1">
+                  <span className="text-emerald-600 dark:text-emerald-400">
+                    +{m.diffSummary.added_lines ?? 0}
+                  </span>
+                  <span className="text-rose-600 dark:text-rose-400">
+                    -{m.diffSummary.removed_lines ?? 0}
+                  </span>
+                </span>
+              )}
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  m.diffSummary.build_status === 'ok'
+                    ? 'bg-emerald-500'
+                    : m.diffSummary.build_status === 'unverified'
+                      ? 'bg-amber-500'
+                      : 'bg-rose-500'
+                }`}
+                title={
+                  m.diffSummary.build_status === 'ok'
+                    ? 'Staging 编译通过'
+                    : m.diffSummary.build_status === 'unverified'
+                      ? '未验证编译（局部保留）'
+                      : 'Staging 编译报错'
+                }
+              />
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {(m.diffSummary.file_stats || m.diffSummary.files.map((f) => ({ file: f }))).map(
+              (item: any) => (
+                <span
+                  key={item.file}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--pw-bg-subtle)] border border-[var(--pw-border)] font-mono text-xs text-[var(--pw-text-secondary)]"
+                >
+                  <span>{item.file}</span>
+                  {item.added !== undefined && (
+                    <span className="text-emerald-600 dark:text-emerald-400">+{item.added}</span>
+                  )}
+                  {item.removed !== undefined && (
+                    <span className="text-rose-600 dark:text-rose-400">-{item.removed}</span>
+                  )}
+                </span>
+              ),
+            )}
+          </div>
+        </button>
+      )}
+
+      {/* Assistant Message Action Bar (Retry + Copy Markdown) */}
+      {m.status !== 'streaming' && (
+        <div
+          className={`flex items-center gap-1 pt-0.5 text-xs transition-opacity ${
+            m.status === 'error'
+              ? 'opacity-100'
+              : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+          }`}
+        >
+          {onRetryMessage && (
+            <button
+              type="button"
+              disabled={running}
+              onClick={() => void onRetryMessage(m.id)}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md disabled:opacity-35 ${
+                m.status === 'error'
+                  ? 'border border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:bg-rose-500/20'
+                  : 'text-[var(--pw-text-muted)] hover:text-[var(--pw-text-primary)] hover:bg-[var(--pw-bg-hover)]'
+              }`}
+              title="移除此回复并重试本轮"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>重试本轮</span>
+            </button>
+          )}
+          {cleanMarkdown && (
+            <button
+              type="button"
+              onClick={() => void handleCopy(cleanMarkdown)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[var(--pw-text-muted)] hover:text-[var(--pw-text-primary)] hover:bg-[var(--pw-bg-hover)]"
+              title="复制 Markdown 回复"
+            >
+              {copied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+              <span>{copied ? '已复制' : '复制回复'}</span>
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  )
+})
+
+interface AgentComposerProps {
+  providers: ProviderInfo[]
+  currentProvider?: ProviderInfo
+  selectedProvider: string
+  selectedModel: string
+  effort: string
+  effortOptions: { value: string; label: string; description: string }[]
+  mode: 'edit' | 'ask'
+  running: boolean
+  queuedMessages: QueuedAgentMessage[]
+  contextChip: SelectionContext | null
+  checkedOpenMarks: MarkItem[]
+  checkedMarkIds: number[]
+  quota?: ProviderQuota
+  baseContext: BaseContextBreakdown
+  slashCommands: SlashCommandTemplate[]
+  sourceFiles: string[]
+  blocks: DocumentBlockView[]
+  bibEntries: BibEntry[]
+  lang: UiLanguage
+  sendSignal: number
+  onChangeProvider: (id: string) => void
+  onChangeModel: (model: string) => void
+  onChangeEffort: (effort: string) => void
+  onChangeMode: (mode: 'edit' | 'ask') => void
+  onClearContext: () => void
+  onNewSession: () => void
+  onSend: (prompt: string, markIds: number[], attachments?: ChatAttachment[]) => boolean
+  onSteer?: (prompt: string, markIds: number[], attachments?: ChatAttachment[]) => Promise<boolean>
+  onEnqueue?: (prompt: string, markIds: number[], attachments?: ChatAttachment[]) => void
+  onEditQueued?: (id: string, prompt: string) => void
+  onRemoveQueued?: (id: string) => void
+  onSteerQueued?: (id: string) => Promise<void>
+  onUploadAttachment?: (dataUrl: string, filename: string) => Promise<ChatAttachment>
+  onPreviewImage?: (url: string) => void
+  onToast?: (msg: string) => void
+  onInterrupt: () => void
+  onRefreshQuota: (providerId: string) => Promise<void>
+  onOpenProviderSettings: () => void
+}
+
+const AgentComposer = memo(function AgentComposer({
   providers,
+  currentProvider,
   selectedProvider,
   selectedModel,
   effort,
+  effortOptions,
   mode,
   running,
-  messages,
+  queuedMessages,
   contextChip,
-  marks,
-  activeMarkId,
+  checkedOpenMarks,
+  checkedMarkIds,
   quota,
-  providerUsage,
+  baseContext,
   slashCommands,
-  globalRules,
-  paperSummary,
-  sourceFiles = [],
-  blocks = [],
-  bibEntries = [],
+  sourceFiles,
+  blocks,
+  bibEntries,
   lang,
-  sendSignal = 0,
+  sendSignal,
   onChangeProvider,
   onChangeModel,
   onChangeEffort,
@@ -160,84 +880,107 @@ export function AgentPane({
   onClearContext,
   onNewSession,
   onSend,
+  onSteer,
+  onEnqueue,
+  onEditQueued,
+  onRemoveQueued,
+  onSteerQueued,
+  onUploadAttachment,
+  onPreviewImage,
+  onToast,
   onInterrupt,
-  onOpenDiff,
   onRefreshQuota,
   onOpenProviderSettings,
-  onSummarySaved,
-  onConvertFindingToMark,
-  onJumpToLocation,
-  onToggleMark,
-  onToggleAllMarks,
-  onEditMarkInstruction,
-  onDeleteMark,
-  onJumpToMark,
-}: AgentPaneProps) {
+}: AgentComposerProps) {
   const [input, setInput] = useState('')
-  const [showSummaryModal, setShowSummaryModal] = useState(false)
-  const [summaryText, setSummaryText] = useState('')
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([])
+  const [uploadingImage, setUploadingImage] = useState(false)
+  const [dragActive, setDragActive] = useState(false)
   const [slashIdx, setSlashIdx] = useState(0)
   const [mentionIdx, setMentionIdx] = useState(0)
-  const [convertedFindingIds, setConvertedFindingIds] = useState<Record<string, boolean>>({})
   const [showContextCard, setShowContextCard] = useState(false)
   const [showQuotaCard, setShowQuotaCard] = useState(false)
   const [refreshingQuota, setRefreshingQuota] = useState(false)
-  const scrollRef = useRef<HTMLDivElement>(null)
+  const [steering, setSteering] = useState(false)
+  const [editingQueueId, setEditingQueueId] = useState<string | null>(null)
+  const [editingQueueText, setEditingQueueText] = useState('')
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const currentProvider = providers.find((p) => p.id === selectedProvider) || providers[0]
-  const selectedModelObj =
-    currentProvider?.models.find((m) => m.id === selectedModel) || currentProvider?.models[0]
+  const hasPayload = Boolean(input.trim()) || checkedMarkIds.length > 0 || attachments.length > 0
+  const canSend = !running && hasPayload && !uploadingImage
 
-  const checkedOpenMarks = marks.filter((m) => m.status === 'open' && m.selected)
-  const checkedMarkIds = checkedOpenMarks.map((m) => m.id)
-  const canSend = !running && (Boolean(input.trim()) || checkedMarkIds.length > 0)
-
-  // Dynamic reasoning effort options from live selected model
-  const effortOptions = useMemo(() => {
-    const raw = selectedModelObj?.supported_efforts || []
-    if (raw.length > 0) {
-      return raw.map((e) => ({
-        value: e.effort,
-        label: e.label || e.effort,
-        description: e.description || '',
-      }))
+  const uploadImageFiles = async (rawFiles: File[]) => {
+    const imageFiles = rawFiles.filter(
+      (f) => f && (f.type.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(f.name)),
+    )
+    if (!imageFiles.length) return
+    const remainingSlots = MAX_COMPOSER_ATTACHMENTS - attachments.length
+    if (remainingSlots <= 0) {
+      onToast?.(`单轮最多附带 ${MAX_COMPOSER_ATTACHMENTS} 张图片`)
+      return
     }
-    return DEFAULT_EFFORTS
-  }, [selectedModelObj])
-
-  // Auto-align effort when switching to a model whose supported efforts differ
-  useEffect(() => {
-    if (!effortOptions.length) return
-    if (!effortOptions.some((o) => o.value === effort)) {
-      const preferred =
-        selectedModelObj?.default_effort &&
-        effortOptions.some((o) => o.value === selectedModelObj.default_effort)
-          ? selectedModelObj.default_effort
-          : effortOptions[0].value
-      onChangeEffort(preferred)
+    const chosen = imageFiles.slice(0, remainingSlots)
+    if (imageFiles.length > remainingSlots) {
+      onToast?.(`单轮最多附带 ${MAX_COMPOSER_ATTACHMENTS} 张图片，已仅添加前 ${remainingSlots} 张`)
     }
-  }, [effortOptions, effort, selectedModelObj?.default_effort, onChangeEffort])
+    setUploadingImage(true)
+    try {
+      const uploader = onUploadAttachment || api.uploadAttachment
+      const uploaded: ChatAttachment[] = []
+      for (const file of chosen) {
+        if (file.type && !ALLOWED_IMAGE_MIME.has(file.type)) {
+          onToast?.(`仅支持 PNG / JPEG / WebP 图片（跳过 ${file.name || file.type}）`)
+          continue
+        }
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          onToast?.(`图片 ${file.name || ''} 超过 8 MiB 上限`)
+          continue
+        }
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader()
+          reader.onload = () => resolve(String(reader.result || ''))
+          reader.onerror = () => reject(new Error('读取图片失败'))
+          reader.readAsDataURL(file)
+        })
+        const saved = await uploader(dataUrl, file.name || `paste_${Date.now()}.png`)
+        uploaded.push(saved)
+      }
+      if (uploaded.length > 0) {
+        setAttachments((prev) => [...prev, ...uploaded].slice(0, MAX_COMPOSER_ATTACHMENTS))
+      }
+    } catch (err) {
+      onToast?.(`上传图片失败：${err}`)
+    } finally {
+      setUploadingImage(false)
+    }
+  }
 
-  useEffect(() => {
-    scrollRef.current?.scrollTo?.({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
-  }, [messages])
-
-  // Allow global shortcut Ctrl+Enter to trigger send cleanly; preserve input when send fails
   const lastSignalRef = useRef(sendSignal)
   useEffect(() => {
     if (sendSignal !== lastSignalRef.current) {
       lastSignalRef.current = sendSignal
-      if (canSend) {
-        const sent = onSend(input.trim(), checkedMarkIds)
+      if (!running && canSend) {
+        const sent =
+          attachments.length > 0
+            ? onSend(input.trim(), checkedMarkIds, attachments)
+            : onSend(input.trim(), checkedMarkIds)
         if (sent) {
           setInput('')
+          setAttachments([])
         }
+      } else if (running && hasPayload && onEnqueue) {
+        if (attachments.length > 0) {
+          onEnqueue(input.trim(), checkedMarkIds, attachments)
+        } else {
+          onEnqueue(input.trim(), checkedMarkIds)
+        }
+        setInput('')
+        setAttachments([])
       }
     }
-  }, [sendSignal, canSend, input, checkedMarkIds, onSend])
+  }, [sendSignal, running, canSend, hasPayload, input, checkedMarkIds, attachments, onSend, onEnqueue])
 
-  // Slash command autocomplete matching
   const slashMatches = useMemo(() => {
     if (!input.startsWith('/') || input.includes('\n')) return []
     const firstToken = input.split(/\s+/)[0].toLowerCase()
@@ -253,7 +996,6 @@ export function AgentPane({
     setSlashIdx(0)
   }, [slashMatches.length, input])
 
-  // @ Reference Autocomplete Menu (.tex/.bib files, section headings, BibTeX entries)
   const mentionState = useMemo(() => {
     const m = input.match(/(?:^|\s)@([^\s@]*)$/)
     if (!m) return null
@@ -330,78 +1072,65 @@ export function AgentPane({
     window.setTimeout(() => textareaRef.current?.focus(), 10)
   }
 
-  // Context Window Token Breakdown
   const contextBreakdown = useMemo(() => {
-    const systemTokens = 180 + estimateTokens(globalRules)
-    const summaryTokens = estimateTokens(paperSummary)
-    const historyTokens = messages.reduce(
-      (acc, m) => acc + estimateTokens(m.text) + estimateTokens(m.thoughts),
-      0,
-    )
-    const selectionTokens = contextChip
-      ? estimateTokens(contextChip.raw_tex) +
-        estimateTokens(contextChip.surrounding_tex) +
-        estimateTokens(contextChip.selected_text)
-      : 0
-    const marksTokens = checkedOpenMarks.reduce(
-      (acc, m) => acc + estimateTokens(m.instruction) + estimateTokens(m.raw_tex) + 40,
-      0,
-    )
     const draftTokens = estimateTokens(input)
     const localTotal =
-      systemTokens + summaryTokens + historyTokens + selectionTokens + marksTokens + draftTokens
-    const reportedIn =
-      providerUsage && providerUsage.provider_id === selectedProvider
-        ? providerUsage.input_tokens
-        : 0
-    const effective = Math.max(localTotal, reportedIn + draftTokens)
-    const limit =
-      (providerUsage && providerUsage.provider_id === selectedProvider && providerUsage.context_window) ||
-      selectedModelObj?.context_window ||
-      200000
-    const pct = Math.min(100, (effective / Math.max(1, limit)) * 100)
+      baseContext.systemTokens +
+      baseContext.summaryTokens +
+      baseContext.historyTokens +
+      baseContext.selectionTokens +
+      baseContext.marksTokens +
+      draftTokens
+    const effective = Math.max(localTotal, baseContext.reportedIn + draftTokens)
+    const pct = Math.min(100, (effective / Math.max(1, baseContext.limit)) * 100)
     return {
-      systemTokens,
-      summaryTokens,
-      historyTokens,
-      selectionTokens,
-      marksTokens,
+      ...baseContext,
       draftTokens,
-      reportedIn,
       effective,
-      limit,
       pct,
     }
-  }, [
-    globalRules,
-    paperSummary,
-    messages,
-    contextChip,
-    checkedOpenMarks,
-    input,
-    providerUsage,
-    selectedProvider,
-    selectedModelObj?.context_window,
-  ])
-
-  const openSummary = async () => {
-    const res = await api.getSummary()
-    setSummaryText(res.content)
-    setShowSummaryModal(true)
-  }
-
-  const saveSummary = async () => {
-    await api.saveSummary(summaryText)
-    onSummarySaved(summaryText)
-    setShowSummaryModal(false)
-  }
+  }, [baseContext, input])
 
   const handleSubmit = () => {
     const trimmed = input.trim()
     if (!canSend) return
-    const sent = onSend(trimmed, checkedMarkIds)
+    const sent =
+      attachments.length > 0
+        ? onSend(trimmed, checkedMarkIds, attachments)
+        : onSend(trimmed, checkedMarkIds)
     if (sent) {
       setInput('')
+      setAttachments([])
+    }
+  }
+
+  const handleEnqueue = () => {
+    const trimmed = input.trim()
+    if (!hasPayload || !onEnqueue || uploadingImage) return
+    if (attachments.length > 0) {
+      onEnqueue(trimmed, checkedMarkIds, attachments)
+    } else {
+      onEnqueue(trimmed, checkedMarkIds)
+    }
+    setInput('')
+    setAttachments([])
+  }
+
+  const handleSteer = async () => {
+    const trimmed = input.trim()
+    if (!hasPayload || steering || uploadingImage || !onSteer) return
+    setSteering(true)
+    try {
+      const ok =
+        attachments.length > 0
+          ? await onSteer(trimmed, checkedMarkIds, attachments)
+          : await onSteer(trimmed, checkedMarkIds)
+      if (ok) {
+        setInput('')
+        setAttachments([])
+      }
+    } finally {
+      setSteering(false)
     }
   }
 
@@ -415,23 +1144,30 @@ export function AgentPane({
     }
   }
 
-  const providerOptions = providers.map((p) => ({
-    value: p.id,
-    label: p.id === 'codex' ? 'Codex' : p.id === 'agy' ? 'Antigravity' : '自定义 API',
-    description: p.status_message,
-    dotClass: p.authenticated ? 'bg-emerald-500' : p.available ? 'bg-amber-500' : 'bg-rose-500',
-  }))
+  const providerOptions = useMemo(
+    () =>
+      providers.map((p) => ({
+        value: p.id,
+        label: p.id === 'codex' ? 'Codex' : p.id === 'agy' ? 'Antigravity' : '自定义 API',
+        description: p.status_message,
+        dotClass: p.authenticated ? 'bg-emerald-500' : p.available ? 'bg-amber-500' : 'bg-rose-500',
+      })),
+    [providers],
+  )
 
-  const modelOptions = (currentProvider?.models?.length
-    ? currentProvider.models
-    : [{ id: '', label: '默认模型', description: '', supported_efforts: [], context_window: 200000 }]
-  ).map((m) => ({
-    value: m.id,
-    label: m.label,
-    description: m.description,
-  }))
+  const modelOptions = useMemo(
+    () =>
+      (currentProvider?.models?.length
+        ? currentProvider.models
+        : [{ id: '', label: '默认模型', description: '', supported_efforts: [], context_window: 200000 }]
+      ).map((m) => ({
+        value: m.id,
+        label: m.label,
+        description: m.description,
+      })),
+    [currentProvider?.models],
+  )
 
-  // Compact Quota Pill formatting & alert level
   const quotaPillInfo = useMemo(() => {
     if (!quota) {
       return { text: '配额读取中…', level: 'normal' as const }
@@ -467,6 +1203,997 @@ export function AgentPane({
     }
     return { text: quota.summary || '配额正常', level: 'normal' as const }
   }, [quota, selectedProvider, selectedModel])
+
+  return (
+    <>
+      {/* Slash Command Autocomplete Popup */}
+      {slashMatches.length > 0 && (
+        <div className="rounded-xl border border-[var(--pw-border-strong)] bg-[var(--pw-bg-elevated)] shadow-xl p-1.5 space-y-0.5 max-h-56 overflow-y-auto">
+          <div className="px-2 py-1 text-xs text-[var(--pw-text-muted)] flex items-center gap-1.5">
+            <Terminal className="w-3.5 h-3.5" />
+            <span>斜杠指令模板（↑↓ 选择，Enter/Tab 应用）</span>
+          </div>
+          {slashMatches.map((cmd, i) => (
+            <button
+              key={cmd.id}
+              type="button"
+              onMouseDown={(e) => {
+                e.preventDefault()
+                applySlashCommand(cmd)
+              }}
+              className={`w-full text-left px-2.5 py-2 rounded-lg flex items-start justify-between gap-2 text-sm transition-colors ${
+                i === slashIdx
+                  ? 'bg-[var(--pw-bg-hover)] text-[var(--pw-text-primary)]'
+                  : 'text-[var(--pw-text-secondary)] hover:bg-[var(--pw-bg-hover)]'
+              }`}
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <span className="font-mono font-semibold text-[var(--pw-text-primary)]">
+                    {cmd.command}
+                  </span>
+                  <span className="text-[13px] font-medium">{cmd.label}</span>
+                </div>
+                {cmd.description && (
+                  <div className="text-xs text-[var(--pw-text-muted)] truncate mt-0.5">
+                    {cmd.description}
+                  </div>
+                )}
+              </div>
+              <span className="px-2 py-0.5 rounded-full border border-[var(--pw-border)] bg-[var(--pw-bg-subtle)] text-xs shrink-0">
+                {cmd.mode === 'ask' ? '提问' : '改稿'}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* @ Reference Autocomplete Popup (.tex files, sections, .bib citations) */}
+      {slashMatches.length === 0 && mentionState && mentionState.items.length > 0 && (
+        <div className="rounded-xl border border-[var(--pw-border-strong)] bg-[var(--pw-bg-elevated)] shadow-xl p-1.5 space-y-0.5 max-h-60 overflow-y-auto">
+          <div className="px-2 py-1 text-xs text-[var(--pw-text-muted)] flex items-center gap-1.5">
+            <AtSign className="w-3.5 h-3.5" />
+            <span>引用文件、章节或 .bib 文献（↑↓ 选择，Enter/Tab 插入）</span>
+          </div>
+          {mentionState.items.map((item, i) => (
+            <button
+              key={item.id}
+              type="button"
+              onMouseDown={(e) => {
+                e.preventDefault()
+                applyMention(item.insertText)
+              }}
+              className={`w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 text-sm transition-colors ${
+                i === mentionIdx
+                  ? 'bg-[var(--pw-bg-hover)] text-[var(--pw-text-primary)]'
+                  : 'text-[var(--pw-text-secondary)] hover:bg-[var(--pw-bg-hover)]'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {item.kind === 'file' ? (
+                  <FileCode2 className="w-4 h-4 text-[var(--pw-text-muted)] shrink-0" />
+                ) : item.kind === 'section' ? (
+                  <ListTree className="w-4 h-4 text-[var(--pw-text-muted)] shrink-0" />
+                ) : (
+                  <BookOpen className="w-4 h-4 text-[var(--pw-text-muted)] shrink-0" />
+                )}
+                <div className="min-w-0">
+                  <div className="truncate font-medium text-[var(--pw-text-primary)]">
+                    {item.label}
+                  </div>
+                  <div className="truncate text-xs text-[var(--pw-text-muted)]">
+                    {item.detail}
+                  </div>
+                </div>
+              </div>
+              <span className="text-xs font-mono px-2 py-0.5 rounded bg-[var(--pw-bg-subtle)] border border-[var(--pw-border)] shrink-0">
+                {item.kind === 'file' ? '文件' : item.kind === 'section' ? '章节' : '文献'}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Queued Messages Card (T3 Code-style queued follow-up stack) */}
+      {queuedMessages.length > 0 && (
+        <div
+          data-testid="agent-queued-messages"
+          className="rounded-xl border border-[var(--pw-border-strong)] bg-[var(--pw-bg-surface)] px-2.5 py-2 space-y-1.5 text-xs"
+        >
+          <div className="flex items-center justify-between gap-2 text-[var(--pw-text-muted)]">
+            <span className="inline-flex items-center gap-1.5 font-medium text-[var(--pw-text-secondary)]">
+              <ListPlus className="w-3.5 h-3.5" />
+              <span>待发队列 ({queuedMessages.length})</span>
+            </span>
+            <span className="text-[11px]">本轮完成后自动按序发送</span>
+          </div>
+          <div className="space-y-1 max-h-36 overflow-y-auto">
+            {queuedMessages.map((item, idx) => {
+              const isEditing = editingQueueId === item.id
+              const label =
+                item.prompt ||
+                (item.markNos.length > 0
+                  ? `批量处理批注 ${item.markNos.map((n) => `#${n}`).join(' ')}`
+                  : item.attachments && item.attachments.length > 0
+                    ? `附带 ${item.attachments.length} 张图片`
+                    : '（空消息）')
+              return (
+                <div
+                  key={item.id}
+                  className="rounded-lg border border-[var(--pw-border)] bg-[var(--pw-bg-subtle)]/70 px-2 py-1.5 flex items-start gap-2"
+                >
+                  <span className="font-mono text-[11px] text-[var(--pw-text-muted)] mt-0.5 shrink-0">
+                    {idx + 1}.
+                  </span>
+                  <div className="min-w-0 flex-1 space-y-1">
+                    {isEditing ? (
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="text"
+                          value={editingQueueText}
+                          onChange={(e) => setEditingQueueText(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              const next = editingQueueText.trim()
+                              if (next || item.markIds.length > 0) {
+                                onEditQueued?.(item.id, next)
+                              }
+                              setEditingQueueId(null)
+                            } else if (e.key === 'Escape') {
+                              setEditingQueueId(null)
+                            }
+                          }}
+                          autoFocus
+                          className="flex-1 min-w-0 px-2 py-0.5 rounded border border-[var(--pw-border-strong)] bg-[var(--pw-bg-surface)] text-xs text-[var(--pw-text-primary)] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = editingQueueText.trim()
+                            if (next || item.markIds.length > 0) {
+                              onEditQueued?.(item.id, next)
+                            }
+                            setEditingQueueId(null)
+                          }}
+                          className="p-1 rounded hover:bg-[var(--pw-bg-hover)] text-emerald-600 dark:text-emerald-400"
+                          title="保存修改"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingQueueId(null)}
+                          className="p-1 rounded hover:bg-[var(--pw-bg-hover)] text-[var(--pw-text-muted)]"
+                          title="取消编辑"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="text-[var(--pw-text-primary)] leading-4 break-words">
+                          <span className="inline-block mr-1.5 px-1.5 py-0.2 rounded bg-[var(--pw-bg-surface)] border border-[var(--pw-border)] text-[10.5px] text-[var(--pw-text-muted)]">
+                            {item.mode === 'ask' ? '提问' : '改稿'}
+                          </span>
+                          {label}
+                        </div>
+                        {(item.contextChip || item.markNos.length > 0 || (item.attachments && item.attachments.length > 0)) && (
+                          <div className="flex items-center gap-1.5 flex-wrap text-[11px] font-mono text-[var(--pw-text-muted)]">
+                            {item.contextChip && (
+                              <span>
+                                {item.contextChip.file}:{item.contextChip.start_line}-
+                                {item.contextChip.end_line}
+                              </span>
+                            )}
+                            {item.markNos.length > 0 && (
+                              <span>{item.markNos.map((n) => `#${n}`).join(' ')}</span>
+                            )}
+                            {item.attachments && item.attachments.length > 0 && (
+                              <span>{item.attachments.length} 张附图</span>
+                            )}
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                  {!isEditing && (
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      {running && onSteerQueued && (
+                        <button
+                          type="button"
+                          onClick={() => void onSteerQueued(item.id)}
+                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+                          title="立即将此排队指令注入当前运行轮次（Steer）"
+                        >
+                          <Zap className="w-3 h-3" />
+                          <span>立即引导</span>
+                        </button>
+                      )}
+                      {onEditQueued && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingQueueId(item.id)
+                            setEditingQueueText(item.prompt)
+                          }}
+                          className="p-1 rounded hover:bg-[var(--pw-bg-hover)] text-[var(--pw-text-muted)] hover:text-[var(--pw-text-primary)]"
+                          title="编辑排队内容"
+                        >
+                          <Pencil className="w-3 h-3" />
+                        </button>
+                      )}
+                      {onRemoveQueued && (
+                        <button
+                          type="button"
+                          onClick={() => onRemoveQueued(item.id)}
+                          className="p-1 rounded hover:bg-[var(--pw-bg-hover)] text-[var(--pw-text-muted)] hover:text-rose-500"
+                          title="移出待发队列"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Floating Island Composer (with Ctrl+V paste & Drag-and-Drop multimodal images) */}
+      <div
+        onDragOver={(e) => {
+          if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+            e.preventDefault()
+            setDragActive(true)
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setDragActive(false)
+          }
+        }}
+        onDrop={(e) => {
+          e.preventDefault()
+          setDragActive(false)
+          const files = Array.from(e.dataTransfer?.files || [])
+          if (files.length > 0) {
+            void uploadImageFiles(files)
+          }
+        }}
+        className={`rounded-2xl border bg-[var(--pw-bg-elevated)] shadow-sm transition-colors ${
+          dragActive
+            ? 'border-emerald-500 ring-2 ring-emerald-500/20'
+            : 'border-[var(--pw-border)] focus-within:border-[var(--pw-border-strong)]'
+        }`}
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            const files = Array.from(e.target.files || [])
+            e.target.value = ''
+            if (files.length > 0) {
+              void uploadImageFiles(files)
+            }
+          }}
+        />
+
+        {attachments.length > 0 && (
+          <div
+            data-testid="composer-attachments-strip"
+            className="px-3 pt-2.5 pb-1 flex items-center gap-2 flex-wrap"
+          >
+            {attachments.map((att) => (
+              <div
+                key={att.id}
+                className="relative group/att rounded-lg border border-[var(--pw-border)] bg-[var(--pw-bg-subtle)] p-0.5"
+                title={att.name}
+              >
+                <button
+                  type="button"
+                  onClick={() => onPreviewImage?.(att.url)}
+                  className="block rounded-md overflow-hidden"
+                >
+                  <img
+                    src={att.url}
+                    alt={att.name}
+                    className="h-12 w-12 object-cover block"
+                  />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                  className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 flex items-center justify-center shadow"
+                  title="移除图片"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
+              </div>
+            ))}
+            {uploadingImage && (
+              <div className="h-12 px-2.5 rounded-lg border border-dashed border-[var(--pw-border)] inline-flex items-center gap-1.5 text-xs text-[var(--pw-text-muted)]">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>上传中...</span>
+              </div>
+            )}
+          </div>
+        )}
+        {(contextChip || checkedOpenMarks.length > 0) && (
+          <div className="px-3 pt-2.5 pb-1 flex items-center gap-1.5 flex-wrap">
+            {checkedOpenMarks.length > 0 && (
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border border-[var(--pw-border)] bg-[var(--pw-bg-subtle)] text-xs text-[var(--pw-text-primary)]">
+                <Bookmark className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                <span>
+                  批量打包 {checkedOpenMarks.length} 条批注（
+                  {checkedOpenMarks
+                    .slice(0, 4)
+                    .map((m) => `#${m.mark_no}`)
+                    .join(' ')}
+                  {checkedOpenMarks.length > 4 ? '…' : ''}）
+                </span>
+              </div>
+            )}
+
+            {contextChip && (
+              <div
+                className="inline-flex items-center gap-1.5 max-w-full px-2.5 py-0.5 rounded-full border border-[var(--pw-border)] bg-[var(--pw-bg-subtle)] text-xs text-[var(--pw-text-primary)]"
+                title={contextChip.confidence_reason || ''}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    PRECISION_LABEL[contextChip.confidence || 'exact'].dot
+                  }`}
+                />
+                <span className="text-xs text-[var(--pw-text-muted)] shrink-0">
+                  {PRECISION_LABEL[contextChip.confidence || 'exact'].text}
+                </span>
+                <span className="font-mono text-xs shrink-0">
+                  {contextChip.file}:{contextChip.start_line}-{contextChip.end_line}
+                </span>
+                {contextChip.selected_text && (
+                  <span className="truncate text-[var(--pw-text-muted)] max-w-[140px]">
+                    “{contextChip.selected_text}”
+                  </span>
+                )}
+                <button
+                  onClick={onClearContext}
+                  className="ml-0.5 text-[var(--pw-text-muted)] hover:text-[var(--pw-text-primary)] shrink-0"
+                  title="移除划词上下文"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        <textarea
+          ref={textareaRef}
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onPaste={(e) => {
+            const items = Array.from(e.clipboardData?.items || [])
+            const imgFiles: File[] = []
+            for (const item of items) {
+              if (item.kind === 'file' && item.type.startsWith('image/')) {
+                const f = item.getAsFile()
+                if (f) imgFiles.push(f)
+              }
+            }
+            if (imgFiles.length > 0) {
+              e.preventDefault()
+              void uploadImageFiles(imgFiles)
+            }
+          }}
+          onKeyDown={(e) => {
+            if (slashMatches.length > 0) {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault()
+                setSlashIdx((i) => (i + 1) % slashMatches.length)
+                return
+              }
+              if (e.key === 'ArrowUp') {
+                e.preventDefault()
+                setSlashIdx((i) => (i - 1 + slashMatches.length) % slashMatches.length)
+                return
+              }
+              if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                e.preventDefault()
+                applySlashCommand(slashMatches[slashIdx] || slashMatches[0])
+                return
+              }
+              if (e.key === 'Escape') {
+                e.preventDefault()
+                setInput('')
+                return
+              }
+            }
+            if (slashMatches.length === 0 && mentionState && mentionState.items.length > 0) {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault()
+                setMentionIdx((i) => (i + 1) % mentionState.items.length)
+                return
+              }
+              if (e.key === 'ArrowUp') {
+                e.preventDefault()
+                setMentionIdx((i) => (i - 1 + mentionState.items.length) % mentionState.items.length)
+                return
+              }
+              if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                e.preventDefault()
+                applyMention((mentionState.items[mentionIdx] || mentionState.items[0]).insertText)
+                return
+              }
+            }
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault()
+              if (running) {
+                if (e.altKey) {
+                  void handleSteer()
+                } else {
+                  handleEnqueue()
+                }
+              } else {
+                handleSubmit()
+              }
+            }
+          }}
+          rows={3}
+          placeholder={
+            running
+              ? '运行中：Enter 加入待发队列 · Alt+Enter 实时引导当前轮次...'
+              : checkedOpenMarks.length > 0
+                ? '可留空直接按 Enter 批量发送已勾选批注，或输入 / 呼出指令模板...'
+                : mode === 'edit'
+                  ? '描述需要修改的 LaTeX 内容，或输入 / 呼出模板（Enter 发送）...'
+                  : '针对当前论文提问（只读模式，不创建 Staging 副本）...'
+          }
+          className="w-full resize-none bg-transparent px-3.5 py-2.5 text-sm text-[var(--pw-text-primary)] placeholder:text-[var(--pw-text-muted)] focus:outline-none leading-6"
+        />
+
+        {/* Embedded Composer Control Bar */}
+        <div className="px-2.5 pb-2.5 pt-1.5 flex items-center justify-between gap-1.5 flex-wrap border-t border-[var(--pw-border)]/60">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <SelectMenu
+              value={selectedProvider}
+              options={providerOptions}
+              onChange={onChangeProvider}
+              side="top"
+              maxLabelWidth="max-w-[84px]"
+              title="切换 Agent Provider"
+            />
+            <SelectMenu
+              value={selectedModel}
+              options={modelOptions}
+              onChange={onChangeModel}
+              side="top"
+              maxLabelWidth="max-w-[110px]"
+              title="切换实时模型"
+            />
+            <SelectMenu
+              value={effort}
+              options={effortOptions}
+              onChange={onChangeEffort}
+              side="top"
+              maxLabelWidth="max-w-[84px]"
+              title="模型推理强度（随当前模型动态适配）"
+            />
+          </div>
+
+          <div className="flex items-center gap-1.5 ml-auto">
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={uploadingImage || attachments.length >= MAX_COMPOSER_ATTACHMENTS}
+              className="w-8 h-8 rounded-full border border-[var(--pw-border)] bg-[var(--pw-bg-subtle)] hover:bg-[var(--pw-bg-hover)] text-[var(--pw-text-secondary)] hover:text-[var(--pw-text-primary)] disabled:opacity-35 flex items-center justify-center shrink-0 transition-colors"
+              title="添加图片附件（支持 Ctrl+V 粘贴截图或拖拽，最多 4 张，单张 ≤ 8MB）"
+            >
+              {uploadingImage ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <ImagePlus className="w-3.5 h-3.5" />
+              )}
+            </button>
+
+            <div className="inline-flex bg-[var(--pw-bg-subtle)] rounded-full border border-[var(--pw-border)] p-0.5 text-[12.5px]">
+              <button
+                type="button"
+                onClick={() => onChangeMode('edit')}
+                className={`px-2.5 py-1 rounded-full font-medium transition-colors ${
+                  mode === 'edit'
+                    ? 'bg-[var(--pw-bg-surface)] text-[var(--pw-text-primary)] shadow-2xs'
+                    : 'text-[var(--pw-text-muted)] hover:text-[var(--pw-text-primary)]'
+                }`}
+              >
+                {t(lang, 'editMode')}
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeMode('ask')}
+                className={`px-2.5 py-1 rounded-full font-medium transition-colors ${
+                  mode === 'ask'
+                    ? 'bg-[var(--pw-bg-surface)] text-[var(--pw-text-primary)] shadow-2xs'
+                    : 'text-[var(--pw-text-muted)] hover:text-[var(--pw-text-primary)]'
+                }`}
+              >
+                {t(lang, 'askMode')}
+              </button>
+            </div>
+
+            {running ? (
+              <div className="inline-flex items-center gap-1 shrink-0">
+                {onSteer && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSteer()}
+                    disabled={!hasPayload || steering}
+                    className="h-8 px-2.5 rounded-full border border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-35 inline-flex items-center gap-1 text-xs font-medium transition-colors"
+                    title="实时引导当前运行轮次（Alt+Enter）"
+                  >
+                    <Zap className="w-3.5 h-3.5" />
+                    <span>引导</span>
+                  </button>
+                )}
+                {onEnqueue && (
+                  <button
+                    type="button"
+                    onClick={handleEnqueue}
+                    disabled={!hasPayload}
+                    className="h-8 px-2.5 rounded-full border border-[var(--pw-border-strong)] bg-[var(--pw-bg-surface)] text-[var(--pw-text-primary)] hover:bg-[var(--pw-bg-hover)] disabled:opacity-35 inline-flex items-center gap-1 text-xs font-medium transition-colors"
+                    title="加入待发队列，当前轮次结束后自动发送（Enter）"
+                  >
+                    <ListPlus className="w-3.5 h-3.5" />
+                    <span>排队</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onInterrupt}
+                  className="w-8 h-8 rounded-full bg-rose-600 text-white hover:bg-rose-700 flex items-center justify-center shrink-0 transition-colors"
+                  title="停止执行（若已有修改将保留为局部 Diff）"
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={handleSubmit}
+                disabled={!canSend}
+                className="w-8 h-8 rounded-full bg-[var(--pw-accent)] text-[var(--pw-accent-fg)] hover:opacity-90 disabled:opacity-35 flex items-center justify-center shrink-0 transition-opacity"
+                title={
+                  checkedOpenMarks.length > 0
+                    ? `打包发送 ${checkedOpenMarks.length} 条批注（Enter）`
+                    : '发送（Enter）'
+                }
+              >
+                <ArrowUp className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Bottom Telemetry Status Bar: Context Window Meter (Left) & Live Provider Quota (Right) */}
+      <div className="px-1 pt-0.5 flex items-center justify-between gap-2 text-xs relative">
+        <button
+          type="button"
+          onClick={() => {
+            setShowContextCard((v) => !v)
+            setShowQuotaCard(false)
+          }}
+          className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full hover:bg-[var(--pw-bg-hover)] text-[var(--pw-text-secondary)] hover:text-[var(--pw-text-primary)] transition-colors font-mono text-[12.5px]"
+          title={t(lang, 'contextWindow')}
+        >
+          <ContextRingIcon percent={contextBreakdown.pct} />
+          <span>
+            {formatCompactTokens(contextBreakdown.effective)} /{' '}
+            {formatCompactTokens(contextBreakdown.limit)} ({contextBreakdown.pct.toFixed(0)}%)
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setShowQuotaCard((v) => !v)
+            setShowContextCard(false)
+          }}
+          className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border font-mono text-[12.5px] transition-colors max-w-[60%] ${
+            quotaPillInfo.level === 'danger'
+              ? 'border-rose-500/50 bg-rose-500/10 text-rose-600 dark:text-rose-400'
+              : quotaPillInfo.level === 'warn'
+                ? 'border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                : 'border-[var(--pw-border)] bg-[var(--pw-bg-surface)] text-[var(--pw-text-secondary)] hover:bg-[var(--pw-bg-hover)]'
+          }`}
+          title={t(lang, 'quotaTelemetry')}
+        >
+          <Gauge className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">{quotaPillInfo.text}</span>
+        </button>
+
+        {showContextCard && (
+          <>
+            <div className="fixed inset-0 z-40" onClick={() => setShowContextCard(false)} />
+            <div className="absolute left-0 bottom-9 z-50 w-[310px] rounded-xl border border-[var(--pw-border-strong)] bg-[var(--pw-bg-elevated)] shadow-2xl p-4 space-y-3 text-[13px]">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-[var(--pw-text-primary)]">
+                  {t(lang, 'contextWindow')}
+                </span>
+                <span className="font-mono text-xs text-[var(--pw-text-muted)]">
+                  {contextBreakdown.pct.toFixed(1)}%
+                </span>
+              </div>
+
+              <div className="h-1.5 w-full rounded-full bg-[var(--pw-bg-subtle)] overflow-hidden">
+                <div
+                  className={`h-full rounded-full ${
+                    contextBreakdown.pct >= 90
+                      ? 'bg-rose-500'
+                      : contextBreakdown.pct >= 70
+                        ? 'bg-amber-500'
+                        : 'bg-emerald-500'
+                  }`}
+                  style={{ width: `${Math.max(2, contextBreakdown.pct)}%` }}
+                />
+              </div>
+
+              <div className="space-y-1.5 text-[12.5px] text-[var(--pw-text-secondary)]">
+                <div className="flex justify-between">
+                  <span>系统提示词与全局规则</span>
+                  <span className="font-mono">{formatCompactTokens(contextBreakdown.systemTokens)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>PAPER_SUMMARY.md 摘要</span>
+                  <span className="font-mono">{formatCompactTokens(contextBreakdown.summaryTokens)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>本会话历史消息 ({contextBreakdown.messageCount})</span>
+                  <span className="font-mono">{formatCompactTokens(contextBreakdown.historyTokens)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>当前划词选区上下文</span>
+                  <span className="font-mono">{formatCompactTokens(contextBreakdown.selectionTokens)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>已勾选批注队列 ({checkedOpenMarks.length})</span>
+                  <span className="font-mono">{formatCompactTokens(contextBreakdown.marksTokens)}</span>
+                </div>
+                {contextBreakdown.reportedIn > 0 && (
+                  <div className="flex justify-between pt-1 border-t border-[var(--pw-border)]/70 text-[var(--pw-text-primary)]">
+                    <span>Provider 上轮实测输入</span>
+                    <span className="font-mono">{formatCompactTokens(contextBreakdown.reportedIn)}</span>
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onNewSession()
+                  setShowContextCard(false)
+                }}
+                className="w-full inline-flex items-center justify-center gap-1.5 h-[34px] px-3 rounded-lg border border-[var(--pw-border)] bg-[var(--pw-bg-surface)] hover:bg-[var(--pw-bg-hover)] text-[13px] font-medium text-[var(--pw-text-primary)]"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>{t(lang, 'releaseContext')}</span>
+              </button>
+            </div>
+          </>
+        )}
+
+        {showQuotaCard && (
+          <>
+            <div className="fixed inset-0 z-40" onClick={() => setShowQuotaCard(false)} />
+            <div className="absolute right-0 bottom-9 z-50 w-[320px] rounded-xl border border-[var(--pw-border-strong)] bg-[var(--pw-bg-elevated)] shadow-2xl p-4 space-y-3 text-[13px]">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="font-semibold text-[var(--pw-text-primary)] truncate">
+                    {currentProvider?.name || selectedProvider}
+                  </span>
+                  {quota?.plan_type && (
+                    <span className="px-2 py-0.5 rounded-full border border-[var(--pw-border)] bg-[var(--pw-bg-subtle)] font-mono text-xs uppercase text-[var(--pw-text-secondary)]">
+                      {quota.plan_type}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleRefreshQuotaClick}
+                  disabled={refreshingQuota}
+                  className="p-1.5 rounded-md hover:bg-[var(--pw-bg-hover)] text-[var(--pw-text-muted)] hover:text-[var(--pw-text-primary)]"
+                  title="刷新实时配额"
+                >
+                  <RefreshCw className={`w-4 h-4 ${refreshingQuota ? 'animate-spin' : ''}`} />
+                </button>
+              </div>
+
+              {selectedProvider === 'openai-compat' ? (
+                <div className="space-y-1.5 text-[12.5px] text-[var(--pw-text-secondary)]">
+                  <div className="flex justify-between">
+                    <span>本会话累计输入 Token</span>
+                    <span className="font-mono text-[var(--pw-text-primary)]">
+                      {(quota?.session_input_tokens ?? 0).toLocaleString()}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>本会话累计输出 Token</span>
+                    <span className="font-mono text-[var(--pw-text-primary)]">
+                      {(quota?.session_output_tokens ?? 0).toLocaleString()}
+                    </span>
+                  </div>
+                </div>
+              ) : selectedProvider === 'agy' && quota ? (
+                <AgyQuotaDetails quota={quota} />
+              ) : quota?.primary || quota?.secondary ? (
+                <div className="space-y-2.5">
+                  {[quota.primary, quota.secondary].filter(Boolean).map((win, idx) => {
+                    if (!win) return null
+                    const clamped = Math.max(0, Math.min(100, win.used_percent))
+                    const barColor =
+                      clamped >= 95
+                        ? 'bg-rose-500'
+                        : clamped >= 80
+                          ? 'bg-amber-500'
+                          : 'bg-emerald-500'
+                    const cd = formatResetCountdown(win.resets_at)
+                    return (
+                      <div key={idx} className="space-y-1">
+                        <div className="flex items-center justify-between text-[12.5px]">
+                          <span className="text-[var(--pw-text-secondary)] font-medium">
+                            {win.label} 限额窗口
+                          </span>
+                          <span className="font-mono text-[var(--pw-text-primary)]">
+                            {clamped.toFixed(0)}%{cd ? ` · ${cd}后重置` : ''}
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-[var(--pw-bg-subtle)] overflow-hidden">
+                          <div
+                            className={`h-full rounded-full ${barColor}`}
+                            style={{ width: `${clamped}%` }}
+                          />
+                        </div>
+                      </div>
+                    )
+                  })}
+                  {quota.credits_balance && (
+                    <div className="text-[12.5px] text-[var(--pw-text-muted)] flex justify-between pt-1 border-t border-[var(--pw-border)]/70">
+                      <span>Credits 余额</span>
+                      <span className="font-mono text-[var(--pw-text-primary)]">
+                        {quota.credits_balance}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="text-[12.5px] text-[var(--pw-text-muted)] leading-5">
+                  {quota?.error || quota?.summary || '暂无配额数据，点击右上角刷新或前往设置登录。'}
+                </div>
+              )}
+
+              <div className="pt-2 border-t border-[var(--pw-border)]/70 flex items-center justify-between text-xs">
+                <span className="text-[var(--pw-text-muted)] font-mono">
+                  {quota?.fetched_at ? new Date(quota.fetched_at).toLocaleTimeString() : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowQuotaCard(false)
+                    onOpenProviderSettings()
+                  }}
+                  className="inline-flex items-center gap-1 text-[var(--pw-text-secondary)] hover:text-[var(--pw-text-primary)]"
+                >
+                  <Settings className="w-3.5 h-3.5" />
+                  <span>管理 Provider</span>
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+    </>
+  )
+})
+
+function ContextRingIcon({ percent }: { percent: number }) {
+  const r = 5.5
+  const c = 2 * Math.PI * r
+  const clamped = Math.max(0, Math.min(100, percent))
+  const offset = c * (1 - clamped / 100)
+  const strokeClass =
+    clamped >= 90
+      ? 'stroke-rose-500'
+      : clamped >= 70
+        ? 'stroke-amber-500'
+        : 'stroke-emerald-500'
+  return (
+    <svg width="14" height="14" viewBox="0 0 14 14" className="shrink-0 -rotate-90">
+      <circle
+        cx="7"
+        cy="7"
+        r={r}
+        fill="none"
+        strokeWidth="2"
+        className="stroke-[var(--pw-border-strong)]"
+      />
+      <circle
+        cx="7"
+        cy="7"
+        r={r}
+        fill="none"
+        strokeWidth="2"
+        strokeDasharray={c}
+        strokeDashoffset={offset}
+        strokeLinecap="round"
+        className={strokeClass}
+      />
+    </svg>
+  )
+}
+
+export const AgentPane = memo(function AgentPane({
+  providers,
+  selectedProvider,
+  selectedModel,
+  effort,
+  mode,
+  running,
+  messages,
+  queuedMessages = EMPTY_QUEUED_ARRAY,
+  contextChip,
+  marks,
+  activeMarkId,
+  quota,
+  providerUsage,
+  slashCommands,
+  globalRules,
+  paperSummary,
+  sourceFiles = EMPTY_STRING_ARRAY,
+  blocks = EMPTY_BLOCKS_ARRAY,
+  bibEntries = EMPTY_BIB_ARRAY,
+  lang,
+  sendSignal = 0,
+  onChangeProvider,
+  onChangeModel,
+  onChangeEffort,
+  onChangeMode,
+  onClearContext,
+  onNewSession,
+  onSend,
+  onSteer,
+  onEnqueue,
+  onEditQueued,
+  onRemoveQueued,
+  onSteerQueued,
+  onEditAndResend,
+  onRetryMessage,
+  onUploadAttachment,
+  onToast,
+  onInterrupt,
+  onOpenDiff,
+  onRefreshQuota,
+  onOpenProviderSettings,
+  onSummarySaved,
+  onConvertFindingToMark,
+  onJumpToLocation,
+  onToggleMark,
+  onToggleAllMarks,
+  onEditMarkInstruction,
+  onDeleteMark,
+  onJumpToMark,
+}: AgentPaneProps) {
+  const [showSummaryModal, setShowSummaryModal] = useState(false)
+  const [summaryText, setSummaryText] = useState('')
+  const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
+
+  const currentProvider = useMemo(
+    () => providers.find((p) => p.id === selectedProvider) || providers[0],
+    [providers, selectedProvider],
+  )
+  const selectedModelObj = useMemo(
+    () => currentProvider?.models.find((m) => m.id === selectedModel) || currentProvider?.models[0],
+    [currentProvider, selectedModel],
+  )
+
+  const checkedOpenMarks = useMemo(
+    () => marks.filter((m) => m.status === 'open' && m.selected),
+    [marks],
+  )
+  const checkedMarkIds = useMemo(() => checkedOpenMarks.map((m) => m.id), [checkedOpenMarks])
+
+  // Dynamic reasoning effort options from live selected model
+  const effortOptions = useMemo(() => {
+    const raw = selectedModelObj?.supported_efforts || []
+    if (raw.length > 0) {
+      return raw.map((e) => ({
+        value: e.effort,
+        label: e.label || e.effort,
+        description: e.description || '',
+      }))
+    }
+    return DEFAULT_EFFORTS
+  }, [selectedModelObj])
+
+  // Auto-align effort when switching to a model whose supported efforts differ
+  useEffect(() => {
+    if (!effortOptions.length) return
+    if (!effortOptions.some((o) => o.value === effort)) {
+      const preferred =
+        selectedModelObj?.default_effort &&
+        effortOptions.some((o) => o.value === selectedModelObj.default_effort)
+          ? selectedModelObj.default_effort
+          : effortOptions[0].value
+      onChangeEffort(preferred)
+    }
+  }, [effortOptions, effort, selectedModelObj?.default_effort, onChangeEffort])
+
+  useEffect(() => {
+    scrollRef.current?.scrollTo?.({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
+  }, [messages])
+
+  // Base Context Window Token Breakdown (caches completed message tokens by ID; excludes composer draft)
+  const baseContext = useMemo<BaseContextBreakdown>(() => {
+    const systemTokens = 180 + estimateTokens(globalRules)
+    const summaryTokens = estimateTokens(paperSummary)
+    let historyTokens = 0
+    for (const m of messages) {
+      historyTokens += getCachedMessageTokens(m)
+    }
+    const selectionTokens = contextChip
+      ? estimateTokens(contextChip.raw_tex) +
+        estimateTokens(contextChip.surrounding_tex) +
+        estimateTokens(contextChip.selected_text)
+      : 0
+    const marksTokens = checkedOpenMarks.reduce(
+      (acc, m) => acc + estimateTokens(m.instruction) + estimateTokens(m.raw_tex) + 40,
+      0,
+    )
+    const reportedIn =
+      providerUsage && providerUsage.provider_id === selectedProvider
+        ? providerUsage.input_tokens
+        : 0
+    const limit =
+      (providerUsage && providerUsage.provider_id === selectedProvider && providerUsage.context_window) ||
+      selectedModelObj?.context_window ||
+      200000
+    return {
+      systemTokens,
+      summaryTokens,
+      historyTokens,
+      selectionTokens,
+      marksTokens,
+      reportedIn,
+      limit,
+      messageCount: messages.length,
+    }
+  }, [
+    globalRules,
+    paperSummary,
+    messages,
+    contextChip,
+    checkedOpenMarks,
+    providerUsage,
+    selectedProvider,
+    selectedModelObj?.context_window,
+  ])
+
+  const openSummary = async () => {
+    const res = await api.getSummary()
+    setSummaryText(res.content)
+    setShowSummaryModal(true)
+  }
+
+  const saveSummary = async () => {
+    await api.saveSummary(summaryText)
+    onSummarySaved(summaryText)
+    setShowSummaryModal(false)
+  }
 
   return (
     <div className="h-full flex flex-col bg-[var(--pw-bg-app)]">
@@ -539,230 +2266,22 @@ export function AgentPane({
           </div>
         )}
 
-        {messages.map((m) => {
-          if (m.role === 'user') {
-            return (
-              <div key={m.id} className="flex flex-col items-end gap-1.5">
-                {m.contextChip && (
-                  <div className="inline-flex items-center gap-1.5 max-w-full px-2.5 py-0.5 rounded-full border border-[var(--pw-border)] bg-[var(--pw-bg-surface)] text-xs font-mono text-[var(--pw-text-muted)]">
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                        PRECISION_LABEL[m.contextChip.confidence || 'exact'].dot
-                      }`}
-                    />
-                    <span className="truncate">
-                      {m.contextChip.file}:{m.contextChip.start_line}-{m.contextChip.end_line}
-                    </span>
-                  </div>
-                )}
-                <div className="max-w-[90%] rounded-2xl rounded-tr-sm bg-[var(--pw-bg-subtle)] border border-[var(--pw-border)] px-3.5 py-2.5 text-sm text-[var(--pw-text-primary)] whitespace-pre-wrap leading-relaxed">
-                  {m.text}
-                </div>
-              </div>
-            )
-          }
-
-          return (
-            <div key={m.id} className="space-y-2 pr-1">
-              {m.thoughts && (
-                <details className="group text-[12.5px] text-[var(--pw-text-muted)]">
-                  <summary className="list-none cursor-pointer select-none inline-flex items-center gap-1 hover:text-[var(--pw-text-primary)]">
-                    <ChevronRight className="w-3.5 h-3.5 transition-transform group-open:rotate-90" />
-                    <span>思考过程（{m.thoughts.length} 字）</span>
-                  </summary>
-                  <div className="mt-1.5 pl-3 border-l border-[var(--pw-border)] whitespace-pre-wrap max-h-40 overflow-auto text-[12.5px] leading-relaxed">
-                    {m.thoughts}
-                  </div>
-                </details>
-              )}
-
-              {m.tools && m.tools.length > 0 && (
-                <div className="space-y-1">
-                  {m.tools.map((tl, idx) => (
-                    <div
-                      key={idx}
-                      className="flex items-center gap-2 px-2.5 py-1.5 rounded-md bg-[var(--pw-bg-subtle)]/70 border border-[var(--pw-border)]/70 text-[12.5px] text-[var(--pw-text-secondary)]"
-                    >
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                          tl.status === 'error'
-                            ? 'bg-rose-500'
-                            : tl.status
-                              ? 'bg-emerald-500'
-                              : 'bg-zinc-400 animate-pulse'
-                        }`}
-                      />
-                      <span className="font-mono text-xs text-[var(--pw-text-primary)] shrink-0">
-                        {tl.name}
-                      </span>
-                      {tl.detail && (
-                        <span className="truncate text-[var(--pw-text-muted)] flex-1">{tl.detail}</span>
-                      )}
-                      {tl.status && (
-                        <span className="font-mono text-xs text-[var(--pw-text-muted)] shrink-0">
-                          {tl.status}
-                        </span>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <div className="pw-markdown text-sm text-[var(--pw-text-primary)]">
-                {m.text ? (
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                    {m.text.replace(/```pw-check-findings[\s\S]*?```/gi, '').trim()}
-                  </ReactMarkdown>
-                ) : m.status === 'streaming' ? (
-                  <span className="text-[var(--pw-text-muted)] text-[13px]">正在执行...</span>
-                ) : null}
-              </div>
-
-              {/* Structured /check Problem Cards with one-click [+ 转为 Mark] */}
-              {m.checkFindings && m.checkFindings.length > 0 && (
-                <div className="space-y-2 pt-1">
-                  <div className="text-xs font-medium text-[var(--pw-text-muted)] flex items-center justify-between">
-                    <span>核查问题卡片 ({m.checkFindings.length})</span>
-                    <span>点击「+ 转为 Mark」加入批注队列</span>
-                  </div>
-                  {m.checkFindings.map((f) => {
-                    const added = Boolean(convertedFindingIds[f.id])
-                    const dotClass =
-                      f.severity === 'error'
-                        ? 'bg-rose-500'
-                        : f.severity === 'warning'
-                          ? 'bg-amber-500'
-                          : 'bg-zinc-400'
-                    return (
-                      <div
-                        key={f.id}
-                        className="rounded-xl border border-[var(--pw-border)] bg-[var(--pw-bg-surface)] p-3 space-y-1.5"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-start gap-2 min-w-0">
-                            <span className={`w-2 h-2 rounded-full mt-1.5 shrink-0 ${dotClass}`} />
-                            <div className="min-w-0">
-                              <div className="font-medium text-[13px] text-[var(--pw-text-primary)] leading-snug">
-                                {f.title}
-                              </div>
-                              <div className="flex items-center gap-1.5 mt-1 flex-wrap">
-                                <span className="px-1.5 py-0.5 rounded bg-[var(--pw-bg-subtle)] border border-[var(--pw-border)] text-xs text-[var(--pw-text-muted)]">
-                                  {f.source === 'static' ? '静态扫描 · 0 tok' : 'Agent 核查'}
-                                </span>
-                                {f.file && (
-                                  <button
-                                    type="button"
-                                    onClick={() => onJumpToLocation?.(f.file, f.start_line)}
-                                    className="font-mono text-xs text-[var(--pw-text-muted)] hover:text-[var(--pw-text-primary)] underline-offset-2 hover:underline"
-                                  >
-                                    {f.file}:{f.start_line}
-                                    {f.end_line > f.start_line ? `-${f.end_line}` : ''}
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-                          </div>
-                          {onConvertFindingToMark && (
-                            <button
-                              type="button"
-                              disabled={added}
-                              onClick={async () => {
-                                await onConvertFindingToMark(f)
-                                setConvertedFindingIds((prev) => ({ ...prev, [f.id]: true }))
-                              }}
-                              className={`shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-xs font-medium transition-colors ${
-                                added
-                                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                                  : 'border-[var(--pw-border-strong)] bg-[var(--pw-bg-subtle)] hover:bg-[var(--pw-bg-hover)] text-[var(--pw-text-primary)]'
-                              }`}
-                            >
-                              {added ? (
-                                <>
-                                  <Check className="w-3.5 h-3.5" />
-                                  <span>已转 Mark</span>
-                                </>
-                              ) : (
-                                <>
-                                  <BookmarkPlus className="w-3.5 h-3.5" />
-                                  <span>+ 转为 Mark</span>
-                                </>
-                              )}
-                            </button>
-                          )}
-                        </div>
-                        <div className="text-[12.5px] text-[var(--pw-text-secondary)] leading-5 pl-4">
-                          {f.detail}
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-
-              {m.diffSummary && (
-                <button
-                  onClick={() => onOpenDiff(m.diffSummary!.turn_id)}
-                  className="w-full text-left rounded-xl border border-[var(--pw-border)] bg-[var(--pw-bg-surface)] hover:bg-[var(--pw-bg-hover)] p-3 transition-colors space-y-2"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 font-medium text-[var(--pw-text-primary)] text-[13px]">
-                      <GitCompare className="w-4 h-4 text-[var(--pw-text-muted)]" />
-                      <span>审阅变更 ({m.diffSummary.file_count} 文件)</span>
-                    </span>
-                    <div className="flex items-center gap-2 font-mono text-xs">
-                      {(m.diffSummary.added_lines !== undefined ||
-                        m.diffSummary.removed_lines !== undefined) && (
-                        <span className="inline-flex items-center gap-1">
-                          <span className="text-emerald-600 dark:text-emerald-400">
-                            +{m.diffSummary.added_lines ?? 0}
-                          </span>
-                          <span className="text-rose-600 dark:text-rose-400">
-                            -{m.diffSummary.removed_lines ?? 0}
-                          </span>
-                        </span>
-                      )}
-                      <span
-                        className={`w-2 h-2 rounded-full ${
-                          m.diffSummary.build_status === 'ok' ? 'bg-emerald-500' : 'bg-rose-500'
-                        }`}
-                        title={
-                          m.diffSummary.build_status === 'ok'
-                            ? 'Staging 编译通过'
-                            : 'Staging 编译报错'
-                        }
-                      />
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {(m.diffSummary.file_stats || m.diffSummary.files.map((f) => ({ file: f }))).map(
-                      (item: any) => (
-                        <span
-                          key={item.file}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--pw-bg-subtle)] border border-[var(--pw-border)] font-mono text-xs text-[var(--pw-text-secondary)]"
-                        >
-                          <span>{item.file}</span>
-                          {item.added !== undefined && (
-                            <span className="text-emerald-600 dark:text-emerald-400">
-                              +{item.added}
-                            </span>
-                          )}
-                          {item.removed !== undefined && (
-                            <span className="text-rose-600 dark:text-rose-400">
-                              -{item.removed}
-                            </span>
-                          )}
-                        </span>
-                      ),
-                    )}
-                  </div>
-                </button>
-              )}
-            </div>
-          )
-        })}
+        {messages.map((m) => (
+          <ChatMessageRow
+            key={m.id}
+            m={m}
+            running={running}
+            onOpenDiff={onOpenDiff}
+            onJumpToLocation={onJumpToLocation}
+            onConvertFindingToMark={onConvertFindingToMark}
+            onEditAndResend={onEditAndResend}
+            onRetryMessage={onRetryMessage}
+            onPreviewImage={setPreviewImageUrl}
+          />
+        ))}
       </div>
 
-      {/* Collapsible Batch Marks Queue + Slash Autocomplete + Floating Island Composer + Bottom Telemetry Bar */}
+      {/* Collapsible Batch Marks Queue + Isolated Composer & Telemetry Bar */}
       <div className="shrink-0 p-3 pt-1 space-y-2 relative">
         <MarksQueue
           marks={marks}
@@ -774,509 +2293,71 @@ export function AgentPane({
           onJumpToMark={onJumpToMark}
         />
 
-        {/* Slash Command Autocomplete Popup */}
-        {slashMatches.length > 0 && (
-          <div className="rounded-xl border border-[var(--pw-border-strong)] bg-[var(--pw-bg-elevated)] shadow-xl p-1.5 space-y-0.5 max-h-56 overflow-y-auto">
-            <div className="px-2 py-1 text-xs text-[var(--pw-text-muted)] flex items-center gap-1.5">
-              <Terminal className="w-3.5 h-3.5" />
-              <span>斜杠指令模板（↑↓ 选择，Enter/Tab 应用）</span>
-            </div>
-            {slashMatches.map((cmd, i) => (
-              <button
-                key={cmd.id}
-                type="button"
-                onMouseDown={(e) => {
-                  e.preventDefault()
-                  applySlashCommand(cmd)
-                }}
-                className={`w-full text-left px-2.5 py-2 rounded-lg flex items-start justify-between gap-2 text-sm transition-colors ${
-                  i === slashIdx
-                    ? 'bg-[var(--pw-bg-hover)] text-[var(--pw-text-primary)]'
-                    : 'text-[var(--pw-text-secondary)] hover:bg-[var(--pw-bg-hover)]'
-                }`}
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="font-mono font-semibold text-[var(--pw-text-primary)]">
-                      {cmd.command}
-                    </span>
-                    <span className="text-[13px] font-medium">{cmd.label}</span>
-                  </div>
-                  {cmd.description && (
-                    <div className="text-xs text-[var(--pw-text-muted)] truncate mt-0.5">
-                      {cmd.description}
-                    </div>
-                  )}
-                </div>
-                <span className="px-2 py-0.5 rounded-full border border-[var(--pw-border)] bg-[var(--pw-bg-subtle)] text-xs shrink-0">
-                  {cmd.mode === 'ask' ? '提问' : '改稿'}
-                </span>
-              </button>
-            ))}
-          </div>
-        )}
-
-        {/* @ Reference Autocomplete Popup (.tex files, sections, .bib citations) */}
-        {slashMatches.length === 0 && mentionState && mentionState.items.length > 0 && (
-          <div className="rounded-xl border border-[var(--pw-border-strong)] bg-[var(--pw-bg-elevated)] shadow-xl p-1.5 space-y-0.5 max-h-60 overflow-y-auto">
-            <div className="px-2 py-1 text-xs text-[var(--pw-text-muted)] flex items-center gap-1.5">
-              <AtSign className="w-3.5 h-3.5" />
-              <span>引用文件、章节或 .bib 文献（↑↓ 选择，Enter/Tab 插入）</span>
-            </div>
-            {mentionState.items.map((item, i) => (
-              <button
-                key={item.id}
-                type="button"
-                onMouseDown={(e) => {
-                  e.preventDefault()
-                  applyMention(item.insertText)
-                }}
-                className={`w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 text-sm transition-colors ${
-                  i === mentionIdx
-                    ? 'bg-[var(--pw-bg-hover)] text-[var(--pw-text-primary)]'
-                    : 'text-[var(--pw-text-secondary)] hover:bg-[var(--pw-bg-hover)]'
-                }`}
-              >
-                <div className="flex items-center gap-2 min-w-0">
-                  {item.kind === 'file' ? (
-                    <FileCode2 className="w-4 h-4 text-[var(--pw-text-muted)] shrink-0" />
-                  ) : item.kind === 'section' ? (
-                    <ListTree className="w-4 h-4 text-[var(--pw-text-muted)] shrink-0" />
-                  ) : (
-                    <BookOpen className="w-4 h-4 text-[var(--pw-text-muted)] shrink-0" />
-                  )}
-                  <div className="min-w-0">
-                    <div className="truncate font-medium text-[var(--pw-text-primary)]">
-                      {item.label}
-                    </div>
-                    <div className="truncate text-xs text-[var(--pw-text-muted)]">
-                      {item.detail}
-                    </div>
-                  </div>
-                </div>
-                <span className="text-xs font-mono px-2 py-0.5 rounded bg-[var(--pw-bg-subtle)] border border-[var(--pw-border)] shrink-0">
-                  {item.kind === 'file' ? '文件' : item.kind === 'section' ? '章节' : '文献'}
-                </span>
-              </button>
-            ))}
-          </div>
-        )}
-
-        {/* Floating Island Composer */}
-        <div className="rounded-2xl border border-[var(--pw-border)] bg-[var(--pw-bg-elevated)] shadow-sm focus-within:border-[var(--pw-border-strong)] transition-colors">
-          {(contextChip || checkedOpenMarks.length > 0) && (
-            <div className="px-3 pt-2.5 pb-1 flex items-center gap-1.5 flex-wrap">
-              {checkedOpenMarks.length > 0 && (
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border border-[var(--pw-border)] bg-[var(--pw-bg-subtle)] text-xs text-[var(--pw-text-primary)]">
-                  <Bookmark className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-                  <span>
-                    批量打包 {checkedOpenMarks.length} 条批注（
-                    {checkedOpenMarks
-                      .slice(0, 4)
-                      .map((m) => `#${m.mark_no}`)
-                      .join(' ')}
-                    {checkedOpenMarks.length > 4 ? '…' : ''}）
-                  </span>
-                </div>
-              )}
-
-              {contextChip && (
-                <div
-                  className="inline-flex items-center gap-1.5 max-w-full px-2.5 py-0.5 rounded-full border border-[var(--pw-border)] bg-[var(--pw-bg-subtle)] text-xs text-[var(--pw-text-primary)]"
-                  title={contextChip.confidence_reason || ''}
-                >
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                      PRECISION_LABEL[contextChip.confidence || 'exact'].dot
-                    }`}
-                  />
-                  <span className="text-xs text-[var(--pw-text-muted)] shrink-0">
-                    {PRECISION_LABEL[contextChip.confidence || 'exact'].text}
-                  </span>
-                  <span className="font-mono text-xs shrink-0">
-                    {contextChip.file}:{contextChip.start_line}-{contextChip.end_line}
-                  </span>
-                  {contextChip.selected_text && (
-                    <span className="truncate text-[var(--pw-text-muted)] max-w-[140px]">
-                      “{contextChip.selected_text}”
-                    </span>
-                  )}
-                  <button
-                    onClick={onClearContext}
-                    className="ml-0.5 text-[var(--pw-text-muted)] hover:text-[var(--pw-text-primary)] shrink-0"
-                    title="移除划词上下文"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-
-          <textarea
-            ref={textareaRef}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (slashMatches.length > 0) {
-                if (e.key === 'ArrowDown') {
-                  e.preventDefault()
-                  setSlashIdx((i) => (i + 1) % slashMatches.length)
-                  return
-                }
-                if (e.key === 'ArrowUp') {
-                  e.preventDefault()
-                  setSlashIdx((i) => (i - 1 + slashMatches.length) % slashMatches.length)
-                  return
-                }
-                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
-                  e.preventDefault()
-                  applySlashCommand(slashMatches[slashIdx] || slashMatches[0])
-                  return
-                }
-                if (e.key === 'Escape') {
-                  e.preventDefault()
-                  setInput('')
-                  return
-                }
-              }
-              if (slashMatches.length === 0 && mentionState && mentionState.items.length > 0) {
-                if (e.key === 'ArrowDown') {
-                  e.preventDefault()
-                  setMentionIdx((i) => (i + 1) % mentionState.items.length)
-                  return
-                }
-                if (e.key === 'ArrowUp') {
-                  e.preventDefault()
-                  setMentionIdx((i) => (i - 1 + mentionState.items.length) % mentionState.items.length)
-                  return
-                }
-                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
-                  e.preventDefault()
-                  applyMention((mentionState.items[mentionIdx] || mentionState.items[0]).insertText)
-                  return
-                }
-              }
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault()
-                handleSubmit()
-              }
-            }}
-            rows={3}
-            placeholder={
-              checkedOpenMarks.length > 0
-                ? '可留空直接按 Enter 批量发送已勾选批注，或输入 / 呼出指令模板...'
-                : mode === 'edit'
-                  ? '描述需要修改的 LaTeX 内容，或输入 / 呼出模板（Enter 发送）...'
-                  : '针对当前论文提问（只读模式，不创建 Staging 副本）...'
-            }
-            className="w-full resize-none bg-transparent px-3.5 py-2.5 text-sm text-[var(--pw-text-primary)] placeholder:text-[var(--pw-text-muted)] focus:outline-none leading-6"
-          />
-
-          {/* Embedded Composer Control Bar */}
-          <div className="px-2.5 pb-2.5 pt-1.5 flex items-center justify-between gap-1.5 flex-wrap border-t border-[var(--pw-border)]/60">
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <SelectMenu
-                value={selectedProvider}
-                options={providerOptions}
-                onChange={onChangeProvider}
-                side="top"
-                maxLabelWidth="max-w-[84px]"
-                title="切换 Agent Provider"
-              />
-              <SelectMenu
-                value={selectedModel}
-                options={modelOptions}
-                onChange={onChangeModel}
-                side="top"
-                maxLabelWidth="max-w-[110px]"
-                title="切换实时模型"
-              />
-              <SelectMenu
-                value={effort}
-                options={effortOptions}
-                onChange={onChangeEffort}
-                side="top"
-                maxLabelWidth="max-w-[84px]"
-                title="模型推理强度（随当前模型动态适配）"
-              />
-            </div>
-
-            <div className="flex items-center gap-1.5 ml-auto">
-              <div className="inline-flex bg-[var(--pw-bg-subtle)] rounded-full border border-[var(--pw-border)] p-0.5 text-[12.5px]">
-                <button
-                  type="button"
-                  onClick={() => onChangeMode('edit')}
-                  className={`px-2.5 py-1 rounded-full font-medium transition-colors ${
-                    mode === 'edit'
-                      ? 'bg-[var(--pw-bg-surface)] text-[var(--pw-text-primary)] shadow-2xs'
-                      : 'text-[var(--pw-text-muted)] hover:text-[var(--pw-text-primary)]'
-                  }`}
-                >
-                  {t(lang, 'editMode')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onChangeMode('ask')}
-                  className={`px-2.5 py-1 rounded-full font-medium transition-colors ${
-                    mode === 'ask'
-                      ? 'bg-[var(--pw-bg-surface)] text-[var(--pw-text-primary)] shadow-2xs'
-                      : 'text-[var(--pw-text-muted)] hover:text-[var(--pw-text-primary)]'
-                  }`}
-                >
-                  {t(lang, 'askMode')}
-                </button>
-              </div>
-
-              {running ? (
-                <button
-                  type="button"
-                  onClick={onInterrupt}
-                  className="w-8 h-8 rounded-full bg-rose-600 text-white hover:bg-rose-700 flex items-center justify-center shrink-0 transition-colors"
-                  title="停止执行"
-                >
-                  <Square className="w-3.5 h-3.5 fill-current" />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleSubmit}
-                  disabled={!canSend}
-                  className="w-8 h-8 rounded-full bg-[var(--pw-accent)] text-[var(--pw-accent-fg)] hover:opacity-90 disabled:opacity-35 flex items-center justify-center shrink-0 transition-opacity"
-                  title={
-                    checkedOpenMarks.length > 0
-                      ? `打包发送 ${checkedOpenMarks.length} 条批注（Enter）`
-                      : '发送（Enter）'
-                  }
-                >
-                  <ArrowUp className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Bottom Telemetry Status Bar: Context Window Meter (Left) & Live Provider Quota (Right) */}
-        <div className="px-1 pt-0.5 flex items-center justify-between gap-2 text-xs relative">
-          {/* Context Window Meter Trigger */}
-          <button
-            type="button"
-            onClick={() => {
-              setShowContextCard((v) => !v)
-              setShowQuotaCard(false)
-            }}
-            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full hover:bg-[var(--pw-bg-hover)] text-[var(--pw-text-secondary)] hover:text-[var(--pw-text-primary)] transition-colors font-mono text-[12.5px]"
-            title={t(lang, 'contextWindow')}
-          >
-            <ContextRingIcon percent={contextBreakdown.pct} />
-            <span>
-              {formatCompactTokens(contextBreakdown.effective)} /{' '}
-              {formatCompactTokens(contextBreakdown.limit)} ({contextBreakdown.pct.toFixed(0)}%)
-            </span>
-          </button>
-
-          {/* Live Quota Telemetry Capsule */}
-          <button
-            type="button"
-            onClick={() => {
-              setShowQuotaCard((v) => !v)
-              setShowContextCard(false)
-            }}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border font-mono text-[12.5px] transition-colors max-w-[60%] ${
-              quotaPillInfo.level === 'danger'
-                ? 'border-rose-500/50 bg-rose-500/10 text-rose-600 dark:text-rose-400'
-                : quotaPillInfo.level === 'warn'
-                  ? 'border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                  : 'border-[var(--pw-border)] bg-[var(--pw-bg-surface)] text-[var(--pw-text-secondary)] hover:bg-[var(--pw-bg-hover)]'
-            }`}
-            title={t(lang, 'quotaTelemetry')}
-          >
-            <Gauge className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">{quotaPillInfo.text}</span>
-          </button>
-
-          {/* Popover: Context Breakdown Card */}
-          {showContextCard && (
-            <>
-              <div className="fixed inset-0 z-40" onClick={() => setShowContextCard(false)} />
-              <div className="absolute left-0 bottom-9 z-50 w-[310px] rounded-xl border border-[var(--pw-border-strong)] bg-[var(--pw-bg-elevated)] shadow-2xl p-4 space-y-3 text-[13px]">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-[var(--pw-text-primary)]">
-                    {t(lang, 'contextWindow')}
-                  </span>
-                  <span className="font-mono text-xs text-[var(--pw-text-muted)]">
-                    {contextBreakdown.pct.toFixed(1)}%
-                  </span>
-                </div>
-
-                <div className="h-1.5 w-full rounded-full bg-[var(--pw-bg-subtle)] overflow-hidden">
-                  <div
-                    className={`h-full rounded-full ${
-                      contextBreakdown.pct >= 90
-                        ? 'bg-rose-500'
-                        : contextBreakdown.pct >= 70
-                          ? 'bg-amber-500'
-                          : 'bg-emerald-500'
-                    }`}
-                    style={{ width: `${Math.max(2, contextBreakdown.pct)}%` }}
-                  />
-                </div>
-
-                <div className="space-y-1.5 text-[12.5px] text-[var(--pw-text-secondary)]">
-                  <div className="flex justify-between">
-                    <span>系统提示词与全局规则</span>
-                    <span className="font-mono">{formatCompactTokens(contextBreakdown.systemTokens)}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>PAPER_SUMMARY.md 摘要</span>
-                    <span className="font-mono">{formatCompactTokens(contextBreakdown.summaryTokens)}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>本会话历史消息 ({messages.length})</span>
-                    <span className="font-mono">{formatCompactTokens(contextBreakdown.historyTokens)}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>当前划词选区上下文</span>
-                    <span className="font-mono">{formatCompactTokens(contextBreakdown.selectionTokens)}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>已勾选批注队列 ({checkedOpenMarks.length})</span>
-                    <span className="font-mono">{formatCompactTokens(contextBreakdown.marksTokens)}</span>
-                  </div>
-                  {contextBreakdown.reportedIn > 0 && (
-                    <div className="flex justify-between pt-1 border-t border-[var(--pw-border)]/70 text-[var(--pw-text-primary)]">
-                      <span>Provider 上轮实测输入</span>
-                      <span className="font-mono">{formatCompactTokens(contextBreakdown.reportedIn)}</span>
-                    </div>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    onNewSession()
-                    setShowContextCard(false)
-                  }}
-                  className="w-full inline-flex items-center justify-center gap-1.5 h-[34px] px-3 rounded-lg border border-[var(--pw-border)] bg-[var(--pw-bg-surface)] hover:bg-[var(--pw-bg-hover)] text-[13px] font-medium text-[var(--pw-text-primary)]"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>{t(lang, 'releaseContext')}</span>
-                </button>
-              </div>
-            </>
-          )}
-
-          {/* Popover: Live Provider Quota Card */}
-          {showQuotaCard && (
-            <>
-              <div className="fixed inset-0 z-40" onClick={() => setShowQuotaCard(false)} />
-              <div className="absolute right-0 bottom-9 z-50 w-[320px] rounded-xl border border-[var(--pw-border-strong)] bg-[var(--pw-bg-elevated)] shadow-2xl p-4 space-y-3 text-[13px]">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="font-semibold text-[var(--pw-text-primary)] truncate">
-                      {currentProvider?.name || selectedProvider}
-                    </span>
-                    {quota?.plan_type && (
-                      <span className="px-2 py-0.5 rounded-full border border-[var(--pw-border)] bg-[var(--pw-bg-subtle)] font-mono text-xs uppercase text-[var(--pw-text-secondary)]">
-                        {quota.plan_type}
-                      </span>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleRefreshQuotaClick}
-                    disabled={refreshingQuota}
-                    className="p-1.5 rounded-md hover:bg-[var(--pw-bg-hover)] text-[var(--pw-text-muted)] hover:text-[var(--pw-text-primary)]"
-                    title="刷新实时配额"
-                  >
-                    <RefreshCw className={`w-4 h-4 ${refreshingQuota ? 'animate-spin' : ''}`} />
-                  </button>
-                </div>
-
-                {selectedProvider === 'openai-compat' ? (
-                  <div className="space-y-1.5 text-[12.5px] text-[var(--pw-text-secondary)]">
-                    <div className="flex justify-between">
-                      <span>本会话累计输入 Token</span>
-                      <span className="font-mono text-[var(--pw-text-primary)]">
-                        {(quota?.session_input_tokens ?? 0).toLocaleString()}
-                      </span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>本会话累计输出 Token</span>
-                      <span className="font-mono text-[var(--pw-text-primary)]">
-                        {(quota?.session_output_tokens ?? 0).toLocaleString()}
-                      </span>
-                    </div>
-                  </div>
-                ) : selectedProvider === 'agy' && quota ? (
-                  <AgyQuotaDetails quota={quota} />
-                ) : quota?.primary || quota?.secondary ? (
-                  <div className="space-y-2.5">
-                    {[quota.primary, quota.secondary].filter(Boolean).map((win, idx) => {
-                      if (!win) return null
-                      const clamped = Math.max(0, Math.min(100, win.used_percent))
-                      const barColor =
-                        clamped >= 95
-                          ? 'bg-rose-500'
-                          : clamped >= 80
-                            ? 'bg-amber-500'
-                            : 'bg-emerald-500'
-                      const cd = formatResetCountdown(win.resets_at)
-                      return (
-                        <div key={idx} className="space-y-1">
-                          <div className="flex items-center justify-between text-[12.5px]">
-                            <span className="text-[var(--pw-text-secondary)] font-medium">
-                              {win.label} 限额窗口
-                            </span>
-                            <span className="font-mono text-[var(--pw-text-primary)]">
-                              {clamped.toFixed(0)}%{cd ? ` · ${cd}后重置` : ''}
-                            </span>
-                          </div>
-                          <div className="h-1.5 w-full rounded-full bg-[var(--pw-bg-subtle)] overflow-hidden">
-                            <div
-                              className={`h-full rounded-full ${barColor}`}
-                              style={{ width: `${clamped}%` }}
-                            />
-                          </div>
-                        </div>
-                      )
-                    })}
-                    {quota.credits_balance && (
-                      <div className="text-[12.5px] text-[var(--pw-text-muted)] flex justify-between pt-1 border-t border-[var(--pw-border)]/70">
-                        <span>Credits 余额</span>
-                        <span className="font-mono text-[var(--pw-text-primary)]">
-                          {quota.credits_balance}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="text-[12.5px] text-[var(--pw-text-muted)] leading-5">
-                    {quota?.error || quota?.summary || '暂无配额数据，点击右上角刷新或前往设置登录。'}
-                  </div>
-                )}
-
-                <div className="pt-2 border-t border-[var(--pw-border)]/70 flex items-center justify-between text-xs">
-                  <span className="text-[var(--pw-text-muted)] font-mono">
-                    {quota?.fetched_at ? new Date(quota.fetched_at).toLocaleTimeString() : ''}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowQuotaCard(false)
-                      onOpenProviderSettings()
-                    }}
-                    className="inline-flex items-center gap-1 text-[var(--pw-text-secondary)] hover:text-[var(--pw-text-primary)]"
-                  >
-                    <Settings className="w-3.5 h-3.5" />
-                    <span>管理 Provider</span>
-                  </button>
-                </div>
-              </div>
-            </>
-          )}
-        </div>
+        <AgentComposer
+          providers={providers}
+          currentProvider={currentProvider}
+          selectedProvider={selectedProvider}
+          selectedModel={selectedModel}
+          effort={effort}
+          effortOptions={effortOptions}
+          mode={mode}
+          running={running}
+          queuedMessages={queuedMessages}
+          contextChip={contextChip}
+          checkedOpenMarks={checkedOpenMarks}
+          checkedMarkIds={checkedMarkIds}
+          quota={quota}
+          baseContext={baseContext}
+          slashCommands={slashCommands}
+          sourceFiles={sourceFiles}
+          blocks={blocks}
+          bibEntries={bibEntries}
+          lang={lang}
+          sendSignal={sendSignal}
+          onChangeProvider={onChangeProvider}
+          onChangeModel={onChangeModel}
+          onChangeEffort={onChangeEffort}
+          onChangeMode={onChangeMode}
+          onClearContext={onClearContext}
+          onNewSession={onNewSession}
+          onSend={onSend}
+          onSteer={onSteer}
+          onEnqueue={onEnqueue}
+          onEditQueued={onEditQueued}
+          onRemoveQueued={onRemoveQueued}
+          onSteerQueued={onSteerQueued}
+          onUploadAttachment={onUploadAttachment}
+          onPreviewImage={setPreviewImageUrl}
+          onToast={onToast}
+          onInterrupt={onInterrupt}
+          onRefreshQuota={onRefreshQuota}
+          onOpenProviderSettings={onOpenProviderSettings}
+        />
       </div>
+
+      {/* Image Attachment Lightbox Preview */}
+      {previewImageUrl && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[1px] flex items-center justify-center p-6"
+          onClick={() => setPreviewImageUrl(null)}
+        >
+          <div className="relative max-w-[90vw] max-h-[88vh]" onClick={(e) => e.stopPropagation()}>
+            <img
+              src={previewImageUrl}
+              alt="附件预览"
+              className="max-w-[88vw] max-h-[84vh] rounded-xl shadow-2xl border border-white/15 bg-zinc-950 object-contain"
+            />
+            <button
+              type="button"
+              onClick={() => setPreviewImageUrl(null)}
+              className="absolute -top-3 -right-3 w-8 h-8 rounded-full bg-zinc-900 text-white hover:bg-zinc-800 border border-white/20 flex items-center justify-center shadow-lg"
+              title="关闭预览"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* PAPER_SUMMARY.md Modal */}
       {showSummaryModal && (
@@ -1322,4 +2403,4 @@ export function AgentPane({
       )}
     </div>
   )
-}
+})

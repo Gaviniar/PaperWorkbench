@@ -54,17 +54,50 @@ interface TranslationPaneProps {
   onClickMarkBadge: (mark: MarkItem) => void
 }
 
+const KATEX_CACHE_LIMIT = 1000
+const katexCache = new Map<string, string>()
+const macrosSigCache = new WeakMap<Record<string, string>, string>()
+const EMPTY_BIB_MAP: Record<string, BibEntry> = {}
+
+function getMacrosSignature(macros: Record<string, string>): string {
+  let sig = macrosSigCache.get(macros)
+  if (sig !== undefined) return sig
+  const keys = Object.keys(macros)
+  if (keys.length === 0) {
+    sig = ''
+  } else {
+    keys.sort()
+    sig = keys.map((k) => `${k}=${macros[k]}`).join('\x01')
+  }
+  macrosSigCache.set(macros, sig)
+  return sig
+}
+
 function renderKatexHtml(expr: string, macros: Record<string, string>, displayMode: boolean): string {
+  const cacheKey = `${displayMode ? '1' : '0'}\0${getMacrosSignature(macros)}\0${expr}`
+  const cached = katexCache.get(cacheKey)
+  if (cached !== undefined) {
+    katexCache.delete(cacheKey)
+    katexCache.set(cacheKey, cached)
+    return cached
+  }
+  let html: string
   try {
-    return katex.renderToString(expr, {
+    html = katex.renderToString(expr, {
       displayMode,
       throwOnError: false,
       strict: 'ignore',
       macros: { ...macros },
     })
   } catch {
-    return expr.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+    html = expr.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
   }
+  katexCache.set(cacheKey, html)
+  if (katexCache.size > KATEX_CACHE_LIMIT) {
+    const oldest = katexCache.keys().next().value
+    if (oldest !== undefined) katexCache.delete(oldest)
+  }
+  return html
 }
 
 function SegmentRenderer({
@@ -135,10 +168,10 @@ function SegmentRenderer({
   )
 }
 
-export function TranslationPane({
+export const TranslationPane = memo(function TranslationPane({
   blocks,
   macros,
-  bibMap = {},
+  bibMap = EMPTY_BIB_MAP,
   activeBlockId,
   marks,
   activeMarkId,
@@ -489,7 +522,7 @@ export function TranslationPane({
               if (lo && (lo === blocks.length || targetY - top(lo - 1) < top(lo) - targetY)) lo--
               const bestBlk = blocks[lo]
               if (bestBlk) onVisibleBlockScroll(bestBlk)
-            }, 220)
+            }, 90)
           }
         }}
       >
@@ -637,7 +670,7 @@ export function TranslationPane({
       )}
     </div>
   )
-}
+})
 
 const NO_MARKS: MarkItem[] = []
 type ReadingActions = Pick<TranslationPaneProps, 'onBlockClick' | 'onTranslateBlocks' | 'onSelectForAgent' |

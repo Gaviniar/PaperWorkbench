@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import * as pdfjsLib from 'pdfjs-dist'
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import {
@@ -37,12 +37,13 @@ interface PdfPaneProps {
   pdfColorMode?: PdfColorMode
   darkFilter?: boolean
   highlightBoxes: HighlightBox[]
+  scrollTarget?: { page: number; top: number; seq: number } | null
   marks: MarkItem[]
   activeMarkId: number | null
   lang?: UiLanguage
   scrollSyncLocked?: boolean
   onChangePdfColorMode?: (mode: PdfColorMode) => void
-  onActivePageChange?: (page: number, totalPages: number) => void
+  onActivePageChange?: (page: number, totalPages: number, topPt?: number) => void
   onSelectForAgent: (ctx: SelectionContext, mode: 'edit' | 'ask') => void
   onLockMcpSelection: (ctx: SelectionContext) => void
   onRequestMark: (draft: MarkDraft) => void
@@ -76,7 +77,7 @@ const PRECISION_META: Record<PrecisionLevel, { label: string; dot: string }> = {
   ambiguous: { label: '待确认', dot: 'bg-rose-500' },
 }
 
-export function PdfPane({
+export const PdfPane = memo(function PdfPane({
   projectRoot,
   pdfVersion,
   pdfReady,
@@ -85,6 +86,7 @@ export function PdfPane({
   pdfColorMode = 'auto',
   darkFilter = true,
   highlightBoxes,
+  scrollTarget = null,
   marks,
   activeMarkId,
   lang = 'zh',
@@ -132,6 +134,45 @@ export function PdfPane({
   scrollSyncLockedRef.current = scrollSyncLocked
   const onActivePageChangeRef = useRef(onActivePageChange)
   onActivePageChangeRef.current = onActivePageChange
+  const scrollAnchorTimerRef = useRef<number | null>(null)
+
+  const reportViewportAnchor = useCallback(
+    (fallbackPage?: number) => {
+      if (!scrollSyncLockedRef.current || Date.now() <= programmaticScrollUntilRef.current) return
+      const root = containerRef.current
+      if (!root || !numPages) return
+      const view = root.getBoundingClientRect()
+      const anchorY = view.top + 80
+      let bestPage = fallbackPage ?? currentPage
+      let bestTopPt = 0
+      let matched = false
+      for (let p = 1; p <= numPages; p++) {
+        const el = pageRefs.current.get(p)
+        if (!el) continue
+        const rect = el.getBoundingClientRect()
+        if (rect.bottom >= anchorY) {
+          const zoom = rect.width / el.offsetWidth || 1
+          bestPage = p
+          bestTopPt = Math.max(0, (anchorY - rect.top) / (zoom * Math.max(0.1, displayScale.current)))
+          matched = true
+          break
+        }
+      }
+      if (!matched && fallbackPage) {
+        bestPage = fallbackPage
+      }
+      onActivePageChangeRef.current?.(bestPage, numPages, Number(bestTopPt.toFixed(1)))
+    },
+    [currentPage, numPages],
+  )
+
+  useEffect(() => {
+    return () => {
+      if (scrollAnchorTimerRef.current !== null) {
+        window.clearTimeout(scrollAnchorTimerRef.current)
+      }
+    }
+  }, [])
 
   // Wheel gestures resize the page boxes immediately. Rasterization waits for the gesture to settle.
   useLayoutEffect(() => {
@@ -149,7 +190,7 @@ export function PdfPane({
 
   useEffect(() => {
     if (scale === paintScale) return
-    const id = setTimeout(() => setPaintScale(scale), 140)
+    const id = setTimeout(() => setPaintScale(scale), 180)
     return () => clearTimeout(id)
   }, [scale, paintScale])
 
@@ -245,6 +286,7 @@ export function PdfPane({
           if (avail > 140) {
             const initScale = Math.min(2.4, Math.max(0.55, Number((avail / vp1.width).toFixed(3))))
             setScale(initScale)
+            setPaintScale(initScale)
           }
         }
         setPdfDoc(doc)
@@ -272,24 +314,25 @@ export function PdfPane({
 
   useEffect(() => {
     if (!fitWidth || !containerRef.current) return
-    let timer: number | null = null
+    let rafId = 0
     const computeScale = () => {
+      rafId = 0
       const el = containerRef.current
       if (!el) return
       const avail = el.clientWidth - 40
       if (avail > 140 && defaultPageSize.width > 0) {
         const next = Math.min(2.4, Math.max(0.55, Number((avail / defaultPageSize.width).toFixed(3))))
-        setScale((prev) => (Math.abs(prev - next) >= 0.015 ? next : prev))
+        setScale((prev) => (Math.abs(prev - next) >= 0.008 ? next : prev))
       }
     }
     computeScale()
+    // Track panel width immediately via rAF for silky CSS scaling; PDF.js rasterization debounces on paintScale (180ms).
     const ro = new ResizeObserver(() => {
-      if (timer !== null) window.clearTimeout(timer)
-      timer = window.setTimeout(computeScale, 65)
+      if (!rafId) rafId = requestAnimationFrame(computeScale)
     })
     ro.observe(containerRef.current)
     return () => {
-      if (timer !== null) window.clearTimeout(timer)
+      if (rafId) cancelAnimationFrame(rafId)
       ro.disconnect()
     }
   }, [fitWidth, defaultPageSize.width])
@@ -311,7 +354,7 @@ export function PdfPane({
           setCurrentPage(sorted[0])
           setPageInput(String(sorted[0]))
           if (scrollSyncLockedRef.current && Date.now() > programmaticScrollUntilRef.current) {
-            onActivePageChangeRef.current?.(sorted[0], numPages)
+            reportViewportAnchor(sorted[0])
           }
         }
       },
@@ -459,6 +502,20 @@ export function PdfPane({
     drawQueue.current = [...targets]
     kickRenderer.current()
   }, [pdfDoc, numPages, visiblePages, scale, paintScale, pdfVersion, pixelRatio])
+
+  useEffect(() => {
+    if (!scrollTarget || scrollTarget.page <= 0) return
+    const wrapper = pageRefs.current.get(scrollTarget.page)
+    const root = containerRef.current
+    if (wrapper && root) {
+      programmaticScrollUntilRef.current = Date.now() + 700
+      const page = wrapper.getBoundingClientRect()
+      const view = root.getBoundingClientRect()
+      const zoom = page.width / wrapper.offsetWidth || 1
+      const top = root.scrollTop + (page.top - view.top) / zoom + scrollTarget.top * displayScale.current - 140
+      root.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
+    }
+  }, [scrollTarget, numPages])
 
   useEffect(() => {
     if (!highlightBoxes.length) return
@@ -714,32 +771,6 @@ export function PdfPane({
 
   return (
     <div className="h-full flex flex-col bg-[var(--pw-pdf-canvas-bg)] relative">
-      {/* Hidden SVG Color Remapping Filters (Zotero 7 Dark Charcoal & Warm Sepia) */}
-      <svg aria-hidden="true" className="absolute w-0 h-0 overflow-hidden pointer-events-none">
-        <defs>
-          <filter id="pw-zotero-dark-filter" colorInterpolationFilters="sRGB">
-            <feColorMatrix
-              type="matrix"
-              values="
-                0.792 0     0     0 0.102
-                0     0.788 0     0 0.106
-                0     0     0.788 0 0.118
-                0     0     0     1 0"
-            />
-          </filter>
-          <filter id="pw-sepia-filter" colorInterpolationFilters="sRGB">
-            <feColorMatrix
-              type="matrix"
-              values="
-                0.784 0     0     0 0.173
-                0     0.784 0     0 0.141
-                0     0     0.741 0 0.106
-                0     0     0     1 0"
-            />
-          </filter>
-        </defs>
-      </svg>
-
       {/* Slim minimalist sub-header */}
       <div className="h-11 shrink-0 bg-[var(--pw-bg-surface)] border-b border-[var(--pw-border)] px-3.5 flex items-center justify-between gap-2 text-sm text-[var(--pw-text-secondary)]">
         <div className="flex items-center gap-2 min-w-0">
@@ -841,7 +872,16 @@ export function PdfPane({
         data-testid="pdf-scroll"
         style={{ overflowAnchor: 'none' }}
         onMouseUp={handleMouseUp}
-        onScroll={() => floating && setFloating(null)}
+        onScroll={() => {
+          if (floating) setFloating(null)
+          if (scrollSyncLockedRef.current && Date.now() > programmaticScrollUntilRef.current) {
+            if (scrollAnchorTimerRef.current !== null) window.clearTimeout(scrollAnchorTimerRef.current)
+            scrollAnchorTimerRef.current = window.setTimeout(() => {
+              scrollAnchorTimerRef.current = null
+              reportViewportAnchor()
+            }, 75)
+          }
+        }}
         className={`flex-1 overflow-auto p-4 flex flex-col items-start gap-4 ${
           boxSelectMode ? 'cursor-crosshair select-none' : ''
         }`}
@@ -1066,4 +1106,4 @@ export function PdfPane({
       )}
     </div>
   )
-}
+})

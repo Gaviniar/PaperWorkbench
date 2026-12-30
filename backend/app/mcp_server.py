@@ -16,7 +16,30 @@ from typing import Any, Dict, List
 
 import httpx
 
-BACKEND_URL = os.environ.get("PAPER_WORKBENCH_URL", "http://127.0.0.1:8765").rstrip("/")
+from app.services.settings_store import read_runtime_info
+
+DEFAULT_BACKEND_URL = "http://127.0.0.1:8765"
+
+
+def resolve_backend_url() -> str:
+    """Resolve live Paper Workbench HTTP backend URL.
+
+    Priority:
+      1. Explicit `PAPER_WORKBENCH_URL` environment variable
+      2. Active `backend_url` recorded in `~/.paper-workbench/runtime.json` (respects `PAPER_WORKBENCH_HOME`)
+      3. Default fallback `http://127.0.0.1:8765`
+    """
+    explicit = os.environ.get("PAPER_WORKBENCH_URL", "").strip()
+    if explicit:
+        return explicit.rstrip("/")
+    runtime = read_runtime_info()
+    rt_url = str(runtime.get("backend_url") or "").strip()
+    if rt_url.startswith(("http://", "https://")):
+        return rt_url.rstrip("/")
+    return DEFAULT_BACKEND_URL
+
+
+BACKEND_URL = resolve_backend_url()
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: List[Dict[str, Any]] = [
@@ -161,24 +184,41 @@ TOOLS: List[Dict[str, Any]] = [
 ]
 
 
+def _request_once(
+    base_url: str,
+    method: str,
+    path: str,
+    payload: Dict[str, Any] | None = None,
+    params: Dict[str, Any] | None = None,
+) -> Dict[str, Any]:
+    url = f"{base_url}{path}"
+    # Disable system proxy inheritance for localhost IPC to avoid 502 via local VPN/proxy tools.
+    is_local = base_url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+    with httpx.Client(timeout=150.0, trust_env=not is_local) as client:
+        if method == "GET":
+            resp = client.get(url, params=params)
+        else:
+            resp = client.post(url, json=payload or {})
+        if resp.status_code >= 400:
+            return {"error": f"HTTP {resp.status_code}: {resp.text[:500]}"}
+        return resp.json()
+
+
 def _call_backend(method: str, path: str, payload: Dict[str, Any] | None = None, params: Dict[str, Any] | None = None) -> Dict[str, Any]:
-    url = f"{BACKEND_URL}{path}"
+    explicit = os.environ.get("PAPER_WORKBENCH_URL", "").strip()
+    base_url = resolve_backend_url()
     try:
-        # Disable system proxy inheritance for localhost IPC to avoid 502 via local VPN/proxy tools.
-        is_local = BACKEND_URL.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
-        with httpx.Client(timeout=150.0, trust_env=not is_local) as client:
-            if method == "GET":
-                resp = client.get(url, params=params)
-            else:
-                resp = client.post(url, json=payload or {})
-            if resp.status_code >= 400:
-                return {"error": f"HTTP {resp.status_code}: {resp.text[:500]}"}
-            return resp.json()
+        return _request_once(base_url, method, path, payload=payload, params=params)
     except httpx.ConnectError:
+        if not explicit and base_url != DEFAULT_BACKEND_URL:
+            try:
+                return _request_once(DEFAULT_BACKEND_URL, method, path, payload=payload, params=params)
+            except httpx.ConnectError:
+                pass
         return {
             "error": (
-                f"Cannot connect to Paper Workbench backend at {BACKEND_URL}. "
-                "Start it first with: uv run --directory backend uvicorn app.main:app --port 8765"
+                f"Cannot connect to Paper Workbench backend at {base_url}. "
+                "Start Paper Workbench desktop app or run: uv run --directory backend uvicorn app.main:app --port 8765"
             )
         }
     except Exception as exc:

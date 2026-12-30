@@ -5,6 +5,7 @@ import {
   Bell,
   Check,
   CheckCircle2,
+  Copy,
   Cpu,
   FolderOpen,
   Globe,
@@ -13,6 +14,7 @@ import {
   Loader2,
   LogIn,
   Palette,
+  Plug,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -32,6 +34,7 @@ import {
   type ProviderInfo,
   type ProviderQuota,
   type QuickMarkTag,
+  type RuntimeMcpConfig,
   type SlashCommandTemplate,
   type ToolchainStatus,
   type UpdateCheckResponse,
@@ -216,6 +219,9 @@ export function SettingsModal({
 
   const [toolchain, setToolchain] = useState<ToolchainStatus | null>(null)
   const [probingToolchain, setProbingToolchain] = useState(false)
+  const [mcpConfig, setMcpConfig] = useState<RuntimeMcpConfig | null>(null)
+  const [loadingMcpConfig, setLoadingMcpConfig] = useState(false)
+  const [copiedMcpJson, setCopiedMcpJson] = useState(false)
   const [refreshingProviders, setRefreshingProviders] = useState(false)
   const agySignedIn = providers.some(p => p.id === 'agy' && p.authenticated)
   useEffect(() => {
@@ -271,6 +277,24 @@ export function SettingsModal({
       loadToolchain()
     }
   }, [open, tab, toolchain])
+
+  const loadMcpConfig = async () => {
+    setLoadingMcpConfig(true)
+    try {
+      const cfg = await api.getRuntimeMcpConfig()
+      setMcpConfig(cfg)
+    } catch {
+      // ignore transient failure
+    } finally {
+      setLoadingMcpConfig(false)
+    }
+  }
+
+  useEffect(() => {
+    if (open && tab === 'general') {
+      void loadMcpConfig()
+    }
+  }, [open, tab])
 
   // Keyboard listener for Esc close or interactive shortcut recording
   useEffect(() => {
@@ -707,6 +731,84 @@ export function SettingsModal({
                       }
                     />
                   </div>
+                </div>
+
+                {/* External MCP Server Integration (T3 Code / IDE zero-dependency config) */}
+                <div
+                  data-testid="settings-mcp-config-card"
+                  className="rounded-xl border border-[var(--pw-border)] bg-[var(--pw-bg-surface)] px-4 py-3 space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-3 flex-wrap">
+                    <div>
+                      <div className="font-medium flex items-center gap-2 flex-wrap">
+                        <Plug className="w-3.5 h-3.5 text-[var(--pw-text-muted)]" />
+                        <span>外部 MCP 接入（T3 Code / 外部 IDE 联动）</span>
+                        {mcpConfig && (
+                          <span className="px-2 py-0.5 rounded-full border border-[var(--pw-border)] bg-[var(--pw-bg-subtle)] font-mono text-[11px] text-[var(--pw-text-secondary)]">
+                            {mcpConfig.packaged ? '打包版零依赖 (.exe --mcp)' : '源码开发版 (.venv)'}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[12.5px] text-[var(--pw-text-muted)] mt-0.5">
+                        端口通过 <span className="font-mono">runtime.json</span> 自动发现，无需在外部配置中写死动态端口
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void loadMcpConfig()}
+                        disabled={loadingMcpConfig}
+                        className="inline-flex items-center gap-1 h-8 px-2.5 rounded-full border border-[var(--pw-border)] bg-[var(--pw-bg-subtle)] hover:bg-[var(--pw-bg-hover)] text-xs text-[var(--pw-text-secondary)]"
+                        title="刷新当前运行后端地址"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${loadingMcpConfig ? 'animate-spin' : ''}`} />
+                        <span>刷新</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!mcpConfig?.mcp_config_json}
+                        onClick={async () => {
+                          if (!mcpConfig?.mcp_config_json) return
+                          try {
+                            await navigator.clipboard.writeText(mcpConfig.mcp_config_json)
+                            setCopiedMcpJson(true)
+                            onToast('已复制 MCP 配置 JSON 到剪贴板')
+                            window.setTimeout(() => setCopiedMcpJson(false), 1800)
+                          } catch {
+                            onToast('复制失败，请手动选中下方 JSON 复制')
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full bg-[var(--pw-accent)] text-[var(--pw-accent-fg)] hover:opacity-90 text-xs font-medium disabled:opacity-45"
+                      >
+                        {copiedMcpJson ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{copiedMcpJson ? '已复制 JSON' : '一键复制 MCP 配置'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {mcpConfig ? (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2 text-xs text-[var(--pw-text-secondary)] flex-wrap">
+                        <span>
+                          当前运行后端：
+                          <span className="ml-1 font-mono text-[var(--pw-text-primary)]">
+                            {mcpConfig.backend_url}
+                          </span>
+                        </span>
+                        <span className="font-mono text-[11px] text-[var(--pw-text-muted)] truncate max-w-[340px]" title={mcpConfig.runtime_json_path}>
+                          {mcpConfig.runtime_json_path}
+                        </span>
+                      </div>
+                      <pre className="p-3 rounded-lg bg-[var(--pw-bg-app)] border border-[var(--pw-border)] font-mono text-xs text-[var(--pw-text-secondary)] overflow-x-auto leading-5">
+                        {mcpConfig.mcp_config_json}
+                      </pre>
+                    </div>
+                  ) : (
+                    <div className="text-xs text-[var(--pw-text-muted)] py-2">
+                      {loadingMcpConfig ? '正在获取当前运行后端配置...' : '未能读取当前后端 MCP 配置，点击刷新重试。'}
+                    </div>
+                  )}
                 </div>
               </div>
             )}

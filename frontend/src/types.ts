@@ -53,6 +53,8 @@ export interface DocumentBlockView {
   translation_status: 'cached' | 'stale' | 'pending' | 'skipped' | 'warning' | 'error'
   integrity_ok: boolean
   integrity_warnings: string[]
+  pdf_page?: number
+  pdf_top?: number
 }
 
 export interface TexCandidateItem {
@@ -557,12 +559,59 @@ export interface DiffFileStat {
   removed: number
 }
 
+export type ToolActivityKind =
+  | 'read'
+  | 'edit'
+  | 'search'
+  | 'compile'
+  | 'check'
+  | 'permission'
+  | 'other'
+
+export interface ToolActivityItem {
+  call_id?: string
+  name: string
+  kind?: ToolActivityKind
+  detail?: string
+  file?: string
+  status?: string
+  duration_ms?: number
+  startedAt?: number
+}
+
+export interface ChatAttachment {
+  id: string
+  name: string
+  mime_type: string
+  size: number
+  url: string
+}
+
+export interface RuntimeMcpConfig {
+  backend_url: string
+  runtime_json_path: string
+  packaged: boolean
+  command: string
+  args: string[]
+  cwd: string
+  mcp_config: Record<string, any>
+  mcp_config_json: string
+}
+
 export interface ChatMessageItem {
   id: string
   role: 'user' | 'assistant' | 'system'
   text: string
+  rawPrompt?: string
+  steered?: boolean
+  mode?: 'edit' | 'ask'
+  markIds?: number[]
+  attachments?: ChatAttachment[]
   thoughts?: string
-  tools?: { name: string; detail?: string; status?: string }[]
+  thoughtStartedAt?: number
+  thoughtDurationMs?: number
+  thoughtDone?: boolean
+  tools?: ToolActivityItem[]
   contextChip?: SelectionContext | null
   turnId?: string
   checkFindings?: CheckFinding[]
@@ -576,14 +625,41 @@ export interface ChatMessageItem {
     added_lines?: number
     removed_lines?: number
     source?: string
+    partial_aborted?: boolean
   }
   status?: 'streaming' | 'done' | 'error'
+}
+
+export interface QueuedAgentMessage {
+  id: string
+  prompt: string
+  mode: 'edit' | 'ask'
+  contextChip: SelectionContext | null
+  markIds: number[]
+  markNos: number[]
+  attachments?: ChatAttachment[]
+  createdAt: number
 }
 
 export interface RecentProjectItem {
   path: string
   name: string
   lastOpened: string
+}
+
+export interface WorkspaceSnapshot {
+  workspace_id: string
+  project: ProjectInfo
+  blocks: DocumentBlockView[]
+  marks: MarkItem[]
+  summary: string
+  bib_entries: BibEntry[]
+  figures: ProjectFigureAsset[]
+  sessions: ChatSessionMeta[]
+  last_undoable: {
+    available: boolean
+    turn: UndoableTurnInfo | null
+  }
 }
 
 export interface PaperDesktopAPI {

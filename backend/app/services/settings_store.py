@@ -14,7 +14,69 @@ from app.services.secrets_store import protect, reveal
 
 _SECRET_FIELDS = (("translation", "api_key"), ("providers", "custom_api_key"))
 
-GLOBAL_DIR = (Path.home() / ".paper-workbench").resolve()
+
+def get_workbench_home() -> Path:
+    """Resolve global Paper Workbench home directory (overridable via PAPER_WORKBENCH_HOME)."""
+    override = os.environ.get("PAPER_WORKBENCH_HOME", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    return (Path.home() / ".paper-workbench").resolve()
+
+
+def get_global_settings_path() -> Path:
+    return get_workbench_home() / "settings.json"
+
+
+def get_projects_registry_path() -> Path:
+    return get_workbench_home() / "projects.json"
+
+
+def get_runtime_info_path() -> Path:
+    return get_workbench_home() / "runtime.json"
+
+
+def write_runtime_info(
+    backend_url: str,
+    *,
+    pid: Optional[int] = None,
+    packaged: Optional[bool] = None,
+    backend_exe: str = "",
+) -> Path:
+    """Atomically publish active backend URL & PID to runtime.json for zero-config MCP discovery."""
+    path = get_runtime_info_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "backend_url": (backend_url or "").strip().rstrip("/"),
+        "pid": int(pid if pid is not None else os.getpid()),
+        "packaged": bool(packaged) if packaged is not None else (os.environ.get("PW_PACKAGED") == "1"),
+        "backend_exe": (backend_exe or os.environ.get("PW_BACKEND_EXE") or "").strip(),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+        tmp_name = f.name
+    try:
+        os.replace(tmp_name, path)
+    finally:
+        Path(tmp_name).unlink(missing_ok=True)
+    return path
+
+
+def read_runtime_info() -> Dict[str, Any]:
+    """Read active backend runtime metadata from runtime.json (empty dict if missing/invalid)."""
+    path = get_runtime_info_path()
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+GLOBAL_DIR = get_workbench_home()
 GLOBAL_SETTINGS_PATH = GLOBAL_DIR / "settings.json"
 PROJECTS_REGISTRY_PATH = GLOBAL_DIR / "projects.json"
 DEFAULT_AGY_APP_DATA_DIR = (GLOBAL_DIR / "agy-data").resolve()
@@ -217,8 +279,8 @@ def mask_secret(secret: str) -> str:
 class SettingsStore:
     """Manages ~/.paper-workbench/settings.json with secret masking and atomic persistence."""
 
-    def __init__(self, path: Path = GLOBAL_SETTINGS_PATH) -> None:
-        self.path = path
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self.path = path if path is not None else get_global_settings_path()
         self._unreadable = False
         self._needs_persist = False
         self._settings = self._load()
@@ -501,11 +563,35 @@ class ProjectEntry(BaseModel):
 class ProjectsRegistry:
     """Persists known LaTeX paper workspaces with alias, pinning, last_opened, and live mark counts."""
 
-    def __init__(self, path: Path = PROJECTS_REGISTRY_PATH) -> None:
-        self.path = path
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self.path = path if path is not None else get_projects_registry_path()
         self.last_active: str = ""
         self.entries: List[ProjectEntry] = []
         self._load()
+        self.prune_stale_temp_entries()
+
+    @staticmethod
+    def _is_stale_pytest_temp_path(raw_path: str) -> bool:
+        low = (raw_path or "").replace("\\", "/").lower()
+        if "pytest-of-" not in low and "/pw-browser-" not in low:
+            return False
+        p = Path(raw_path)
+        return not (p.exists() and p.is_dir())
+
+    def prune_stale_temp_entries(self) -> int:
+        """Remove dead temporary pytest/smoke paths that no longer exist on disk without touching real workspaces."""
+        before = len(self.entries)
+        kept = [e for e in self.entries if not self._is_stale_pytest_temp_path(e.path)]
+        removed = before - len(kept)
+        if removed > 0:
+            self.entries = kept
+            if self.last_active and self._is_stale_pytest_temp_path(self.last_active):
+                self.last_active = self.entries[0].path if self.entries else ""
+            try:
+                self._save()
+            except Exception:
+                pass
+        return removed
 
     def _load(self) -> None:
         if not self.path.exists():

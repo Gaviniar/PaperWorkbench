@@ -28,6 +28,7 @@ const READONLY_STATUS_LABEL: Record<string, string> = {
   partially_accepted: '部分已接受（历史快照）',
   rejected: '已放弃（历史快照）',
   undone: '已撤回（历史快照）',
+  superseded: '已被连续叠加修改合并（历史快照）',
   cancelled: '已取消（历史快照）',
   expired: 'Staging 已过期（只读）',
   completed: '已完成（只读）',
@@ -145,6 +146,7 @@ export function DiffPane({
   const hasManualEdits =
     isPendingReview &&
     diff.files.some((f) => overrides[f.file] !== undefined && overrides[f.file] !== f.after_content)
+  const isUnverified = buildStatus === 'unverified'
   const needsReverify = hasManualEdits && !overridesVerified
   const buildOk = buildStatus === 'ok' && !needsReverify
 
@@ -198,7 +200,7 @@ export function DiffPane({
               >
                 <span
                   className={`w-2 h-2 rounded-full ${
-                    needsReverify
+                    needsReverify || isUnverified
                       ? 'bg-amber-500'
                       : buildOk
                         ? 'bg-emerald-500'
@@ -208,9 +210,11 @@ export function DiffPane({
                 <span>
                   {needsReverify
                     ? '待重新编译验证'
-                    : buildOk
-                      ? 'Staging 编译通过'
-                      : 'Staging 编译报错'}
+                    : isUnverified
+                      ? '未验证编译（局部保留）'
+                      : buildOk
+                        ? 'Staging 编译通过'
+                        : 'Staging 编译报错'}
                 </span>
               </button>
             )}
@@ -254,7 +258,7 @@ export function DiffPane({
 
           {isPendingReview && (
             <div className="flex items-center gap-1.5 text-[13px] flex-wrap">
-              {(hasManualEdits || buildStatus === 'error') && (
+              {(hasManualEdits || buildStatus === 'error' || isUnverified) && (
                 <button
                   type="button"
                   onClick={handleVerifyStagingCompile}
@@ -295,6 +299,17 @@ export function DiffPane({
             </div>
           )}
         </div>
+
+        {isPendingReview && isUnverified && !needsReverify && (
+          <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-amber-500/35 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-200">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span className="truncate">
+                当前 Diff 为中止或超时后保留的局部修改，尚未验证编译；可先点击「Staging 验证编译」或在右侧继续叠加改稿后再写回。
+              </span>
+            </div>
+          </div>
+        )}
 
         {isPendingReview && buildStatus === 'error' && !needsReverify && (
           <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-rose-500/35 bg-rose-500/10 text-xs text-rose-600 dark:text-rose-300">

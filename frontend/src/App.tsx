@@ -18,7 +18,9 @@ import { UpdateModal } from './components/UpdateModal'
 import { api, createEventsSocket } from './services/api'
 import type {
   ActiveSelectionState,
+  AppearanceSettings,
   BibEntry,
+  ChatAttachment,
   ChatMessageItem,
   ChatSessionMeta,
   CheckFinding,
@@ -34,17 +36,52 @@ import type {
   ProviderInfo,
   ProviderQuota,
   ProviderUsageSnapshot,
+  QueuedAgentMessage,
   SelectionContext,
+  SlashCommandTemplate,
   TurnDiffResponse,
   UndoableTurnInfo,
   UpdateApplyResponse,
   UpdateCheckResponse,
   UpdateInstallerDownloadResponse,
   WorkspaceProjectItem,
+  WorkspaceSnapshot,
 } from './types'
 import { dispatchTaskNotification } from './utils/notifications'
 import { matchesShortcut } from './utils/shortcuts'
-import { reconcileActiveTurnState } from './utils/turnSync'
+import {
+  findRetryUserMessageIndex,
+  findTruncatedPendingTurnId,
+  reconcileActiveTurnState,
+} from './utils/turnSync'
+
+const EMPTY_MACROS: Record<string, string> = {}
+const EMPTY_FILES: string[] = []
+const EMPTY_SLASH_COMMANDS: SlashCommandTemplate[] = []
+const PROVIDERS_CACHE_KEY = 'pw_cached_providers_v1'
+
+function readCachedProviders(): ProviderInfo[] {
+  try {
+    const raw = localStorage.getItem(PROVIDERS_CACHE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? (parsed as ProviderInfo[]) : []
+  } catch {
+    return []
+  }
+}
+
+function writeCachedProviders(provs: ProviderInfo[]): void {
+  try {
+    localStorage.setItem(PROVIDERS_CACHE_KEY, JSON.stringify(provs))
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function pickPreferredProvider(provs: ProviderInfo[]): ProviderInfo | undefined {
+  return provs.find((p) => p.authenticated) || provs.find((p) => p.available) || provs[0]
+}
 
 function resolveSystemTheme(): 'light' | 'dark' {
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
@@ -74,13 +111,24 @@ export default function App() {
   const [undoableTurn, setUndoableTurn] = useState<UndoableTurnInfo | null>(null)
   const [undoBusy, setUndoBusy] = useState(false)
 
-  const [providers, setProviders] = useState<ProviderInfo[]>([])
+  const [providers, setProviders] = useState<ProviderInfo[]>(() => readCachedProviders())
   const [quotas, setQuotas] = useState<Record<string, ProviderQuota>>({})
   const [providerUsage, setProviderUsage] = useState<ProviderUsageSnapshot | null>(null)
 
-  const [selectedProvider, setSelectedProvider] = useState('codex')
-  const [selectedModel, setSelectedModel] = useState('')
-  const [effort, setEffort] = useState('medium')
+  const [selectedProvider, setSelectedProvider] = useState<string>(() => {
+    const pref = pickPreferredProvider(readCachedProviders())
+    return pref?.id || 'codex'
+  })
+  const [selectedModel, setSelectedModel] = useState<string>(() => {
+    const pref = pickPreferredProvider(readCachedProviders())
+    const defModel = pref?.models.find((m) => m.id === pref.default_model) || pref?.models[0]
+    return defModel?.id || pref?.default_model || ''
+  })
+  const [effort, setEffort] = useState<string>(() => {
+    const pref = pickPreferredProvider(readCachedProviders())
+    const defModel = pref?.models.find((m) => m.id === pref.default_model) || pref?.models[0]
+    return defModel?.default_effort || 'medium'
+  })
   const [agentMode, setAgentMode] = useState<'edit' | 'ask'>('edit')
 
   const [compiling, setCompiling] = useState(false)
@@ -106,9 +154,15 @@ export default function App() {
   const [sendSignal, setSendSignal] = useState(0)
 
   const [highlightBoxes, setHighlightBoxes] = useState<HighlightBox[]>([])
+  const [pdfScrollTarget, setPdfScrollTarget] = useState<{
+    page: number
+    top: number
+    seq: number
+  } | null>(null)
   const locationRequest = useRef<AbortController | null>(null)
   useEffect(() => {
     setHighlightBoxes([])
+    setPdfScrollTarget(null)
     return () => locationRequest.current?.abort()
   }, [project?.workspace_id, project?.main_tex, project?.pdf_version, project?.pdf_ready])
   const [activeBlockId, setActiveBlockId] = useState('')
@@ -119,6 +173,7 @@ export default function App() {
   const [markDraft, setMarkDraft] = useState<MarkDraft | null>(null)
 
   const [messages, setMessages] = useState<ChatMessageItem[]>([])
+  const [queuedMessages, setQueuedMessages] = useState<QueuedAgentMessage[]>([])
   const [agentRunning, setAgentRunning] = useState(false)
   const [sessionId, setSessionId] = useState<string>('')
 
@@ -161,10 +216,53 @@ export default function App() {
   settingsRef.current = settings
   const messagesRef = useRef(messages)
   messagesRef.current = messages
+  const queuedMessagesRef = useRef(queuedMessages)
+  queuedMessagesRef.current = queuedMessages
+  const lastLocalSteerRef = useRef<{ turnId: string; ts: number } | null>(null)
+  const handleSendAgentRef = useRef<
+    (
+      prompt: string,
+      markIds?: number[],
+      modeOverride?: 'edit' | 'ask',
+      contextOverride?: SelectionContext | null,
+      attachmentsOverride?: ChatAttachment[],
+    ) => boolean
+  >(() => false)
   const sessionIdRef = useRef(sessionId)
   sessionIdRef.current = sessionId
   const blocksRef = useRef(blocks)
   blocksRef.current = blocks
+  const middleModeRef = useRef(middleMode)
+  middleModeRef.current = middleMode
+  const mcpModeRef = useRef(mcpMode)
+  mcpModeRef.current = mcpMode
+  const activeMarkIdRef = useRef(activeMarkId)
+  activeMarkIdRef.current = activeMarkId
+  const providersRef = useRef(providers)
+  providersRef.current = providers
+
+  const blocksWithPdfCoords = useMemo(
+    () =>
+      blocks
+        .filter((b) => (b.pdf_page ?? 0) > 0)
+        .map((b) => ({ block_id: b.block_id, page: b.pdf_page!, top: b.pdf_top ?? 0 }))
+        .sort((a, b) => (a.page !== b.page ? a.page - b.page : a.top - b.top)),
+    [blocks],
+  )
+  const blocksWithPdfCoordsRef = useRef(blocksWithPdfCoords)
+  blocksWithPdfCoordsRef.current = blocksWithPdfCoords
+
+  // Optimistic appearance persistence debounce refs
+  const pendingAppearancePatchRef = useRef<Partial<AppearanceSettings>>({})
+  const appearanceSaveTimerRef = useRef<number | null>(null)
+  const appearanceSaveSeqRef = useRef(0)
+  useEffect(() => {
+    return () => {
+      if (appearanceSaveTimerRef.current !== null) {
+        window.clearTimeout(appearanceSaveTimerRef.current)
+      }
+    }
+  }, [])
 
   const group3Ref = useGroupRef()
   const group2Ref = useGroupRef()
@@ -280,6 +378,7 @@ export default function App() {
   const refreshProviders = useCallback(async (force = false) => {
     const provs = force ? await api.refreshProviders() : await api.listProviders()
     setProviders(provs)
+    writeCachedProviders(provs)
     return provs
   }, [])
 
@@ -319,24 +418,22 @@ export default function App() {
     translationQueue.current.clear()
   }, [project?.workspace_id])
 
+  const applyWorkspaceSnapshot = useCallback((snap: WorkspaceSnapshot) => {
+    setProject(snap.project)
+    setBlocks(snap.blocks)
+    setMarks(snap.marks)
+    setPaperSummary(snap.summary || '')
+    setBibEntries(snap.bib_entries || [])
+    setProjectFigures(snap.figures || [])
+    setSessions(snap.sessions || [])
+    setUndoableTurn(snap.last_undoable?.available ? snap.last_undoable.turn : null)
+  }, [])
+
   const refreshProjectAndBlocks = useCallback(async () => {
-    const [info, blks, mks, sum, bibs, assets] = await Promise.all([
-      api.getProject(),
-      api.getBlocks(),
-      api.listMarks('active'),
-      api.getSummary().catch(() => ({ content: '' })),
-      api.listBib().catch(() => [] as BibEntry[]),
-      api.listProjectAssets().catch(() => ({ sources: [] as string[], figures: [] as ProjectFigureAsset[] })),
-    ])
-    setProject(info)
-    setBlocks(blks)
-    setMarks(mks)
-    setPaperSummary(sum.content || '')
-    setBibEntries(bibs)
-    setProjectFigures(assets.figures || [])
-    refreshSessionsAndUndo().catch(() => {})
-    return { info, blks, mks }
-  }, [refreshSessionsAndUndo])
+    const snap = await api.getWorkspaceSnapshot()
+    applyWorkspaceSnapshot(snap)
+    return { info: snap.project, blks: snap.blocks, mks: snap.marks }
+  }, [applyWorkspaceSnapshot])
 
   const openDiffForTurn = useCallback(
     async (turnId: string, sourceLabel = '') => {
@@ -561,41 +658,61 @@ export default function App() {
     return () => window.clearTimeout(timer)
   }, [settings, handleCheckUpdates])
 
-  // Initial boot
+  // 2-Stage Progressive Boot:
+  // Stage 1 loads settings + aggregated workspace snapshot + projects + selection for instant first paint;
+  // Stage 2 refreshes external CLI providers & live quota in the background without blocking PDF/text rendering.
   useEffect(() => {
+    let cancelled = false
     const boot = async () => {
       try {
-        const [gs, { info }, wsList, provs, selRes] = await Promise.all([
+        const [gs, snap, wsList, selRes] = await Promise.all([
           api.getSettings(),
-          refreshProjectAndBlocks(),
+          api.getWorkspaceSnapshot(),
           api.listProjects(),
-          api.listProviders(),
           api.getSelection(),
         ])
+        if (cancelled) return
         setSettings(gs)
+        applyWorkspaceSnapshot(snap)
         setWorkspaces(wsList)
-        setProviders(provs)
-
-        const preferred =
-          provs.find((p) => p.authenticated) || provs.find((p) => p.available) || provs[0]
-        if (preferred) {
-          setSelectedProvider(preferred.id)
-          const defModel =
-            preferred.models.find((m) => m.id === preferred.default_model) || preferred.models[0]
-          setSelectedModel(defModel?.id || preferred.default_model || '')
-          if (defModel?.default_effort) {
-            setEffort(defModel.default_effort)
-          }
-          if (preferred.supports_quota) {
-            refreshQuota(preferred.id, false).catch(() => {})
-          }
-        }
         if (selRes.selection && selRes.selection.locked) {
           setLockedSelection(selRes.selection)
         }
+
+        // Stage 2: non-blocking background refresh of external Agent CLIs & live quotas
+        api
+          .listProviders()
+          .then((provs) => {
+            if (cancelled) return
+            setProviders(provs)
+            writeCachedProviders(provs)
+            const curProv = provs.find((p) => p.id === selectedProviderRef.current)
+            const chosen =
+              curProv && (curProv.authenticated || curProv.available)
+                ? curProv
+                : pickPreferredProvider(provs)
+            if (chosen) {
+              setSelectedProvider(chosen.id)
+              const hasCurModel =
+                Boolean(selectedModelRef.current) &&
+                chosen.models.some((m) => m.id === selectedModelRef.current)
+              const defModel = hasCurModel
+                ? chosen.models.find((m) => m.id === selectedModelRef.current)
+                : chosen.models.find((m) => m.id === chosen.default_model) || chosen.models[0]
+              setSelectedModel(defModel?.id || chosen.default_model || '')
+              if (!hasCurModel && defModel?.default_effort) {
+                setEffort(defModel.default_effort)
+              }
+              if (chosen.supports_quota) {
+                refreshQuota(chosen.id, false).catch(() => {})
+              }
+            }
+          })
+          .catch(() => {})
+
         await syncActiveTurnState()
         // Security gate: only auto-compile on boot when the workspace is explicitly trusted
-        if (!info.pdf_ready && info.trusted_workspace) {
+        if (!cancelled && !snap.project.pdf_ready && snap.project.trusted_workspace) {
           setCompiling(true)
           try {
             const res = await api.compile(undefined, true)
@@ -606,14 +723,136 @@ export default function App() {
           }
         }
       } catch (err) {
-        showToast(`初始化失败: ${err}`)
+        if (!cancelled) showToast(`初始化失败: ${err}`)
       }
     }
     boot()
-  }, [refreshProjectAndBlocks, refreshQuota, showToast, syncActiveTurnState])
+    return () => {
+      cancelled = true
+    }
+  }, [applyWorkspaceSnapshot, refreshProjectAndBlocks, refreshQuota, showToast, syncActiveTurnState])
 
-  // WebSocket real-time hub
+  const appendSteerBubble = useCallback(
+    (
+      turnId: string,
+      text: string,
+      chip: SelectionContext | null,
+      extraHasContent = false,
+      attachments: ChatAttachment[] = [],
+    ) => {
+      const userSteerMsg: ChatMessageItem = {
+        id: `usr_steer_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        role: 'user',
+        text,
+        steered: true,
+        contextChip: chip,
+        attachments: attachments.length > 0 ? attachments : undefined,
+      }
+      const curMid = streamingMsgIdRef.current
+      const curMsg = curMid ? messagesRef.current.find((m) => m.id === curMid) : undefined
+      const hasContent =
+        extraHasContent ||
+        Boolean(
+          curMsg &&
+            ((curMsg.text && curMsg.text.trim()) ||
+              (curMsg.thoughts && curMsg.thoughts.trim()) ||
+              (curMsg.tools && curMsg.tools.length > 0) ||
+              (curMsg.checkFindings && curMsg.checkFindings.length > 0)),
+        )
+      const nextMid = hasContent
+        ? `asst_steer_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`
+        : ''
+      if (nextMid) {
+        streamingMsgIdRef.current = nextMid
+      }
+      setMessages((prev) => {
+        if (!curMid) return [...prev, userSteerMsg]
+        const idx = prev.findIndex((m) => m.id === curMid)
+        if (idx < 0) return [...prev, userSteerMsg]
+        if (!nextMid) {
+          return [...prev.slice(0, idx), userSteerMsg, ...prev.slice(idx)]
+        }
+        const nextAsst: ChatMessageItem = {
+          id: nextMid,
+          role: 'assistant',
+          text: '',
+          thoughts: '',
+          tools: [],
+          checkFindings: [],
+          turnId,
+          status: 'streaming',
+        }
+        return [
+          ...prev.slice(0, idx),
+          { ...prev[idx], status: 'done' },
+          userSteerMsg,
+          nextAsst,
+          ...prev.slice(idx + 1),
+        ]
+      })
+    },
+    [],
+  )
+
+  // WebSocket real-time hub (with rAF coalescing for message_delta & thought fragments)
   useEffect(() => {
+    let pendingText = ''
+    let pendingThoughts = ''
+    let streamRafId: number | null = null
+    let streamTimerId: number | null = null
+
+    const cancelPendingStreamFlush = () => {
+      if (streamRafId !== null) {
+        cancelAnimationFrame(streamRafId)
+        streamRafId = null
+      }
+      if (streamTimerId !== null) {
+        window.clearTimeout(streamTimerId)
+        streamTimerId = null
+      }
+    }
+
+    const flushStreamBuffer = (): boolean => {
+      cancelPendingStreamFlush()
+      const textChunk = pendingText
+      const thoughtChunk = pendingThoughts
+      pendingText = ''
+      pendingThoughts = ''
+      const mid = streamingMsgIdRef.current
+      if (!mid || (!textChunk && !thoughtChunk)) return false
+      const now = Date.now()
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.id !== mid) return m
+          const startedAt =
+            m.thoughtStartedAt ?? (thoughtChunk ? now : undefined)
+          const finishThinking = Boolean(
+            textChunk && startedAt && !m.thoughtDone,
+          )
+          return {
+            ...m,
+            text: textChunk ? m.text + textChunk : m.text,
+            thoughts: thoughtChunk ? (m.thoughts || '') + thoughtChunk : m.thoughts,
+            thoughtStartedAt: startedAt,
+            thoughtDone: finishThinking ? true : m.thoughtDone,
+            thoughtDurationMs: finishThinking
+              ? Math.max(100, now - startedAt!)
+              : m.thoughtDurationMs,
+          }
+        }),
+      )
+      return true
+    }
+
+    const scheduleStreamFlush = () => {
+      if (streamRafId !== null || streamTimerId !== null) return
+      if (typeof document !== 'undefined' && document.hidden) {
+        streamTimerId = window.setTimeout(flushStreamBuffer, 32)
+      } else {
+        streamRafId = requestAnimationFrame(flushStreamBuffer)
+      }
+    }
+
     const sock = createEventsSocket(
       (type, payload) => {
       // Ignore project-scoped broadcast events belonging to another workspace
@@ -694,6 +933,7 @@ export default function App() {
         return
       }
       if (type === 'turn_started') {
+        flushStreamBuffer()
         runningTurn.current = payload.turn_id
         setAgentRunning(true)
         const mid = `asst_${Date.now()}`
@@ -714,6 +954,7 @@ export default function App() {
         return
       }
       if (type === 'check_findings') {
+        flushStreamBuffer()
         const mid = streamingMsgIdRef.current
         if (!mid) return
         const findings = (payload.findings || []) as CheckFinding[]
@@ -723,55 +964,126 @@ export default function App() {
         return
       }
       if (type === 'message_delta') {
-        const mid = streamingMsgIdRef.current
-        if (!mid) return
-        setMessages((prev) =>
-          prev.map((m) => (m.id === mid ? { ...m, text: m.text + (payload.delta || '') } : m)),
-        )
+        if (!streamingMsgIdRef.current) return
+        pendingText += payload.delta || ''
+        scheduleStreamFlush()
         return
       }
       if (type === 'thought') {
-        const mid = streamingMsgIdRef.current
-        if (!mid) return
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === mid ? { ...m, thoughts: (m.thoughts || '') + (payload.delta || '') } : m,
-          ),
-        )
+        if (!streamingMsgIdRef.current) return
+        pendingThoughts += payload.delta || ''
+        scheduleStreamFlush()
         return
       }
       if (type === 'tool_call') {
+        flushStreamBuffer()
         const mid = streamingMsgIdRef.current
         if (!mid) return
+        const now = Date.now()
         setMessages((prev) =>
-          prev.map((m) =>
-            m.id === mid
-              ? { ...m, tools: [...(m.tools || []), { name: payload.name, detail: payload.detail }] }
-              : m,
-          ),
+          prev.map((m) => {
+            if (m.id !== mid) return m
+            const finishThinking = Boolean(m.thoughtStartedAt && !m.thoughtDone)
+            return {
+              ...m,
+              thoughtDone: finishThinking ? true : m.thoughtDone,
+              thoughtDurationMs: finishThinking
+                ? Math.max(100, now - m.thoughtStartedAt!)
+                : m.thoughtDurationMs,
+              tools: [
+                ...(m.tools || []),
+                {
+                  call_id: payload.call_id ? String(payload.call_id) : undefined,
+                  name: String(payload.name || 'tool'),
+                  kind: payload.kind || undefined,
+                  detail: payload.detail ? String(payload.detail) : undefined,
+                  file: payload.file ? String(payload.file) : undefined,
+                  startedAt: now,
+                },
+              ],
+            }
+          }),
         )
         return
       }
       if (type === 'tool_result') {
+        flushStreamBuffer()
         const mid = streamingMsgIdRef.current
         if (!mid) return
+        const now = Date.now()
+        const targetCallId = payload.call_id ? String(payload.call_id) : ''
+        const targetName = payload.name ? String(payload.name) : ''
         setMessages((prev) =>
           prev.map((m) => {
             if (m.id !== mid) return m
             const tools = [...(m.tools || [])]
-            if (tools.length > 0) {
-              tools[tools.length - 1] = {
-                ...tools[tools.length - 1],
-                status: payload.status || 'done',
-                detail: payload.detail || tools[tools.length - 1].detail,
+            if (tools.length === 0) return m
+
+            let matchIdx = -1
+            // 1. Exact call_id match (handles concurrent parallel tool calls accurately)
+            if (targetCallId) {
+              for (let i = tools.length - 1; i >= 0; i--) {
+                if (tools[i].call_id === targetCallId) {
+                  matchIdx = i
+                  break
+                }
               }
+            }
+            // 2. Fallback: last unfinished item with same name
+            if (matchIdx < 0 && targetName) {
+              for (let i = tools.length - 1; i >= 0; i--) {
+                if (!tools[i].status && tools[i].name === targetName) {
+                  matchIdx = i
+                  break
+                }
+              }
+            }
+            // 3. Fallback: last unfinished item
+            if (matchIdx < 0) {
+              for (let i = tools.length - 1; i >= 0; i--) {
+                if (!tools[i].status) {
+                  matchIdx = i
+                  break
+                }
+              }
+            }
+            if (matchIdx < 0) matchIdx = tools.length - 1
+
+            const cur = tools[matchIdx]
+            const computedDuration =
+              typeof payload.duration_ms === 'number'
+                ? payload.duration_ms
+                : cur.startedAt
+                  ? Math.max(0, now - cur.startedAt)
+                  : cur.duration_ms
+            tools[matchIdx] = {
+              ...cur,
+              status: payload.status || 'done',
+              detail: payload.detail || cur.detail,
+              file: payload.file || cur.file,
+              kind: payload.kind || cur.kind,
+              duration_ms: computedDuration,
             }
             return { ...m, tools }
           }),
         )
         return
       }
+      if (type === 'turn_steered') {
+        const flushed = flushStreamBuffer()
+        const tid = String(payload.turn_id || runningTurn.current || '')
+        const local = lastLocalSteerRef.current
+        if (local && local.turnId === tid && Date.now() - local.ts < 6000) {
+          lastLocalSteerRef.current = null
+          return
+        }
+        const steerText = String(payload.prompt || '实时引导指令')
+        appendSteerBubble(tid, steerText, null, flushed)
+        showToast('已向当前运行轮次注入实时引导')
+        return
+      }
       if (type === 'diff_ready') {
+        flushStreamBuffer()
         const isExternal = payload.source === 'external-mcp'
         const label = isExternal ? '外部 MCP' : '内嵌 Agent'
         if (streamingMsgIdRef.current && !isExternal) {
@@ -791,10 +1103,14 @@ export default function App() {
             onBrowserClick: () => openDiffForTurn(payload.turn_id, label),
           }).catch(() => {})
         }
+        if (payload.partial_aborted) {
+          showToast('已中止当前轮次，保留已完成局部修改进入 Diff 审阅')
+        }
         openDiffForTurn(payload.turn_id, label)
         return
       }
       if (type === 'error') {
+        flushStreamBuffer()
         const mid = streamingMsgIdRef.current
         if (mid) {
           setMessages((prev) =>
@@ -814,22 +1130,28 @@ export default function App() {
         return
       }
       if (type === 'turn_done') {
+        flushStreamBuffer()
         if (runningTurn.current && runningTurn.current !== payload.turn_id) return
         runningTurn.current = ''
         setAgentRunning(false)
         const mid = streamingMsgIdRef.current
+        const nowDone = Date.now()
         let updatedMsgs: ChatMessageItem[] = messagesRef.current
         if (mid) {
           setMessages((prev) => {
-            updatedMsgs = prev.map((m) =>
-              m.id === mid
-                ? {
-                    ...m,
-                    text: m.text || payload.final_message || '已完成。',
-                    status: payload.status === 'failed' ? 'error' : 'done',
-                  }
-                : m,
-            )
+            updatedMsgs = prev.map((m) => {
+              if (m.id !== mid) return m
+              const finishThinking = Boolean(m.thoughtStartedAt && !m.thoughtDone)
+              return {
+                ...m,
+                text: m.text || payload.final_message || '已完成。',
+                thoughtDone: finishThinking ? true : m.thoughtDone,
+                thoughtDurationMs: finishThinking
+                  ? Math.max(100, nowDone - m.thoughtStartedAt!)
+                  : m.thoughtDurationMs,
+                status: payload.status === 'failed' ? 'error' : 'done',
+              }
+            })
             return updatedMsgs
           })
         }
@@ -843,6 +1165,9 @@ export default function App() {
         }, 120)
 
         if (payload.status === 'failed') {
+          if (queuedMessagesRef.current.length > 0) {
+            showToast('上一轮执行失败，待发队列已暂停，请确认后再继续')
+          }
           dispatchTaskNotification({
             settings: settingsRef.current?.notifications,
             event: 'error',
@@ -852,12 +1177,19 @@ export default function App() {
           }).catch(() => {})
         } else if (payload.status !== 'cancelled') {
           const hasDiff = Boolean(payload.has_diff)
+          const partialAborted = Boolean(payload.partial_aborted)
           dispatchTaskNotification({
             settings: settingsRef.current?.notifications,
             event: 'agent_done',
-            title: hasDiff ? 'Paper Workbench · 改稿完成，待审阅 Diff' : 'Paper Workbench · Agent 审校/回复完成',
+            title: hasDiff
+              ? partialAborted
+                ? 'Paper Workbench · 已保留局部修改 Diff'
+                : 'Paper Workbench · 改稿完成，待审阅 Diff'
+              : 'Paper Workbench · Agent 审校/回复完成',
             body: hasDiff
-              ? 'Staging 编译校验已完成，点击切回 Diff 审阅视图。'
+              ? partialAborted
+                ? '局部修改已保留为待审阅 Diff（尚未验证编译），点击审阅。'
+                : 'Staging 编译校验已完成，点击切回 Diff 审阅视图。'
               : '回复已生成，点击返回查看结果。',
             action: hasDiff ? 'diff' : 'agent',
             turnId: payload.turn_id,
@@ -865,6 +1197,25 @@ export default function App() {
               if (hasDiff && payload.turn_id) openDiffForTurn(payload.turn_id, '内嵌 Agent')
             },
           }).catch(() => {})
+
+          // Auto-dequeue head follow-up message when the turn completed normally
+          if (!partialAborted && queuedMessagesRef.current.length > 0) {
+            const [next, ...rest] = queuedMessagesRef.current
+            queuedMessagesRef.current = rest
+            setQueuedMessages(rest)
+            window.setTimeout(() => {
+              const sent = handleSendAgentRef.current(
+                next.prompt,
+                next.markIds,
+                next.mode,
+                next.contextChip,
+                next.attachments || [],
+              )
+              if (!sent) {
+                setQueuedMessages((prev) => [next, ...prev])
+              }
+            }, 120)
+          }
         }
       }
     },
@@ -876,8 +1227,13 @@ export default function App() {
       },
     )
     wsRef.current = sock
-    return () => sock.close()
+    return () => {
+      cancelPendingStreamFlush()
+      sock.close()
+    }
   }, [
+    appendSteerBubble,
+    enqueueTranslations,
     openDiffForTurn,
     persistCurrentSession,
     refreshMarks,
@@ -889,12 +1245,12 @@ export default function App() {
     syncActiveTurnState,
   ])
 
-  const handleOpenProject = async (dir: string) => {
+  const handleOpenProject = useCallback(async (dir: string) => {
     if (!confirmDrafts()) return
 
     try {
-      if (sessionId && messages.length > 0) {
-        await persistCurrentSession(messages, sessionId)
+      if (sessionIdRef.current && messagesRef.current.length > 0) {
+        await persistCurrentSession(messagesRef.current, sessionIdRef.current)
       }
       const openedInfo = await api.openProject(dir)
       setBlocks([])
@@ -910,9 +1266,11 @@ export default function App() {
       setSourceDrafts({})
       setMiddleMode('translation')
       setHighlightBoxes([])
+      setPdfScrollTarget(null)
       setContextChip(null)
       setLockedSelection(null)
       setMessages([])
+      setQueuedMessages([])
       setSessionId('')
       setProviderUsage(null)
       setLastCompile(null)
@@ -931,7 +1289,7 @@ export default function App() {
     } finally {
       setCompiling(false)
     }
-  }
+  }, [confirmDrafts, persistCurrentSession, refreshProjectAndBlocks, refreshWorkspaces, showToast, syncActiveTurnState])
 
   const handleTrustWorkspace = async () => {
     if (trustBusy) return
@@ -952,15 +1310,18 @@ export default function App() {
     }
   }
 
-  const handlePatchWorkspace = async (path: string, patch: { alias?: string; pinned?: boolean }) => {
-    const res = await api.patchProject({ path, ...patch })
-    setWorkspaces(res.projects)
-  }
+  const handlePatchWorkspace = useCallback(
+    async (path: string, patch: { alias?: string; pinned?: boolean }) => {
+      const res = await api.patchProject({ path, ...patch })
+      setWorkspaces(res.projects)
+    },
+    [],
+  )
 
-  const handleRemoveWorkspace = async (path: string) => {
+  const handleRemoveWorkspace = useCallback(async (path: string) => {
     const res = await api.removeProject(path)
     setWorkspaces(res.projects)
-  }
+  }, [])
 
   const handleCompile = useCallback(
     async (compiler?: string) => {
@@ -1004,8 +1365,8 @@ export default function App() {
     [enqueueTranslations, showToast],
   )
 
-  const handleTranslateAllPending = async () => {
-    const pending = blocks
+  const handleTranslateAllPending = useCallback(async () => {
+    const pending = blocksRef.current
       .filter((b) => b.translatable && (['pending', 'stale', 'error'].includes(b.translation_status)))
       .map((b) => b.block_id)
     if (!pending.length) {
@@ -1013,7 +1374,7 @@ export default function App() {
       return
     }
     await handleTranslateBlocks(pending, false)
-  }
+  }, [handleTranslateBlocks, showToast])
 
   const locatePdf = useCallback(async (file: string, line: number, endLine?: number) => {
     locationRequest.current?.abort()
@@ -1028,11 +1389,21 @@ export default function App() {
     }
   }, [])
 
-  const handleBlockClick = useCallback((blk: DocumentBlockView) => {
-    setActiveBlockId(blk.block_id)
-    if (middleMode === 'source') setMiddleMode('translation')
-    return locatePdf(blk.file, blk.start_line, blk.end_line)
-  }, [middleMode, locatePdf])
+  const handleBlockClick = useCallback(
+    (blk: DocumentBlockView) => {
+      setActiveBlockId(blk.block_id)
+      if (middleModeRef.current === 'source') setMiddleMode('translation')
+      if ((blk.pdf_page ?? 0) > 0) {
+        setPdfScrollTarget((prev) => ({
+          page: blk.pdf_page!,
+          top: blk.pdf_top ?? 0,
+          seq: (prev?.seq ?? 0) + 1,
+        }))
+      }
+      return locatePdf(blk.file, blk.start_line, blk.end_line)
+    },
+    [locatePdf],
+  )
 
   const handleJumpToLocation = useCallback(
     async (file: string, line: number) => {
@@ -1044,8 +1415,26 @@ export default function App() {
     [locatePdf],
   )
 
-  // Bidirectional Scroll Sync: PDF page scroll -> Translation block
-  const handlePdfPageScroll = useCallback((page: number, totalPages: number) => {
+  // Bidirectional Scroll Sync (0 RTT): PDF viewport (page, topPt) -> binary-search pre-bound block coordinates
+  const handlePdfPageScroll = useCallback((page: number, totalPages: number, topPt?: number) => {
+    const coords = blocksWithPdfCoordsRef.current
+    if (coords.length > 0) {
+      const targetTop = (topPt ?? 0) + 18
+      let lo = 0
+      let hi = coords.length
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1
+        const c = coords[mid]
+        if (c.page < page || (c.page === page && c.top <= targetTop)) {
+          lo = mid + 1
+        } else {
+          hi = mid
+        }
+      }
+      const idx = Math.max(0, Math.min(coords.length - 1, lo - 1))
+      setActiveBlockId(coords[idx].block_id)
+      return
+    }
     const list = blocksRef.current
     if (!list.length || totalPages <= 0) return
     const ratio = (page - 1) / Math.max(1, totalPages)
@@ -1053,43 +1442,60 @@ export default function App() {
     setActiveBlockId(list[idx].block_id)
   }, [])
 
-  // Bidirectional Scroll Sync: Translation visible block -> PDF page
-  const handleTranslationScroll = useCallback((blk: DocumentBlockView) =>
-    locatePdf(blk.file, blk.start_line, blk.end_line), [locatePdf])
+  // Bidirectional Scroll Sync (0 RTT): Translation visible block -> direct pre-bound PDF coordinates
+  const handleTranslationScroll = useCallback(
+    (blk: DocumentBlockView) => {
+      if ((blk.pdf_page ?? 0) > 0) {
+        setPdfScrollTarget((prev) => ({
+          page: blk.pdf_page!,
+          top: blk.pdf_top ?? 0,
+          seq: (prev?.seq ?? 0) + 1,
+        }))
+        return
+      }
+      void locatePdf(blk.file, blk.start_line, blk.end_line)
+    },
+    [locatePdf],
+  )
 
-  const handleSelectForAgent = (ctx: SelectionContext, mode: 'edit' | 'ask') => {
+  const handleSelectForAgent = useCallback((ctx: SelectionContext, mode: 'edit' | 'ask') => {
     setContextChip(ctx)
     setAgentMode(mode)
-    if (mcpMode) {
+    if (mcpModeRef.current) {
       setMcpMode(false)
     }
     api
       .setSelection({
         ...ctx,
         locked: false,
-        doc_revision: project?.doc_revision || 1,
+        doc_revision: projectRef.current?.doc_revision || 1,
       })
       .catch(() => {})
-  }
+  }, [])
 
-  const handleLockMcpSelection = async (ctx: SelectionContext) => {
-    try {
-      const res = await api.setSelection({
-        ...ctx,
-        locked: true,
-        doc_revision: project?.doc_revision || 1,
-      })
-      setLockedSelection(res.selection)
-      showToast(`已锁定 MCP 选区：${ctx.file}:${ctx.start_line}-${ctx.end_line} (r${res.selection.doc_revision})`)
-    } catch (err) {
-      showToast(`锁定 MCP 选区失败: ${err}`)
-    }
-  }
+  const handleLockMcpSelection = useCallback(
+    async (ctx: SelectionContext) => {
+      try {
+        const res = await api.setSelection({
+          ...ctx,
+          locked: true,
+          doc_revision: projectRef.current?.doc_revision || 1,
+        })
+        setLockedSelection(res.selection)
+        showToast(
+          `已锁定 MCP 选区：${ctx.file}:${ctx.start_line}-${ctx.end_line} (r${res.selection.doc_revision})`,
+        )
+      } catch (err) {
+        showToast(`锁定 MCP 选区失败: ${err}`)
+      }
+    },
+    [showToast],
+  )
 
-  const handleUnlockSelection = async () => {
+  const handleUnlockSelection = useCallback(async () => {
     await api.clearSelection()
     setLockedSelection(null)
-  }
+  }, [])
 
   const handleCreateMark = async (draft: MarkDraft, instruction: string) => {
     try {
@@ -1114,94 +1520,334 @@ export default function App() {
     }
   }
 
-  const handleConvertFindingToMark = async (finding: CheckFinding) => {
-    const file = finding.file || project?.main_tex || 'main.tex'
-    const created = await api.createMark({
-      source: 'source',
-      file,
-      start_line: finding.start_line || 1,
-      end_line: finding.end_line || finding.start_line || 1,
-      selected_text: finding.title,
-      instruction: finding.suggested_instruction || `${finding.title}：${finding.detail}`,
-      confidence: finding.file ? 'exact' : 'ambiguous',
-    })
-    setActiveMarkId(created.id)
-    await Promise.all([refreshMarks(), refreshWorkspaces()])
-    showToast(`已将核查问题转为批注 #${created.mark_no}`)
-  }
+  const handleConvertFindingToMark = useCallback(
+    async (finding: CheckFinding) => {
+      const file = finding.file || projectRef.current?.main_tex || 'main.tex'
+      const created = await api.createMark({
+        source: 'source',
+        file,
+        start_line: finding.start_line || 1,
+        end_line: finding.end_line || finding.start_line || 1,
+        selected_text: finding.title,
+        instruction: finding.suggested_instruction || `${finding.title}：${finding.detail}`,
+        confidence: finding.file ? 'exact' : 'ambiguous',
+      })
+      setActiveMarkId(created.id)
+      await Promise.all([refreshMarks(), refreshWorkspaces()])
+      showToast(`已将核查问题转为批注 #${created.mark_no}`)
+    },
+    [refreshMarks, refreshWorkspaces, showToast],
+  )
 
-  const handleToggleMark = async (markId: number, selected: boolean) => {
-    await api.updateMark(markId, { selected })
-    await refreshMarks()
-  }
+  const handleToggleMark = useCallback(
+    async (markId: number, selected: boolean) => {
+      await api.updateMark(markId, { selected })
+      await refreshMarks()
+    },
+    [refreshMarks],
+  )
 
-  const handleToggleAllMarks = async (selected: boolean) => {
-    await api.selectAllMarks(selected)
-    await refreshMarks()
-  }
+  const handleToggleAllMarks = useCallback(
+    async (selected: boolean) => {
+      await api.selectAllMarks(selected)
+      await refreshMarks()
+    },
+    [refreshMarks],
+  )
 
-  const handleEditMarkInstruction = async (markId: number, instruction: string) => {
-    await api.updateMark(markId, { instruction })
-    await refreshMarks()
-  }
+  const handleEditMarkInstruction = useCallback(
+    async (markId: number, instruction: string) => {
+      await api.updateMark(markId, { instruction })
+      await refreshMarks()
+    },
+    [refreshMarks],
+  )
 
-  const handleDeleteMark = async (markId: number) => {
-    await api.deleteMark(markId)
-    if (activeMarkId === markId) setActiveMarkId(null)
-    await Promise.all([refreshMarks(), refreshWorkspaces()])
-  }
+  const handleDeleteMark = useCallback(
+    async (markId: number) => {
+      await api.deleteMark(markId)
+      if (activeMarkIdRef.current === markId) setActiveMarkId(null)
+      await Promise.all([refreshMarks(), refreshWorkspaces()])
+    },
+    [refreshMarks, refreshWorkspaces],
+  )
 
-  const handleJumpToMark = async (mark: MarkItem) => {
-    setActiveMarkId(mark.id)
-    if (mark.block_id) {
-      setActiveBlockId(mark.block_id)
-      if (middleMode === 'source') setMiddleMode('translation')
-    }
-    if (mark.pdf_boxes && mark.pdf_boxes.length > 0) {
-      locationRequest.current?.abort()
-      setHighlightBoxes(mark.pdf_boxes)
-    } else {
-      await locatePdf(mark.file, mark.start_line)
-    }
-  }
+  const handleJumpToMark = useCallback(
+    async (mark: MarkItem) => {
+      setActiveMarkId(mark.id)
+      if (mark.block_id) {
+        setActiveBlockId(mark.block_id)
+        if (middleModeRef.current === 'source') setMiddleMode('translation')
+      }
+      if (mark.pdf_boxes && mark.pdf_boxes.length > 0) {
+        locationRequest.current?.abort()
+        setHighlightBoxes(mark.pdf_boxes)
+      } else {
+        await locatePdf(mark.file, mark.start_line)
+      }
+    },
+    [locatePdf],
+  )
 
   const handleSendAgent = useCallback(
-    (prompt: string, markIds: number[] = [], modeOverride?: 'edit' | 'ask'): boolean => {
+    (
+      prompt: string,
+      markIds: number[] = [],
+      modeOverride?: 'edit' | 'ask',
+      contextOverride?: SelectionContext | null,
+      attachmentsOverride: ChatAttachment[] = [],
+    ): boolean => {
       const effectiveMode = modeOverride || agentMode
+      const effectiveContext = contextOverride !== undefined ? contextOverride : contextChip
       const selectedMarks = marks.filter((m) => markIds.includes(m.id))
       const displayText =
         prompt ||
         (selectedMarks.length > 0
           ? `批量处理 ${selectedMarks.length} 条批注：${selectedMarks.map((m) => `#${m.mark_no}`).join(' ')}`
-          : '')
-      const sid = sessionId || `sess_${Date.now()}`
+          : attachmentsOverride.length > 0
+            ? `附带 ${attachmentsOverride.length} 张图片`
+            : '')
+      const curSid = sessionIdRef.current
+      const sid = curSid || `sess_${Date.now()}`
+      const carryOverrides =
+        pendingDiffRef.current?.status === 'pending_review' ? diffOverridesRef.current : {}
       const sent = wsRef.current?.send('agent_turn', {
-        provider: selectedProvider,
-        model: selectedModel,
+        provider: selectedProviderRef.current,
+        model: selectedModelRef.current,
         effort,
         mode: effectiveMode,
         prompt,
-        context: contextChip,
+        context: effectiveContext,
         mark_ids: markIds,
+        attachments: attachmentsOverride.map((a) => a.id),
+        carry_overrides: carryOverrides,
         session_id: sid,
-        new_session: !sessionId,
+        new_session: !curSid,
       })
       if (!sent) {
         showToast('WebSocket 尚未连接（正在重连后端服务），消息未发送，请稍候重试。')
         setAgentRunning(false)
         return false
       }
-      if (!sessionId) setSessionId(sid)
+      if (!curSid) setSessionId(sid)
       const userMsg: ChatMessageItem = {
         id: `usr_${Date.now()}`,
         role: 'user',
         text: displayText,
-        contextChip,
+        rawPrompt: prompt,
+        mode: effectiveMode,
+        markIds: markIds.length > 0 ? [...markIds] : undefined,
+        contextChip: effectiveContext,
+        attachments: attachmentsOverride.length > 0 ? attachmentsOverride : undefined,
       }
       setMessages((prev) => [...prev, userMsg])
       return true
     },
-    [agentMode, contextChip, effort, marks, selectedModel, selectedProvider, sessionId, showToast],
+    [agentMode, contextChip, effort, marks, showToast],
+  )
+  handleSendAgentRef.current = handleSendAgent
+
+  const handleEnqueueMessage = useCallback(
+    (prompt: string, markIds: number[], attachments: ChatAttachment[] = []) => {
+      const trimmed = prompt.trim()
+      if (!trimmed && markIds.length === 0 && attachments.length === 0) return
+      const markNos = marks.filter((m) => markIds.includes(m.id)).map((m) => m.mark_no)
+      const item: QueuedAgentMessage = {
+        id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        prompt: trimmed,
+        mode: agentMode,
+        contextChip,
+        markIds: [...markIds],
+        markNos,
+        attachments: attachments.length > 0 ? [...attachments] : undefined,
+        createdAt: Date.now(),
+      }
+      setQueuedMessages((prev) => [...prev, item])
+      showToast('已加入待发队列，当前轮次结束后自动发送')
+    },
+    [agentMode, contextChip, marks, showToast],
+  )
+
+  const handleEditQueuedMessage = useCallback((id: string, prompt: string) => {
+    setQueuedMessages((prev) => prev.map((m) => (m.id === id ? { ...m, prompt } : m)))
+  }, [])
+
+  const handleRemoveQueuedMessage = useCallback((id: string) => {
+    setQueuedMessages((prev) => prev.filter((m) => m.id !== id))
+  }, [])
+
+  const handleSteerAgent = useCallback(
+    async (
+      prompt: string,
+      markIds: number[] = [],
+      attachments: ChatAttachment[] = [],
+      contextOverride?: SelectionContext | null,
+    ): Promise<boolean> => {
+      const tid = runningTurn.current
+      if (!tid) {
+        showToast('当前没有运行中的轮次可引导')
+        return false
+      }
+      const trimmed = prompt.trim()
+      const effectiveContext = contextOverride !== undefined ? contextOverride : contextChip
+      const selectedMarks = marks.filter((m) => markIds.includes(m.id))
+      const displayText =
+        trimmed ||
+        (selectedMarks.length > 0
+          ? `补充批注引导：${selectedMarks.map((m) => `#${m.mark_no}`).join(' ')}`
+          : attachments.length > 0
+            ? `附带 ${attachments.length} 张图片进行引导`
+            : '')
+      if (!displayText) return false
+      lastLocalSteerRef.current = { turnId: tid, ts: Date.now() }
+      try {
+        const res = await api.steerActiveTurn({
+          turn_id: tid,
+          prompt: trimmed,
+          context: effectiveContext,
+          mark_ids: markIds,
+          attachments: attachments.map((a) => a.id),
+        })
+        if (!res.ok || !res.steered) {
+          lastLocalSteerRef.current = null
+          showToast(res.error || '当前轮次暂无法注入引导，可改为加入待发队列')
+          return false
+        }
+        appendSteerBubble(tid, displayText, effectiveContext, false, attachments)
+        showToast('已向当前运行轮次发送实时引导')
+        return true
+      } catch (err) {
+        lastLocalSteerRef.current = null
+        showToast(`引导失败：${err}`)
+        return false
+      }
+    },
+    [appendSteerBubble, contextChip, marks, showToast],
+  )
+
+  const handleSteerQueuedMessage = useCallback(
+    async (id: string) => {
+      const target = queuedMessagesRef.current.find((m) => m.id === id)
+      if (!target) return
+      const ok = await handleSteerAgent(
+        target.prompt,
+        target.markIds,
+        target.attachments || [],
+        target.contextChip,
+      )
+      if (ok) {
+        setQueuedMessages((prev) => prev.filter((m) => m.id !== id))
+      }
+    },
+    [handleSteerAgent],
+  )
+
+  const rollbackTruncatedPendingDiffIfNeeded = useCallback(
+    async (droppedMessages: ChatMessageItem[]): Promise<boolean> => {
+      const rejectTurnId = findTruncatedPendingTurnId(droppedMessages, pendingDiffRef.current)
+      if (!rejectTurnId) return true
+      try {
+        await api.rejectTurn(rejectTurnId)
+      } catch (err) {
+        showToast(`回退被截断分支的待审 Diff 失败：${err}`)
+        await syncActiveTurnState()
+        return false
+      }
+      pendingDiffRef.current = null
+      diffOverridesRef.current = {}
+      setPendingDiff(null)
+      setDiffOverrides({})
+      setDiffOverridesVerified(true)
+      setMiddleMode('translation')
+      await Promise.all([refreshMarks(), refreshSessionsAndUndo()])
+      return true
+    },
+    [refreshMarks, refreshSessionsAndUndo, showToast, syncActiveTurnState],
+  )
+
+  const handleEditAndResend = useCallback(
+    async (messageId: string, newPrompt: string) => {
+      if (runningTurn.current) {
+        showToast('当前仍有运行中的轮次，请等待完成或先停止后再编辑重发')
+        return
+      }
+      const list = messagesRef.current
+      const idx = list.findIndex((m) => m.id === messageId)
+      if (idx < 0) return
+      const target = list[idx]
+      const truncated = list.slice(0, idx)
+      const dropped = list.slice(idx)
+      const rolledBack = await rollbackTruncatedPendingDiffIfNeeded(dropped)
+      if (!rolledBack) return
+      setMessages(truncated)
+      setQueuedMessages([])
+      const sid = sessionIdRef.current
+      if (sid) {
+        try {
+          await api.resetSessionProvider(sid, {
+            messages: truncated,
+            title: truncated.find((m) => m.role === 'user')?.text?.slice(0, 60) || newPrompt.slice(0, 60),
+            provider: selectedProviderRef.current,
+            model: selectedModelRef.current,
+          })
+        } catch {
+          // proceed even if reset endpoint returns transient error
+        }
+      }
+      handleSendAgentRef.current(
+        newPrompt,
+        target.markIds ? [...target.markIds] : [],
+        target.mode || agentMode,
+        target.contextChip ?? null,
+        target.attachments || [],
+      )
+    },
+    [agentMode, rollbackTruncatedPendingDiffIfNeeded, showToast],
+  )
+
+  const handleRetryMessage = useCallback(
+    async (assistantMessageId: string) => {
+      if (runningTurn.current) {
+        showToast('当前仍有运行中的轮次，请先停止后再重试')
+        return
+      }
+      const list = messagesRef.current
+      const idx = list.findIndex((m) => m.id === assistantMessageId)
+      if (idx < 0) return
+      const userIdx = findRetryUserMessageIndex(list, idx)
+      if (userIdx < 0) {
+        showToast('未找到对应的上一条用户指令，无法重试')
+        return
+      }
+      const userMsg = list[userIdx]
+      const truncated = list.slice(0, userIdx)
+      const dropped = list.slice(userIdx)
+      const rolledBack = await rollbackTruncatedPendingDiffIfNeeded(dropped)
+      if (!rolledBack) return
+      setMessages(truncated)
+      const sid = sessionIdRef.current
+      if (sid) {
+        try {
+          await api.resetSessionProvider(sid, {
+            messages: truncated,
+            title: truncated.find((m) => m.role === 'user')?.text?.slice(0, 60) || userMsg.text.slice(0, 60),
+            provider: selectedProviderRef.current,
+            model: selectedModelRef.current,
+          })
+        } catch {
+          // ignore transient reset failure
+        }
+      }
+      const retryPrompt = userMsg.rawPrompt !== undefined ? userMsg.rawPrompt : userMsg.text
+      handleSendAgentRef.current(
+        retryPrompt,
+        userMsg.markIds ? [...userMsg.markIds] : [],
+        userMsg.mode || agentMode,
+        userMsg.contextChip ?? null,
+        userMsg.attachments || [],
+      )
+    },
+    [agentMode, rollbackTruncatedPendingDiffIfNeeded, showToast],
   )
 
   const handleInterruptAgent = useCallback(async () => {
@@ -1211,6 +1857,10 @@ export default function App() {
         return
       }
       const res = await api.cancelActiveTurn(runningTurn.current)
+      if (res.preserved_partial_diff) {
+        showToast('已停止执行并保留已完成局部修改进入 Diff 审阅')
+        return
+      }
       if (res.already_finished) {
         await syncActiveTurnState()
         showToast('该轮次已完成生成，已同步最新待审 Diff')
@@ -1228,38 +1878,45 @@ export default function App() {
   }, [showToast, syncActiveTurnState])
 
   const handleNewSession = useCallback(async () => {
-    if (sessionId && messages.length > 0) {
-      await persistCurrentSession(messages, sessionId)
+    if (sessionIdRef.current && messagesRef.current.length > 0) {
+      await persistCurrentSession(messagesRef.current, sessionIdRef.current)
     }
     setSessionId('')
     setMessages([])
+    setQueuedMessages([])
     setProviderUsage(null)
     showToast('旧会话已归档保存，已开启新的短会话')
-  }, [messages, persistCurrentSession, sessionId, showToast])
+  }, [persistCurrentSession, showToast])
 
-  const handleLoadSession = async (sid: string) => {
-    try {
-      if (sessionId && sessionId !== sid && messages.length > 0) {
-        await persistCurrentSession(messages, sessionId)
+  const handleLoadSession = useCallback(
+    async (sid: string) => {
+      try {
+        if (sessionIdRef.current && sessionIdRef.current !== sid && messagesRef.current.length > 0) {
+          await persistCurrentSession(messagesRef.current, sessionIdRef.current)
+        }
+        const detail = await api.getSession(sid)
+        setSessionId(detail.session_id)
+        setMessages(detail.messages || [])
+        if (mcpModeRef.current) setMcpMode(false)
+        showToast(`已载入历史会话：${detail.title}`)
+      } catch (err) {
+        showToast(`载入会话失败: ${err}`)
       }
-      const detail = await api.getSession(sid)
-      setSessionId(detail.session_id)
-      setMessages(detail.messages || [])
-      if (mcpMode) setMcpMode(false)
-      showToast(`已载入历史会话：${detail.title}`)
-    } catch (err) {
-      showToast(`载入会话失败: ${err}`)
-    }
-  }
+    },
+    [persistCurrentSession, showToast],
+  )
 
-  const handleDeleteSession = async (sid: string) => {
-    await api.deleteSession(sid)
-    if (sessionId === sid) {
-      setSessionId('')
-      setMessages([])
-    }
-    await refreshSessionsAndUndo()
-  }
+  const handleDeleteSession = useCallback(
+    async (sid: string) => {
+      await api.deleteSession(sid)
+      if (sessionIdRef.current === sid) {
+        setSessionId('')
+        setMessages([])
+      }
+      await refreshSessionsAndUndo()
+    },
+    [refreshSessionsAndUndo],
+  )
 
   const handleUndoLastTurn = useCallback(async () => {
     if (!undoableTurn || undoBusy) return
@@ -1573,23 +2230,61 @@ export default function App() {
     handleRejectDiff,
   ])
 
-  const handleToggleTheme = () => {
-    const next = effectiveTheme === 'dark' ? 'light' : 'dark'
+  const patchAppearanceOptimistic = useCallback((patch: Partial<AppearanceSettings>) => {
+    setSettings((prev) =>
+      prev
+        ? {
+            ...prev,
+            appearance: {
+              ...prev.appearance,
+              ...patch,
+            },
+          }
+        : prev,
+    )
+    pendingAppearancePatchRef.current = { ...pendingAppearancePatchRef.current, ...patch }
+    const seq = ++appearanceSaveSeqRef.current
+    if (appearanceSaveTimerRef.current !== null) {
+      window.clearTimeout(appearanceSaveTimerRef.current)
+    }
+    appearanceSaveTimerRef.current = window.setTimeout(() => {
+      appearanceSaveTimerRef.current = null
+      const payload = pendingAppearancePatchRef.current
+      pendingAppearancePatchRef.current = {}
+      api
+        .updateSettings({ appearance: payload })
+        .then((updated) => {
+          if (seq === appearanceSaveSeqRef.current) {
+            setSettings(updated)
+          }
+        })
+        .catch(() => {})
+    }, 250)
+  }, [])
+
+  const handleToggleTheme = useCallback(() => {
+    const curPref = settingsRef.current?.appearance.theme ?? 'system'
+    const curEffective = curPref === 'system' ? resolveSystemTheme() : curPref
+    const next = curEffective === 'dark' ? 'light' : 'dark'
     handleSaveSettings({ appearance: { theme: next } }).catch(() => {})
-  }
+  }, [handleSaveSettings])
 
-  const handleChangePdfColorMode = (mode: PdfColorMode) => {
-    handleSaveSettings({
-      appearance: { pdf_color_mode: mode, pdf_dark_filter: mode !== 'original' },
-    }).catch(() => {})
-  }
+  const handleChangePdfColorMode = useCallback(
+    (mode: PdfColorMode) => {
+      patchAppearanceOptimistic({ pdf_color_mode: mode, pdf_dark_filter: mode !== 'original' })
+    },
+    [patchAppearanceOptimistic],
+  )
 
-  const handleChangeReadingFontSize = (size: number) => {
-    handleSaveSettings({ appearance: { translation_font_size: size } }).catch(() => {})
-  }
+  const handleChangeReadingFontSize = useCallback(
+    (size: number) => {
+      patchAppearanceOptimistic({ translation_font_size: size })
+    },
+    [patchAppearanceOptimistic],
+  )
 
-  const handleRevealPdf = async () => {
-    const p = project?.root_pdf_path
+  const handleRevealPdf = useCallback(async () => {
+    const p = projectRef.current?.root_pdf_path
     if (p && window.paperDesktop?.showItemInFolder) {
       const ok = await window.paperDesktop.showItemInFolder(p)
       if (ok) return
@@ -1600,11 +2295,81 @@ export default function App() {
     } catch (err) {
       showToast(`无法定位 PDF: ${err}`)
     }
-  }
+  }, [showToast])
 
-  const handleToggleViewportLazy = (next: boolean) => {
-    handleSaveSettings({ translation: { auto_viewport_lazy_translate: next } }).catch(() => {})
-  }
+  const handleToggleViewportLazy = useCallback(
+    (next: boolean) => {
+      handleSaveSettings({ translation: { auto_viewport_lazy_translate: next } }).catch(() => {})
+    },
+    [handleSaveSettings],
+  )
+
+  const handleRequestMark = useCallback((draft: MarkDraft) => setMarkDraft(draft), [])
+  const handleJumpToBlockFromPdf = useCallback((bid: string) => {
+    setActiveBlockId(bid)
+    setMiddleMode('translation')
+  }, [])
+  const handleToggleScrollSync = useCallback(() => setScrollSyncLocked((v) => !v), [])
+  const handleToggleSidebar = useCallback(() => setSidebarOpen((v) => !v), [])
+  const handleOpenSourceFile = useCallback(
+    (f: string) => {
+      void handleJumpToLocation(f, 1)
+    },
+    [handleJumpToLocation],
+  )
+  const handleOpenUpdateModal = useCallback(() => {
+    setUpdateApplyResult(null)
+    setUpdateModalOpen(true)
+  }, [])
+  const handleOpenProjectSettings = useCallback(() => setProjectSettingsOpen(true), [])
+  const handleOpenGlobalSettings = useCallback(() => {
+    setSettingsInitialTab('general')
+    setSettingsOpen(true)
+  }, [])
+  const handleToggleBuildInspector = useCallback(() => setBuildInspectorOpen((v) => !v), [])
+  const handleOpenCommandPalette = useCallback(() => setCommandPaletteOpen(true), [])
+  const handleOpenGlossary = useCallback(() => setGlossaryOpen(true), [])
+  const handleToggleMcpMode = useCallback(() => setMcpMode((v) => !v), [])
+  const handleChangeProvider = useCallback(
+    (id: string) => {
+      setSelectedProvider(id)
+      const found = providersRef.current.find((p) => p.id === id)
+      const defModel = found?.models.find((m) => m.id === found.default_model) || found?.models[0]
+      setSelectedModel(defModel?.id || found?.default_model || '')
+      if (defModel?.default_effort) {
+        setEffort(defModel.default_effort)
+      }
+      if (found?.supports_quota) {
+        refreshQuota(id, false).catch(() => {})
+      }
+    },
+    [refreshQuota],
+  )
+  const handleClearContext = useCallback(() => setContextChip(null), [])
+  const handleOpenDiffFromAgent = useCallback(
+    (tid: string) => {
+      void openDiffForTurn(tid, '内嵌 Agent')
+    },
+    [openDiffForTurn],
+  )
+  const handleRefreshQuotaFromAgent = useCallback(
+    (pid: string) => refreshQuota(pid, true),
+    [refreshQuota],
+  )
+  const handleOpenProviderSettings = useCallback(() => {
+    setSettingsInitialTab('providers')
+    setSettingsOpen(true)
+  }, [])
+  const handleSummarySaved = useCallback((content: string) => setPaperSummary(content), [])
+  const handleSendAgentFromPane = useCallback(
+    (p: string, mids: number[], atts: ChatAttachment[] = []) =>
+      handleSendAgent(p, mids, undefined, undefined, atts),
+    [handleSendAgent],
+  )
+  const handleSteerFromPane = useCallback(
+    (p: string, mids: number[], atts: ChatAttachment[] = []) => handleSteerAgent(p, mids, atts),
+    [handleSteerAgent],
+  )
 
   const pdfNode = (
     <PdfPane
@@ -1616,6 +2381,7 @@ export default function App() {
       pdfColorMode={settings?.appearance.pdf_color_mode ?? 'auto'}
       darkFilter={settings?.appearance.pdf_dark_filter ?? true}
       highlightBoxes={highlightBoxes}
+      scrollTarget={pdfScrollTarget}
       marks={marks}
       activeMarkId={activeMarkId}
       lang={lang}
@@ -1624,12 +2390,9 @@ export default function App() {
       onActivePageChange={handlePdfPageScroll}
       onSelectForAgent={handleSelectForAgent}
       onLockMcpSelection={handleLockMcpSelection}
-      onRequestMark={(draft) => setMarkDraft(draft)}
+      onRequestMark={handleRequestMark}
       onClickMarkBadge={handleJumpToMark}
-      onJumpToBlock={(bid) => {
-        setActiveBlockId(bid)
-        setMiddleMode('translation')
-      }}
+      onJumpToBlock={handleJumpToBlockFromPdf}
     />
   )
 
@@ -1654,7 +2417,7 @@ export default function App() {
         key={project?.workspace_id}
         workspaceId={project?.workspace_id || ''}
         projectRoot={project?.root_dir || ''}
-        files={project?.files || []}
+        files={project?.files || EMPTY_FILES}
         defaultFile={project?.main_tex || 'main.tex'}
         jumpTarget={sourceJumpTarget}
         fontSize={settings?.appearance.diff_font_size ?? 13}
@@ -1665,13 +2428,13 @@ export default function App() {
         onSaved={async () => {
           await refreshProjectAndBlocks()
         }}
-        onRequestMark={(draft) => setMarkDraft(draft)}
+        onRequestMark={handleRequestMark}
       />
     ) : (
       <TranslationPane
         key={project?.workspace_id}
         blocks={blocks}
-        macros={project?.macros || {}}
+        macros={project?.macros || EMPTY_MACROS}
         bibMap={bibMap}
         activeBlockId={activeBlockId}
         marks={marks}
@@ -1689,13 +2452,13 @@ export default function App() {
         lang={lang}
         onToggleAutoViewportLazy={handleToggleViewportLazy}
         onChangeFontSize={handleChangeReadingFontSize}
-        onToggleScrollSync={() => setScrollSyncLocked((v) => !v)}
+        onToggleScrollSync={handleToggleScrollSync}
         onVisibleBlockScroll={handleTranslationScroll}
         onBlockClick={handleBlockClick}
         onTranslateBlocks={handleTranslateBlocks}
         onSelectForAgent={handleSelectForAgent}
         onLockMcpSelection={handleLockMcpSelection}
-        onRequestMark={(draft) => setMarkDraft(draft)}
+        onRequestMark={handleRequestMark}
         onClickMarkBadge={handleJumpToMark}
       />
     )
@@ -1718,26 +2481,20 @@ export default function App() {
         lang={lang}
         settingsShortcut={settings?.shortcuts.open_settings || 'Ctrl+,'}
         availableUpdate={updateInfo}
-        onOpenUpdateModal={() => {
-          setUpdateApplyResult(null)
-          setUpdateModalOpen(true)
-        }}
+        onOpenUpdateModal={handleOpenUpdateModal}
         onOpenProject={handleOpenProject}
         onPatchWorkspace={handlePatchWorkspace}
         onRemoveWorkspace={handleRemoveWorkspace}
-        onOpenProjectSettings={() => setProjectSettingsOpen(true)}
-        onOpenGlobalSettings={() => {
-          setSettingsInitialTab('general')
-          setSettingsOpen(true)
-        }}
-        onOpenBuildInspector={() => setBuildInspectorOpen((v) => !v)}
+        onOpenProjectSettings={handleOpenProjectSettings}
+        onOpenGlobalSettings={handleOpenGlobalSettings}
+        onOpenBuildInspector={handleToggleBuildInspector}
         onRevealPdf={handleRevealPdf}
-        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        onOpenCommandPalette={handleOpenCommandPalette}
         onCompile={handleCompile}
         onTranslateAll={handleTranslateAllPending}
         onChangeMiddleMode={setMiddleMode}
-        onOpenGlossary={() => setGlossaryOpen(true)}
-        onToggleMcpMode={() => setMcpMode((v) => !v)}
+        onOpenGlossary={handleOpenGlossary}
+        onToggleMcpMode={handleToggleMcpMode}
         onUnlockSelection={handleUnlockSelection}
         onToggleTheme={handleToggleTheme}
         onToggleMark={handleToggleMark}
@@ -1788,10 +2545,10 @@ export default function App() {
           activeSessionId={sessionId}
           undoableTurn={undoableTurn}
           undoBusy={undoBusy}
-          sourceFiles={project?.files || []}
+          sourceFiles={project?.files || EMPTY_FILES}
           figures={projectFigures}
           lang={lang}
-          onToggleOpen={() => setSidebarOpen((v) => !v)}
+          onToggleOpen={handleToggleSidebar}
           onChangeTab={setSidebarTab}
           onJumpToBlock={handleBlockClick}
           onOpenProject={handleOpenProject}
@@ -1799,7 +2556,7 @@ export default function App() {
           onDeleteSession={handleDeleteSession}
           onNewSession={handleNewSession}
           onUndoLastTurn={handleUndoLastTurn}
-          onOpenSourceFile={(f) => handleJumpToLocation(f, 1)}
+          onOpenSourceFile={handleOpenSourceFile}
         />
 
         <div className="flex-1 min-w-0 h-full">
@@ -1846,46 +2603,40 @@ export default function App() {
                   mode={agentMode}
                   running={agentRunning}
                   messages={messages}
+                  queuedMessages={queuedMessages}
                   contextChip={contextChip}
                   marks={marks}
                   activeMarkId={activeMarkId}
                   quota={quotas[selectedProvider]}
                   providerUsage={providerUsage}
-                  slashCommands={settings?.commands.slash_commands || []}
+                  slashCommands={settings?.commands.slash_commands || EMPTY_SLASH_COMMANDS}
                   globalRules={settings?.commands.global_rules || ''}
                   paperSummary={paperSummary}
-                  sourceFiles={project?.files || []}
+                  sourceFiles={project?.files || EMPTY_FILES}
                   blocks={blocks}
                   bibEntries={bibEntries}
                   lang={lang}
                   sendSignal={sendSignal}
-                  onChangeProvider={(id) => {
-                    setSelectedProvider(id)
-                    const found = providers.find((p) => p.id === id)
-                    const defModel =
-                      found?.models.find((m) => m.id === found.default_model) || found?.models[0]
-                    setSelectedModel(defModel?.id || found?.default_model || '')
-                    if (defModel?.default_effort) {
-                      setEffort(defModel.default_effort)
-                    }
-                    if (found?.supports_quota) {
-                      refreshQuota(id, false).catch(() => {})
-                    }
-                  }}
+                  onChangeProvider={handleChangeProvider}
                   onChangeModel={setSelectedModel}
                   onChangeEffort={setEffort}
                   onChangeMode={setAgentMode}
-                  onClearContext={() => setContextChip(null)}
+                  onClearContext={handleClearContext}
                   onNewSession={handleNewSession}
-                  onSend={(p, mids) => handleSendAgent(p, mids)}
+                  onSend={handleSendAgentFromPane}
+                  onSteer={handleSteerFromPane}
+                  onEnqueue={handleEnqueueMessage}
+                  onEditQueued={handleEditQueuedMessage}
+                  onRemoveQueued={handleRemoveQueuedMessage}
+                  onSteerQueued={handleSteerQueuedMessage}
+                  onEditAndResend={handleEditAndResend}
+                  onRetryMessage={handleRetryMessage}
+                  onToast={showToast}
                   onInterrupt={handleInterruptAgent}
-                  onOpenDiff={(tid) => openDiffForTurn(tid, '内嵌 Agent')}
-                  onRefreshQuota={(pid) => refreshQuota(pid, true)}
-                  onOpenProviderSettings={() => {
-                    setSettingsInitialTab('providers')
-                    setSettingsOpen(true)
-                  }}
-                  onSummarySaved={(content) => setPaperSummary(content)}
+                  onOpenDiff={handleOpenDiffFromAgent}
+                  onRefreshQuota={handleRefreshQuotaFromAgent}
+                  onOpenProviderSettings={handleOpenProviderSettings}
+                  onSummarySaved={handleSummarySaved}
                   onConvertFindingToMark={handleConvertFindingToMark}
                   onJumpToLocation={handleJumpToLocation}
                   onToggleMark={handleToggleMark}

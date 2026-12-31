@@ -278,7 +278,12 @@ def handle_prompt(rid, params):
         send({
             "jsonrpc": "2.0",
             "method": "session/update",
-            "params": {"update": {"sessionUpdate": "tool_call", "title": "slow_tool", "kind": "read"}},
+            "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "slow_1", "title": "slow_tool", "kind": "read"}},
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "slow_1", "title": "slow_tool", "status": "completed"}},
         })
         time.sleep(10.0)
         return
@@ -548,7 +553,8 @@ def run_turn_worker(prompt_text, turn_id):
     if "IDLE_ME" in prompt_text:
         sys.stderr.write("fake_codex hung on shell\n")
         sys.stderr.flush()
-        send({"method": "item/started", "params": {"item": {"type": "commandExecution", "command": "slow_cmd"}}})
+        send({"method": "item/started", "params": {"item": {"id": "slow_cmd_1", "type": "commandExecution", "command": "slow_cmd"}}})
+        send({"method": "item/completed", "params": {"item": {"id": "slow_cmd_1", "type": "commandExecution", "status": "completed"}}})
         time.sleep(10.0)
         return
 

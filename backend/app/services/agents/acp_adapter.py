@@ -28,6 +28,8 @@ from app.services.agents.base import (
     classify_tool_kind,
     clean_tool_display,
     extract_relative_tool_file,
+    extract_tool_exit_code,
+    extract_tool_failure_detail,
 )
 from app.services.updater import get_current_version
 from app.services.permissions import (
@@ -848,11 +850,14 @@ class _WarmAcpSession:
 
 
 class AcpAdapter(ProviderAdapter):
-    """Generic ACP stdio JSON-RPC 2.0 adapter supporting `agy acp` with warm sessions, steer, and idle watchdog."""
+    """Generic ACP stdio JSON-RPC 2.0 adapter supporting `agy acp` with warm sessions, steer, and T3-aligned watchdog."""
 
     supports_native_resume: bool = True
-    idle_timeout_sec: float = 120.0
-    total_timeout_sec: float = 1200.0
+    # Aligned with T3 Code's Antigravity ACP flavor: 15m idle when no tools are running,
+    # 30m hold while background/running tools are active, and no arbitrary total turn cap.
+    idle_timeout_sec: Optional[float] = 900.0
+    active_tool_timeout_sec: Optional[float] = 1800.0
+    total_timeout_sec: Optional[float] = None
     warm_idle_ttl_sec: float = 900.0
     max_warm_sessions: int = 4
 
@@ -1420,8 +1425,10 @@ class AcpAdapter(ProviderAdapter):
 
             # Avoid duplicate permission rows when an already-tracked toolCall is auto-allowed
             should_emit_perm_row = is_declined or user_interacted or (call_id not in tool_meta)
+            perm_call_id = f"{call_id}:perm" if call_id in tool_meta else call_id
+            if is_declined:
+                tool_meta.pop(call_id, None)
             if should_emit_perm_row:
-                perm_call_id = f"{call_id}:perm" if call_id in tool_meta else call_id
                 await emit(
                     "tool_call",
                     {
@@ -1501,6 +1508,15 @@ class AcpAdapter(ProviderAdapter):
             elif utype == "tool_call_update":
                 call_id = str(update.get("toolCallId") or update.get("callId") or update.get("id") or "")
                 tstatus = str(update.get("status") or "updated")
+                exit_code = extract_tool_exit_code(update)
+                raw_kind = str(update.get("kind") or "")
+                if (
+                    tstatus.lower() == "completed"
+                    and raw_kind.lower() == "execute"
+                    and exit_code is not None
+                    and exit_code != 0
+                ):
+                    tstatus = "failed"
                 is_terminal = tstatus.lower() in (
                     "completed",
                     "done",
@@ -1513,6 +1529,7 @@ class AcpAdapter(ProviderAdapter):
                     "cancelled",
                     "canceled",
                 )
+                is_error = tstatus.lower() in ("error", "failed", "declined", "cancelled", "canceled")
                 if is_terminal:
                     recovery.record_tool_outcome(tstatus)
                 meta = tool_meta.pop(call_id, None) if (call_id and is_terminal) else tool_meta.get(call_id)
@@ -1521,9 +1538,16 @@ class AcpAdapter(ProviderAdapter):
                     meta[3] if meta else ""
                 )
                 tname, tdetail = clean_tool_display(raw_name, str(update.get("title") or ""), rel_file, cwd_res)
-                kind = classify_tool_kind(tname, raw_name, str(update.get("kind") or (meta[2] if meta else "")))
+                kind = classify_tool_kind(tname, raw_name, raw_kind or (meta[2] if meta else ""))
+                if call_id and not is_terminal and call_id not in tool_meta:
+                    tool_meta[call_id] = (time.monotonic(), tname, kind, rel_file)
+                failure_detail = extract_tool_failure_detail(update) if is_error else ""
+                if failure_detail:
+                    tdetail = failure_detail
                 duration_ms = int(round((time.monotonic() - meta[0]) * 1000)) if (meta and is_terminal) else None
-                last_tool_status = f"{tname} [{tstatus}]"
+                last_tool_status = (
+                    f"{tname} [{tstatus}]: {failure_detail[:120]}" if failure_detail else f"{tname} [{tstatus}]"
+                )
                 payload_out: Dict[str, Any] = {
                     "call_id": call_id,
                     "name": tname,
@@ -1542,9 +1566,15 @@ class AcpAdapter(ProviderAdapter):
         warm.on_update = _handle_update
 
         async def _await_with_watchdog(fut: asyncio.Future[Dict[str, Any]]) -> Dict[str, Any]:
-            idle_lim = max(0.05, float(self.idle_timeout_sec))
-            total_lim = max(idle_lim, float(self.total_timeout_sec))
-            step = min(1.0, max(0.05, idle_lim / 4.0))
+            idle_lim = max(0.05, float(self.idle_timeout_sec)) if self.idle_timeout_sec is not None else None
+            tool_lim = (
+                max(0.05, float(self.active_tool_timeout_sec))
+                if self.active_tool_timeout_sec is not None
+                else None
+            )
+            total_lim = max(0.05, float(self.total_timeout_sec)) if self.total_timeout_sec is not None else None
+            limits = [lim for lim in (idle_lim, tool_lim, total_lim) if lim is not None]
+            step = min(1.0, max(0.05, min(limits) / 4.0)) if limits else 1.0
             while not fut.done():
                 if budget.is_waiting:
                     try:
@@ -1552,18 +1582,31 @@ class AcpAdapter(ProviderAdapter):
                     except asyncio.TimeoutError:
                         continue
                 active_elapsed = budget.active_elapsed_sec()
-                if active_elapsed >= total_lim:
+                if total_lim is not None and active_elapsed >= total_lim:
                     fut.cancel()
                     raise asyncio.TimeoutError(
                         f"Antigravity (agy acp) 单轮有效执行时长超过上限（{total_lim:.0f} 秒）"
                     )
+                has_active_tools = bool(tool_meta)
+                eff_idle_lim = tool_lim if has_active_tools else idle_lim
                 idle_elapsed = budget.idle_elapsed_sec()
-                if idle_elapsed >= idle_lim:
+                if eff_idle_lim is not None and idle_elapsed >= eff_idle_lim:
                     fut.cancel()
+                    if has_active_tools:
+                        active_names = ", ".join(m[1] for m in list(tool_meta.values())[:3])
+                        raise asyncio.TimeoutError(
+                            f"Antigravity (agy acp) 运行中工具（{active_names}）连续 {idle_elapsed:.1f} 秒无事件，"
+                            f"超过活跃工具等待上限（{eff_idle_lim:.0f} 秒）"
+                        )
                     raise asyncio.TimeoutError(
-                        f"Antigravity (agy acp) 空闲超时（连续 {idle_elapsed:.1f} 秒未收到任何流式事件，上限 {idle_lim:.0f} 秒）"
+                        f"Antigravity (agy acp) 空闲超时（连续 {idle_elapsed:.1f} 秒未收到任何流式事件，上限 {eff_idle_lim:.0f} 秒）"
                     )
-                wait_slice = min(step, max(0.02, idle_lim - idle_elapsed), max(0.02, total_lim - active_elapsed))
+                wait_candidates = [step]
+                if eff_idle_lim is not None:
+                    wait_candidates.append(max(0.02, eff_idle_lim - idle_elapsed))
+                if total_lim is not None:
+                    wait_candidates.append(max(0.02, total_lim - active_elapsed))
+                wait_slice = min(wait_candidates)
                 try:
                     return await asyncio.wait_for(asyncio.shield(fut), timeout=wait_slice)
                 except asyncio.TimeoutError:

@@ -27,6 +27,8 @@ from app.services.agents.base import (
     classify_tool_kind,
     clean_tool_display,
     extract_relative_tool_file,
+    extract_tool_exit_code,
+    extract_tool_failure_detail,
 )
 from app.services.updater import get_current_version
 from app.services.permissions import (
@@ -478,8 +480,11 @@ class CodexAppServerAdapter(ProviderAdapter):
     display_name = "Codex (ChatGPT Subscription)"
     protocol = "codex-app-server"
     supports_native_resume = True
-    idle_timeout_sec: float = 120.0
-    total_timeout_sec: float = 1200.0
+    # Aligned with T3 Code's CodexAdapterV2: no short inactivity or total-turn kill switches on active turns.
+    # Lifecycle is governed by `turn/completed`, server errors, process EOF, and user interrupt.
+    idle_timeout_sec: Optional[float] = None
+    active_tool_timeout_sec: Optional[float] = None
+    total_timeout_sec: Optional[float] = None
     warm_idle_ttl_sec: float = 900.0
     max_warm_sessions: int = 4
 
@@ -995,8 +1000,10 @@ class CodexAppServerAdapter(ProviderAdapter):
             safe_reason, _ = redact_sensitive_text(reason)
             last_tool_status = f"{method} -> {decision} ({safe_reason})"
             should_emit_perm_row = (decision != "accept") or user_interacted or (call_id not in tool_meta)
+            perm_call_id = f"{call_id}:perm" if call_id in tool_meta else call_id
+            if decision == "decline":
+                tool_meta.pop(call_id, None)
             if should_emit_perm_row:
-                perm_call_id = f"{call_id}:perm" if call_id in tool_meta else call_id
                 await emit(
                     "tool_call",
                     {
@@ -1094,13 +1101,25 @@ class CodexAppServerAdapter(ProviderAdapter):
                     call_id = str(item.get("id") or item.get("callId") or "")
                     meta = tool_meta.pop(call_id, None) if call_id else None
                     tstatus = str(item.get("status", "done"))
+                    exit_code = extract_tool_exit_code(item)
+                    if (
+                        tstatus.lower() in ("completed", "done")
+                        and itype.lower() == "commandexecution"
+                        and exit_code is not None
+                        and exit_code != 0
+                    ):
+                        tstatus = "failed"
                     recovery.record_tool_outcome(tstatus)
                     rel_file = extract_relative_tool_file(_collect_codex_paths(item), cwd_res) or (
                         meta[3] if meta else ""
                     )
                     kind = meta[2] if meta else classify_tool_kind(itype, "", "")
+                    is_error = tstatus.lower() in ("error", "failed", "declined", "cancelled", "canceled")
+                    failure_detail = extract_tool_failure_detail(item) if is_error else ""
                     duration_ms = int(round((time.monotonic() - meta[0]) * 1000)) if meta else None
-                    last_tool_status = f"{itype} [{tstatus}]"
+                    last_tool_status = (
+                        f"{itype} [{tstatus}]: {failure_detail[:120]}" if failure_detail else f"{itype} [{tstatus}]"
+                    )
                     res_payload: Dict[str, Any] = {
                         "call_id": call_id,
                         "name": meta[1] if meta else itype,
@@ -1108,6 +1127,8 @@ class CodexAppServerAdapter(ProviderAdapter):
                         "status": tstatus,
                         "file": rel_file,
                     }
+                    if failure_detail:
+                        res_payload["detail"] = failure_detail
                     if duration_ms is not None:
                         res_payload["duration_ms"] = max(0, duration_ms)
                     await emit("tool_result", res_payload)
@@ -1233,10 +1254,17 @@ class CodexAppServerAdapter(ProviderAdapter):
 
             self._active_steers[turn_id] = _do_steer
 
-            # Idle activity watchdog & active execution budget (both paused during user approval waits)
-            idle_lim = max(0.05, float(self.idle_timeout_sec))
-            total_lim = max(idle_lim, float(self.total_timeout_sec))
-            step = min(1.0, max(0.05, idle_lim / 4.0))
+            # Idle activity watchdog & active execution budget (both paused during approval waits;
+            # normal idle timeout also pauses while active tools/commands are still running).
+            idle_lim = max(0.05, float(self.idle_timeout_sec)) if self.idle_timeout_sec is not None else None
+            tool_lim = (
+                max(0.05, float(self.active_tool_timeout_sec))
+                if self.active_tool_timeout_sec is not None
+                else None
+            )
+            total_lim = max(0.05, float(self.total_timeout_sec)) if self.total_timeout_sec is not None else None
+            limits = [lim for lim in (idle_lim, tool_lim, total_lim) if lim is not None]
+            step = min(1.0, max(0.05, min(limits) / 4.0)) if limits else 1.0
             while True:
                 while not turn_done_event.is_set():
                     if budget.is_waiting:
@@ -1246,16 +1274,29 @@ class CodexAppServerAdapter(ProviderAdapter):
                             continue
                         continue
                     active_elapsed = budget.active_elapsed_sec()
-                    if active_elapsed >= total_lim:
+                    if total_lim is not None and active_elapsed >= total_lim:
                         raise asyncio.TimeoutError(
                             f"Codex (codex app-server) 单轮有效执行时长超过上限（{total_lim:.0f} 秒）"
                         )
+                    has_active_tools = bool(tool_meta)
+                    eff_idle_lim = tool_lim if has_active_tools else idle_lim
                     idle_elapsed = budget.idle_elapsed_sec()
-                    if idle_elapsed >= idle_lim:
+                    if eff_idle_lim is not None and idle_elapsed >= eff_idle_lim:
+                        if has_active_tools:
+                            active_names = ", ".join(m[1] for m in list(tool_meta.values())[:3])
+                            raise asyncio.TimeoutError(
+                                f"Codex (codex app-server) 运行中工具（{active_names}）连续 {idle_elapsed:.1f} 秒无事件，"
+                                f"超过活跃工具等待上限（{eff_idle_lim:.0f} 秒）"
+                            )
                         raise asyncio.TimeoutError(
-                            f"Codex (codex app-server) 空闲超时（连续 {idle_elapsed:.1f} 秒未收到任何流式事件，上限 {idle_lim:.0f} 秒）"
+                            f"Codex (codex app-server) 空闲超时（连续 {idle_elapsed:.1f} 秒未收到任何流式事件，上限 {eff_idle_lim:.0f} 秒）"
                         )
-                    wait_slice = min(step, max(0.02, idle_lim - idle_elapsed), max(0.02, total_lim - active_elapsed))
+                    wait_candidates = [step]
+                    if eff_idle_lim is not None:
+                        wait_candidates.append(max(0.02, eff_idle_lim - idle_elapsed))
+                    if total_lim is not None:
+                        wait_candidates.append(max(0.02, total_lim - active_elapsed))
+                    wait_slice = min(wait_candidates)
                     try:
                         await asyncio.wait_for(turn_done_event.wait(), timeout=wait_slice)
                     except asyncio.TimeoutError:

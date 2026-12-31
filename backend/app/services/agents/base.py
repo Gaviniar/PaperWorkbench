@@ -139,6 +139,87 @@ def clean_tool_display(name: str, detail: str, rel_file: str, cwd: Path) -> tupl
     return clean_name or "tool", clean_detail[:160]
 
 
+def _extract_text_fragments(value: Any, *, depth: int = 0) -> List[str]:
+    if value is None or depth > 4:
+        return []
+    if isinstance(value, str):
+        s = value.strip()
+        return [s] if s else []
+    if isinstance(value, dict):
+        out: List[str] = []
+        for key in (
+            "error",
+            "message",
+            "detail",
+            "reason",
+            "stderr",
+            "combinedOutput",
+            "combined_output",
+            "aggregatedOutput",
+            "output",
+            "text",
+            "content",
+        ):
+            if key in value and value[key] is not None:
+                out.extend(_extract_text_fragments(value[key], depth=depth + 1))
+                if out:
+                    break
+        return out
+    if isinstance(value, (list, tuple)):
+        out: List[str] = []
+        for item in value:
+            out.extend(_extract_text_fragments(item, depth=depth + 1))
+            if len(out) >= 3:
+                break
+        return out
+    return []
+
+
+def extract_tool_exit_code(payload: Dict[str, Any]) -> Optional[int]:
+    """Extract numeric exit code from ACP rawOutput or Codex tool completion payload."""
+    sources: List[Dict[str, Any]] = [payload]
+    raw_out = payload.get("rawOutput")
+    if isinstance(raw_out, dict):
+        sources.append(raw_out)
+    for src in sources:
+        for key in ("exitCode", "exit_code"):
+            val = src.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                return val
+    return None
+
+
+def extract_tool_failure_detail(payload: Dict[str, Any]) -> str:
+    """Extract a concise, redacted runtime error summary from a failed ACP or Codex tool event."""
+    if not isinstance(payload, dict):
+        return ""
+    fragments: List[str] = []
+    for key in ("error", "rawOutput", "content", "stderr", "aggregatedOutput", "output", "message"):
+        if key in payload and payload[key] is not None:
+            fragments.extend(_extract_text_fragments(payload[key]))
+            if fragments:
+                break
+    summary = ""
+    for frag in fragments:
+        lines = [ln.strip() for ln in frag.splitlines() if ln.strip()]
+        if lines:
+            # Prefer last non-empty error line when command output contains multi-line logs
+            picked = lines[-1] if len(lines) > 3 else " | ".join(lines)
+            summary = re.sub(r"\s+", " ", picked).strip()
+            if summary:
+                break
+    exit_code = extract_tool_exit_code(payload)
+    if exit_code is not None and exit_code != 0:
+        if summary and f"exit code {exit_code}" not in summary.lower():
+            summary = f"exit code {exit_code}: {summary}"
+        elif not summary:
+            summary = f"命令退出码 {exit_code}"
+    if not summary:
+        return ""
+    safe, _ = redact_sensitive_text(summary)
+    return safe[:240]
+
+
 @dataclass
 class ProviderTurnResult:
     ok: bool

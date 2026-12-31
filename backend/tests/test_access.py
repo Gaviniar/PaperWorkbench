@@ -602,3 +602,202 @@ async def test_e2e_acp_workspace_auto_preamble_cascade_cancel_recovers_and_never
     assert "权限拦截" in res2["error"]
     assert any(ev == "error" and "权限拦截" in str(p.get("message", "")) for ev, p in emit2.events)
     await acp2.close_all_sessions()
+
+
+_MOCK_ACP_BACKGROUND_TOOL_SCRIPT = r"""
+import json, sys, time
+
+mode = sys.argv[1]
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+def update(upd):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp_bg", "update": upd}})
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}})
+    elif method in ("session/new", "session/resume"):
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "acp_bg"}})
+    elif method == "session/prompt":
+        # 1. Start a long-running background download command (stays in_progress)
+        update({"sessionUpdate": "tool_call", "toolCallId": "bg_dl", "kind": "execute", "title": "curl.exe -Z download"})
+        update({"sessionUpdate": "tool_call_update", "toolCallId": "bg_dl", "status": "in_progress"})
+        # 2. Try reading an incomplete PDF -> fails with explicit tool runtime error (NOT permission decline!)
+        update({"sessionUpdate": "tool_call", "toolCallId": "bad_pdf", "kind": "read", "title": "File ref.pdf"})
+        update({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "bad_pdf",
+            "status": "failed",
+            "rawOutput": {"error": "PDF parse error: unexpected EOF (token=sk-secret1234567890abcdef)"},
+        })
+        # 3. Complete another quick read tool, emit interim message, then go silent while bg_dl runs!
+        update({"sessionUpdate": "tool_call", "toolCallId": "chk", "kind": "read", "title": "File check_claims.py"})
+        update({"sessionUpdate": "tool_call_update", "toolCallId": "chk", "status": "completed"})
+        update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "待后台下载任务完成后继续精读。"}})
+        if mode == "hang_forever":
+            time.sleep(10.0)
+            continue
+        # Stay completely silent longer than idle_timeout_sec (0.35s) while bg_dl is in_progress!
+        time.sleep(0.85)
+        update({"sessionUpdate": "tool_call_update", "toolCallId": "bg_dl", "status": "completed"})
+        update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\n全部 11 篇论文已下载并精读完成。"}})
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+    elif method in ("session/close", "session/cancel"):
+        if rid is not None:
+            send({"jsonrpc": "2.0", "id": rid, "result": {}})
+"""
+
+
+_MOCK_CODEX_BACKGROUND_TOOL_SCRIPT = r"""
+import json, sys, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize":
+        send({"id": rid, "result": {"userAgent": "mock-codex-bg"}})
+    elif method == "thread/start":
+        send({"id": rid, "result": {"thread": {"id": "thr_bg_1"}}})
+    elif method == "turn/start":
+        send({"id": rid, "result": {"turn": {"id": "ct_bg_1"}}})
+        send({"method": "item/started", "params": {"item": {"id": "cmd_bg_1", "type": "commandExecution", "command": "curl -Z"}}})
+        # Stay silent longer than test idle_timeout_sec (0.35s) while commandExecution is running!
+        time.sleep(0.85)
+        send({
+            "method": "item/completed",
+            "params": {
+                "item": {
+                    "id": "cmd_bg_1",
+                    "type": "commandExecution",
+                    "status": "completed",
+                    "exitCode": 22,
+                    "stderr": "curl: (22) The requested URL returned error: 404 Not Found",
+                }
+            },
+        })
+        send({"method": "item/agentMessage/delta", "params": {"delta": "Recovered after inspecting curl exit code."}})
+        send({"method": "turn/completed", "params": {"turn": {"id": "ct_bg_1", "status": "completed"}}})
+"""
+
+
+@pytest.mark.asyncio
+async def test_e2e_active_background_tools_pause_idle_watchdog_and_surface_failure_details(
+    tmp_path: Path, monkeypatch
+):
+    # 1. Verify T3-Code-aligned production defaults
+    assert AcpAdapter.idle_timeout_sec == 900.0
+    assert AcpAdapter.active_tool_timeout_sec == 1800.0
+    assert AcpAdapter.total_timeout_sec is None
+    assert CodexAppServerAdapter.idle_timeout_sec is None
+    assert CodexAppServerAdapter.active_tool_timeout_sec is None
+    assert CodexAppServerAdapter.total_timeout_sec is None
+
+    proj = _copy_demo(tmp_path, "bg_watchdog_paper")
+    pm = _make_pm(tmp_path, proj, "bg_wd")
+
+    # 2. ACP: silent background download outlives idle_timeout_sec (0.35s) without false timeout,
+    #    and failed read tool surfaces redacted runtime error detail clearly
+    acp_script = tmp_path / "mock_acp_bg.py"
+    acp_script.write_text(_MOCK_ACP_BACKGROUND_TOOL_SCRIPT, encoding="utf-8")
+    monkeypatch.setattr(
+        "app.services.agents.acp_adapter.resolve_command",
+        lambda _bin, _args: [sys.executable, "-u", str(acp_script), "succeed"],
+    )
+    acp = AcpAdapter(provider_id="agy", display_name="ACP", binary="agy", binary_getter=lambda: str(acp_script))
+    acp.idle_timeout_sec = 0.35
+    acp.active_tool_timeout_sec = 5.0
+    reg1 = ProviderRegistry()
+    reg1.register(acp)
+    orch1 = AgentOrchestrator(pm, reg1)
+    emit1 = _EventCollector()
+
+    res1 = await orch1.execute_turn(
+        AgentTurnRequest(
+            provider="agy",
+            mode="edit",
+            permission_mode="full-access",
+            prompt="Download 11 papers in background and summarize",
+            session_id="sess_bg_acp",
+            new_session=True,
+        ),
+        emit1,
+    )
+    assert res1["status"] == "completed", f"Background tool must pause idle_timeout_sec, got: {res1}"
+    done1 = [p for ev, p in emit1.events if ev == "turn_done"][-1]
+    assert "全部 11 篇论文已下载并精读完成" in done1["final_message"]
+    failed_reads = [
+        p for ev, p in emit1.events if ev == "tool_result" and p.get("call_id") == "bad_pdf"
+    ]
+    assert failed_reads and failed_reads[-1]["status"] == "failed"
+    assert "PDF parse error: unexpected EOF" in failed_reads[-1].get("detail", "")
+    assert "sk-secret1234567890abcdef" not in failed_reads[-1].get("detail", "")
+    await acp.close_all_sessions()
+
+    # 3. ACP: truly hung active tool still respects active_tool_timeout_sec with clear Chinese diagnostic
+    monkeypatch.setattr(
+        "app.services.agents.acp_adapter.resolve_command",
+        lambda _bin, _args: [sys.executable, "-u", str(acp_script), "hang_forever"],
+    )
+    acp_hang = AcpAdapter(provider_id="agy", display_name="ACP", binary="agy", binary_getter=lambda: str(acp_script))
+    acp_hang.idle_timeout_sec = 0.25
+    acp_hang.active_tool_timeout_sec = 0.45
+    res_hang = await acp_hang.run_turn(
+        turn_id="acp_bg_hang",
+        cwd=proj,
+        prompt="hang",
+        read_only=False,
+        emit=_EventCollector(),
+    )
+    assert res_hang.ok is False
+    assert "活跃工具等待上限" in res_hang.error
+    await acp_hang.close_all_sessions()
+
+    # 4. Codex: silent running commandExecution outlives idle_timeout_sec and non-zero exitCode surfaces detail
+    codex_script = tmp_path / "mock_codex_bg.py"
+    codex_script.write_text(_MOCK_CODEX_BACKGROUND_TOOL_SCRIPT, encoding="utf-8")
+    monkeypatch.setattr(
+        "app.services.agents.codex_adapter.resolve_command",
+        lambda _bin, _args: [sys.executable, "-u", str(codex_script)],
+    )
+    codex = CodexAppServerAdapter(binary_getter=lambda: str(codex_script))
+    codex.idle_timeout_sec = 0.35
+    codex.active_tool_timeout_sec = 5.0
+    reg2 = ProviderRegistry()
+    reg2.register(codex)
+    orch2 = AgentOrchestrator(pm, reg2)
+    emit2 = _EventCollector()
+
+    res2 = await orch2.execute_turn(
+        AgentTurnRequest(
+            provider="codex",
+            mode="edit",
+            permission_mode="full-access",
+            prompt="Run long download",
+            session_id="sess_bg_codex",
+            new_session=True,
+        ),
+        emit2,
+    )
+    assert res2["status"] == "completed", f"Active Codex commandExecution must pause idle_timeout_sec, got: {res2}"
+    cmd_results = [p for ev, p in emit2.events if ev == "tool_result" and p.get("call_id") == "cmd_bg_1"]
+    assert cmd_results and cmd_results[-1]["status"] == "failed"
+    assert "exit code 22" in cmd_results[-1].get("detail", "")
+    assert "404 Not Found" in cmd_results[-1].get("detail", "")
+    await codex.close_all_sessions()

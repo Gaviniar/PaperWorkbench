@@ -296,6 +296,7 @@ export interface ProviderUsageSnapshot {
   provider_id: string
   input_tokens: number
   output_tokens: number
+  context_used_tokens?: number | null
   context_window?: number
 }
 

@@ -826,4 +826,84 @@ describe('AgentPane Live Steer & Queued Messages', () => {
       model: 'gpt-5',
     })
   })
+
+  it('uses real-time context_used_tokens instead of cumulative turn input_tokens for context window occupancy', () => {
+    render(
+      <AgentPane
+        providers={[
+          {
+            id: 'agy',
+            name: 'Antigravity',
+            protocol: 'acp-jsonrpc-2.0',
+            available: true,
+            authenticated: true,
+            status_message: 'ready',
+            models: [
+              {
+                id: 'gemini-4-carbon-high',
+                label: 'Gemini Carbon (High)',
+                description: '',
+                is_default: true,
+                default_effort: '',
+                supported_efforts: [],
+                context_window: 1000000,
+              },
+            ],
+            default_model: 'gemini-4-carbon-high',
+            supports_login: true,
+            supports_quota: true,
+          },
+        ]}
+        selectedProvider="agy"
+        selectedModel="gemini-4-carbon-high"
+        effort=""
+        mode="edit"
+        running={false}
+        messages={[{ id: 'u1', role: 'user', text: 'Summarize 11 papers' }]}
+        contextChip={null}
+        marks={[]}
+        activeMarkId={null}
+        providerUsage={{
+          provider_id: 'agy',
+          input_tokens: 2600000,
+          output_tokens: 9000,
+          context_used_tokens: 160000,
+          context_window: 1000000,
+        }}
+        slashCommands={[]}
+        globalRules=""
+        paperSummary=""
+        lang="zh"
+        onChangeProvider={() => {}}
+        onChangeModel={() => {}}
+        onChangeEffort={() => {}}
+        onChangeMode={() => {}}
+        onClearContext={() => {}}
+        onNewSession={() => {}}
+        onSend={() => true}
+        onInterrupt={() => {}}
+        onOpenDiff={() => {}}
+        onToggleMark={async () => {}}
+        onToggleAllMarks={async () => {}}
+        onEditMarkInstruction={async () => {}}
+        onDeleteMark={async () => {}}
+        onJumpToMark={() => {}}
+        onRefreshQuota={async () => {}}
+        onOpenProviderSettings={() => {}}
+        onSummarySaved={() => {}}
+      />,
+    )
+
+    // Bottom context ring must display real-time occupancy (160k / 1.0M = 16%), NOT cumulative 2.6M / 1.0M (100%)
+    const ctxBtn = screen.getByText(/160k \/ 1\.0M \(16%\)/)
+    expect(ctxBtn).toBeInTheDocument()
+    expect(screen.queryByText(/2\.6M \/ 1\.0M/)).not.toBeInTheDocument()
+
+    // Opening the popover separates real-time context occupancy from cumulative per-turn input
+    fireEvent.click(ctxBtn)
+    expect(screen.getByText('Provider 实时上下文占用')).toBeInTheDocument()
+    expect(screen.getByText('160k')).toBeInTheDocument()
+    expect(screen.getByText('上轮累计输入（含多步工具调用）')).toBeInTheDocument()
+    expect(screen.getByText('2.6M')).toBeInTheDocument()
+  })
 })

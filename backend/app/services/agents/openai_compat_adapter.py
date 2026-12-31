@@ -573,6 +573,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                                 "provider_id": self.provider_id,
                                 "input_tokens": in_tok,
                                 "output_tokens": out_tok,
+                                "context_used_tokens": step_in,
                                 "session_input_tokens": self.session_input_tokens,
                                 "session_output_tokens": self.session_output_tokens,
                             },

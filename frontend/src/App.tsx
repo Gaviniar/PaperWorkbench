@@ -1088,7 +1088,20 @@ export default function App() {
         return
       }
       if (type === 'usage_updated' && payload?.provider_id) {
-        setProviderUsage(payload as ProviderUsageSnapshot)
+        const incoming = payload as ProviderUsageSnapshot
+        setProviderUsage((prev) =>
+          prev && prev.provider_id === incoming.provider_id
+            ? {
+                ...prev,
+                ...incoming,
+                context_used_tokens:
+                  incoming.context_used_tokens !== undefined
+                    ? incoming.context_used_tokens
+                    : prev.context_used_tokens,
+                context_window: incoming.context_window || prev.context_window,
+              }
+            : incoming,
+        )
         return
       }
       if (type === 'translation_block_done') {
@@ -2278,6 +2291,7 @@ export default function App() {
         setMessages(detail.messages || [])
         queuedMessagesRef.current = []
         setQueuedMessages([])
+        setProviderUsage(null)
         if (mcpModeRef.current) setMcpMode(false)
         showToast(`已载入历史会话：${detail.title}`)
       } catch (err) {
@@ -2305,6 +2319,7 @@ export default function App() {
         setMessages([])
         queuedMessagesRef.current = []
         setQueuedMessages([])
+        setProviderUsage(null)
       }
       await refreshSessionsAndUndo()
     },

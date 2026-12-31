@@ -423,31 +423,36 @@ def _extract_acp_model_config_id(sess_res: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _extract_acp_usage_snapshot(payload: Dict[str, Any]) -> Optional[Tuple[int, int, int]]:
-    """Extract (input_tokens, output_tokens, context_window) from ACP usage_update or _meta.antigravity.turnUsage.
+def _extract_acp_usage_snapshot(
+    payload: Dict[str, Any],
+) -> Optional[Tuple[int, int, Optional[int], int]]:
+    """Extract (turn_input_tokens, turn_output_tokens, context_used_tokens, context_window).
 
-    Follows T3 Code Antigravity 1.5+ accounting: ``inputTokens`` excludes ``cachedReadTokens``,
-    while ``outputTokens`` already includes thought tokens.
+    Strictly separates two distinct ACP telemetry concepts (aligned with T3 Code):
+    1. ``context_used_tokens`` / ``context_window``: real-time context window occupancy from
+       ``usage_update`` (``used`` / ``size``). Never populated from cumulative turn billing.
+    2. ``turn_input_tokens`` / ``turn_output_tokens``: cumulative per-turn usage from
+       ``_meta.antigravity.turnUsage`` or ``usage`` (``inputTokens + cachedReadTokens``, ``outputTokens``).
     """
     if not isinstance(payload, dict):
         return None
 
-    def _int_val(obj: Dict[str, Any], *keys: str) -> int:
+    def _int_val(obj: Dict[str, Any], *keys: str, allow_zero: bool = False) -> Optional[int]:
         for k in keys:
             raw = obj.get(k)
             if raw is None or isinstance(raw, bool):
                 continue
             try:
                 v = int(raw)
-                if v > 0:
+                if v > 0 or (allow_zero and v == 0):
                     return v
             except (TypeError, ValueError):
                 continue
-        return 0
+        return None
 
     meta = payload.get("_meta") if isinstance(payload.get("_meta"), dict) else {}
     ag_meta = meta.get("antigravity") if isinstance(meta.get("antigravity"), dict) else {}
-    usage_sources: List[Dict[str, Any]] = []
+    turn_usage_sources: List[Dict[str, Any]] = []
     for cand in (
         ag_meta.get("turnUsage"),
         ag_meta.get("usage"),
@@ -455,35 +460,41 @@ def _extract_acp_usage_snapshot(payload: Dict[str, Any]) -> Optional[Tuple[int, 
         meta.get("usage"),
         payload.get("turnUsage"),
         payload.get("usage"),
-        payload,
     ):
         if isinstance(cand, dict):
-            usage_sources.append(cand)
+            turn_usage_sources.append(cand)
 
     in_tokens = 0
     cached_read = 0
     out_tokens = 0
-    used_tokens = 0
-    ctx_window = 0
-
-    for src in usage_sources:
+    for src in turn_usage_sources:
         if not in_tokens:
-            in_tokens = _int_val(src, "inputTokens", "input_tokens", "promptTokens", "prompt_tokens")
+            in_tokens = _int_val(src, "inputTokens", "input_tokens", "promptTokens", "prompt_tokens") or 0
         if not cached_read:
-            cached_read = _int_val(src, "cachedReadTokens", "cached_read_tokens", "cachedInputTokens", "cached_input_tokens")
+            cached_read = (
+                _int_val(src, "cachedReadTokens", "cached_read_tokens", "cachedInputTokens", "cached_input_tokens")
+                or 0
+            )
         if not out_tokens:
-            out_tokens = _int_val(src, "outputTokens", "output_tokens", "completionTokens", "completion_tokens")
-        if not used_tokens:
-            used_tokens = _int_val(src, "used", "usedTokens", "used_tokens", "totalTokens", "total_tokens")
-        if not ctx_window:
-            ctx_window = _int_val(src, "size", "maxTokens", "max_tokens", "contextWindow", "context_window")
+            out_tokens = _int_val(src, "outputTokens", "output_tokens", "completionTokens", "completion_tokens") or 0
 
-    effective_in = in_tokens + cached_read if in_tokens else used_tokens
-    if used_tokens and effective_in < used_tokens and not out_tokens:
-        effective_in = used_tokens
-    if not effective_in and not out_tokens and not ctx_window:
+    turn_in = (in_tokens + cached_read) if (in_tokens or cached_read) else 0
+
+    # Real-time context window occupancy comes strictly from ACP `usage_update` (`used` / `size`),
+    # never from cumulative turn billing `inputTokens` / `totalTokens`.
+    context_used: Optional[int] = None
+    utype = str(payload.get("sessionUpdate") or payload.get("type") or "")
+    if utype == "usage_update" or any(k in payload for k in ("used", "usedTokens", "used_tokens")):
+        context_used = _int_val(payload, "used", "usedTokens", "used_tokens", allow_zero=True)
+
+    ctx_window = 0
+    for src in (payload, *turn_usage_sources):
+        if not ctx_window:
+            ctx_window = _int_val(src, "size", "maxTokens", "max_tokens", "contextWindow", "context_window") or 0
+
+    if not turn_in and not out_tokens and context_used is None and not ctx_window:
         return None
-    return effective_in, out_tokens, ctx_window
+    return turn_in, out_tokens, context_used, ctx_window
 
 
 def _is_path_inside_cwd(raw_path: str, cwd: Path) -> bool:
@@ -1331,33 +1342,40 @@ class AcpAdapter(ProviderAdapter):
         tool_seq = 0
         reported_in_tokens = 0
         reported_out_tokens = 0
+        reported_context_used: Optional[int] = None
         reported_context_window = 0
 
         def _touch_activity() -> None:
             budget.touch_activity()
 
+        async def _emit_usage_snapshot() -> None:
+            payload_u: Dict[str, Any] = {
+                "provider_id": self.provider_id,
+                "input_tokens": reported_in_tokens,
+                "output_tokens": reported_out_tokens,
+                "context_window": reported_context_window,
+            }
+            if reported_context_used is not None:
+                payload_u["context_used_tokens"] = reported_context_used
+            await emit("usage_updated", payload_u)
+
         async def _maybe_emit_usage(payload: Dict[str, Any]) -> None:
-            nonlocal reported_in_tokens, reported_out_tokens, reported_context_window
+            nonlocal reported_in_tokens, reported_out_tokens, reported_context_used, reported_context_window
             snap = _extract_acp_usage_snapshot(payload)
             if snap is None:
                 return
-            in_t, out_t, ctx_w = snap
+            in_t, out_t, ctx_used, ctx_w = snap
             if in_t:
                 reported_in_tokens = max(reported_in_tokens, in_t)
             if out_t:
                 reported_out_tokens = max(reported_out_tokens, out_t)
+            if ctx_used is not None:
+                # Overwrite with latest real-time context window occupancy (can shrink after compaction)
+                reported_context_used = max(0, ctx_used)
             if ctx_w:
-                reported_context_window = max(reported_context_window, ctx_w)
-            if reported_in_tokens or reported_out_tokens:
-                await emit(
-                    "usage_updated",
-                    {
-                        "provider_id": self.provider_id,
-                        "input_tokens": reported_in_tokens,
-                        "output_tokens": reported_out_tokens,
-                        "context_window": reported_context_window,
-                    },
-                )
+                reported_context_window = ctx_w
+            if reported_in_tokens or reported_out_tokens or reported_context_used is not None:
+                await _emit_usage_snapshot()
 
         async def _handle_permission(rid: int, params: Dict[str, Any]) -> None:
             nonlocal last_tool_status
@@ -1462,7 +1480,7 @@ class AcpAdapter(ProviderAdapter):
             await warm.send_json({"jsonrpc": "2.0", "id": rid, "result": resp_result})
 
         async def _handle_update(params: Dict[str, Any]) -> None:
-            nonlocal last_tool_status, tool_seq
+            nonlocal last_tool_status, tool_seq, reported_context_used
             _touch_activity()
             update = params.get("update", {}) or {}
             utype = update.get("sessionUpdate") or update.get("type") or ""
@@ -1471,6 +1489,13 @@ class AcpAdapter(ProviderAdapter):
 
             if utype == "usage_update":
                 await _maybe_emit_usage(update)
+                return
+
+            if utype == "compaction_update":
+                cstatus = str(update.get("status") or "").strip().lower()
+                if cstatus == "completed":
+                    reported_context_used = 0
+                    await _emit_usage_snapshot()
                 return
 
             if isinstance(update.get("_meta"), dict):

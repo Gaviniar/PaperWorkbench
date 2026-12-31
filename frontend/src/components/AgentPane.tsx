@@ -496,7 +496,8 @@ interface BaseContextBreakdown {
   historyTokens: number
   selectionTokens: number
   marksTokens: number
-  reportedIn: number
+  reportedContextUsed: number | null
+  reportedTurnIn: number
   limit: number
   messageCount: number
 }
@@ -1405,7 +1406,10 @@ const AgentComposer = memo(function AgentComposer({
       baseContext.selectionTokens +
       baseContext.marksTokens +
       draftTokens
-    const effective = Math.max(localTotal, baseContext.reportedIn + draftTokens)
+    const effective =
+      baseContext.reportedContextUsed !== null
+        ? Math.max(0, baseContext.reportedContextUsed + draftTokens)
+        : localTotal
     const pct = Math.min(100, (effective / Math.max(1, baseContext.limit)) * 100)
     return {
       ...baseContext,
@@ -2195,10 +2199,22 @@ const AgentComposer = memo(function AgentComposer({
                   <span>已勾选批注队列 ({checkedOpenMarks.length})</span>
                   <span className="font-mono">{formatCompactTokens(contextBreakdown.marksTokens)}</span>
                 </div>
-                {contextBreakdown.reportedIn > 0 && (
+                {contextBreakdown.reportedContextUsed !== null && (
                   <div className="flex justify-between pt-1 border-t border-[var(--pw-border)]/70 text-[var(--pw-text-primary)]">
-                    <span>Provider 上轮实测输入</span>
-                    <span className="font-mono">{formatCompactTokens(contextBreakdown.reportedIn)}</span>
+                    <span>Provider 实时上下文占用</span>
+                    <span className="font-mono">{formatCompactTokens(contextBreakdown.reportedContextUsed)}</span>
+                  </div>
+                )}
+                {contextBreakdown.reportedTurnIn > 0 && (
+                  <div
+                    className={`flex justify-between ${
+                      contextBreakdown.reportedContextUsed === null
+                        ? 'pt-1 border-t border-[var(--pw-border)]/70'
+                        : ''
+                    } text-[var(--pw-text-muted)]`}
+                  >
+                    <span>上轮累计输入（含多步工具调用）</span>
+                    <span className="font-mono">{formatCompactTokens(contextBreakdown.reportedTurnIn)}</span>
                   </div>
                 )}
               </div>
@@ -2486,12 +2502,16 @@ export const AgentPane = memo(function AgentPane({
       (acc, m) => acc + estimateTokens(m.instruction) + estimateTokens(m.raw_tex) + 40,
       0,
     )
-    const reportedIn =
-      providerUsage && providerUsage.provider_id === selectedProvider
-        ? providerUsage.input_tokens
-        : 0
+    const hasMatchingUsage = Boolean(providerUsage && providerUsage.provider_id === selectedProvider)
+    const reportedContextUsed =
+      hasMatchingUsage &&
+      providerUsage?.context_used_tokens !== undefined &&
+      providerUsage?.context_used_tokens !== null
+        ? Math.max(0, providerUsage.context_used_tokens)
+        : null
+    const reportedTurnIn = hasMatchingUsage ? Math.max(0, providerUsage?.input_tokens || 0) : 0
     const limit =
-      (providerUsage && providerUsage.provider_id === selectedProvider && providerUsage.context_window) ||
+      (hasMatchingUsage && providerUsage?.context_window) ||
       selectedModelObj?.context_window ||
       200000
     return {
@@ -2500,7 +2520,8 @@ export const AgentPane = memo(function AgentPane({
       historyTokens,
       selectionTokens,
       marksTokens,
-      reportedIn,
+      reportedContextUsed,
+      reportedTurnIn,
       limit,
       messageCount: messages.length,
     }

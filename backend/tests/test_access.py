@@ -801,3 +801,137 @@ async def test_e2e_active_background_tools_pause_idle_watchdog_and_surface_failu
     assert "exit code 22" in cmd_results[-1].get("detail", "")
     assert "404 Not Found" in cmd_results[-1].get("detail", "")
     await codex.close_all_sessions()
+
+
+_MOCK_ACP_USAGE_SEPARATION_SCRIPT = r"""
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+def update(upd):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp_u", "update": upd}})
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}})
+    elif method in ("session/new", "session/resume"):
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "acp_u"}})
+    elif method == "session/prompt":
+        # Real-time window occupancy is 160k / 1.0M while cumulative multi-step turn input is 2.6M
+        update({
+            "sessionUpdate": "usage_update",
+            "used": 160000,
+            "size": 1000000,
+            "_meta": {"antigravity": {"turnUsage": {"inputTokens": 600000, "cachedReadTokens": 2000000, "outputTokens": 9000}}},
+        })
+        # Compaction shrinks live window to 0, then next usage_update reports 38k
+        update({"sessionUpdate": "compaction_update", "status": "completed"})
+        update({"sessionUpdate": "usage_update", "used": 38000, "size": 1000000})
+        update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Compacted ok."}})
+        # Final prompt response carries cumulative 2.6M turn usage WITHOUT a `used` field: must NOT overwrite 38k!
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 600000, "cachedReadTokens": 2000000, "outputTokens": 9000},
+            },
+        })
+    elif method in ("session/close", "session/cancel"):
+        if rid is not None:
+            send({"jsonrpc": "2.0", "id": rid, "result": {}})
+"""
+
+
+_MOCK_CODEX_USAGE_SEPARATION_SCRIPT = r"""
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize":
+        send({"id": rid, "result": {"userAgent": "mock-codex-u"}})
+    elif method == "thread/start":
+        send({"id": rid, "result": {"thread": {"id": "thr_u_1"}}})
+    elif method == "turn/start":
+        send({"id": rid, "result": {"turn": {"id": "ct_u_1"}}})
+        send({
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "tokenUsage": {
+                    "last": {"totalTokens": 92000, "inputTokens": 89000, "outputTokens": 3000},
+                    "total": {"totalTokens": 1850000, "inputTokens": 1800000, "outputTokens": 50000},
+                    "modelContextWindow": 258000,
+                }
+            },
+        })
+        # Subsequent post-compaction step shrinks `last.totalTokens` to 41k while `total` keeps growing
+        send({
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "tokenUsage": {
+                    "last": {"totalTokens": 41000, "inputTokens": 39000, "outputTokens": 2000},
+                    "total": {"totalTokens": 1900000, "inputTokens": 1840000, "outputTokens": 60000},
+                    "modelContextWindow": 258000,
+                }
+            },
+        })
+        send({"method": "item/agentMessage/delta", "params": {"delta": "Codex usage ok."}})
+        send({"method": "turn/completed", "params": {"turn": {"id": "ct_u_1", "status": "completed"}}})
+"""
+
+
+@pytest.mark.asyncio
+async def test_context_window_usage_separated_from_cumulative_turn_billing(tmp_path: Path, monkeypatch):
+    work = _copy_demo(tmp_path, "usage_sep_paper")
+
+    # 1. ACP separates real-time `used` (160k -> 0 -> 38k) from cumulative `turnUsage` (2.6M)
+    acp_script = tmp_path / "mock_acp_u.py"
+    acp_script.write_text(_MOCK_ACP_USAGE_SEPARATION_SCRIPT, encoding="utf-8")
+    monkeypatch.setattr(
+        "app.services.agents.acp_adapter.resolve_command",
+        lambda _bin, _args: [sys.executable, "-u", str(acp_script)],
+    )
+    acp = AcpAdapter(provider_id="agy", display_name="ACP", binary="agy", binary_getter=lambda: str(acp_script))
+    emit_acp = _EventCollector()
+    res_acp = await acp.run_turn(turn_id="t_acp_u", cwd=work, prompt="check usage", read_only=True, emit=emit_acp)
+    assert res_acp.ok is True
+    assert res_acp.input_tokens == 2600000
+    acp_usage_events = [p for ev, p in emit_acp.events if ev == "usage_updated"]
+    assert [u.get("context_used_tokens") for u in acp_usage_events] == [160000, 0, 38000, 38000]
+    assert acp_usage_events[-1]["context_window"] == 1000000
+    assert acp_usage_events[-1]["input_tokens"] == 2600000
+    await acp.close_all_sessions()
+
+    # 2. Codex separates `last.totalTokens` (92k -> 41k) from cumulative `total` (1.84M)
+    codex_script = tmp_path / "mock_codex_u.py"
+    codex_script.write_text(_MOCK_CODEX_USAGE_SEPARATION_SCRIPT, encoding="utf-8")
+    monkeypatch.setattr(
+        "app.services.agents.codex_adapter.resolve_command",
+        lambda _bin, _args: [sys.executable, "-u", str(codex_script)],
+    )
+    codex = CodexAppServerAdapter(binary_getter=lambda: str(codex_script))
+    emit_codex = _EventCollector()
+    res_codex = await codex.run_turn(turn_id="t_codex_u", cwd=work, prompt="check usage", read_only=True, emit=emit_codex)
+    assert res_codex.ok is True
+    codex_usage_events = [p for ev, p in emit_codex.events if ev == "usage_updated"]
+    assert [u.get("context_used_tokens") for u in codex_usage_events] == [92000, 41000]
+    assert codex_usage_events[-1]["context_window"] == 258000
+    assert codex_usage_events[-1]["input_tokens"] == 1840000
+    await codex.close_all_sessions()

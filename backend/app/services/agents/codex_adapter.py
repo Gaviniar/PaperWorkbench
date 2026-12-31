@@ -937,6 +937,8 @@ class CodexAppServerAdapter(ProviderAdapter):
         stop_reason = "completed"
         reported_in_tokens = 0
         reported_out_tokens = 0
+        reported_context_used: Optional[int] = None
+        reported_context_window = 0
         budget = ExecutionBudgetTracker()
         recovery = PermissionRecovery()
         last_tool_status = ""
@@ -1029,7 +1031,7 @@ class CodexAppServerAdapter(ProviderAdapter):
             await warm.send_json({"id": rid, "result": {"decision": decision}})
 
         async def _handle_notification(method: str, params: Dict[str, Any]) -> None:
-            nonlocal turn_error, stop_reason, reported_in_tokens, reported_out_tokens, last_tool_status, tool_seq
+            nonlocal turn_error, stop_reason, reported_in_tokens, reported_out_tokens, reported_context_used, reported_context_window, last_tool_status, tool_seq
             if method == "account/rateLimits/updated":
                 quota = _parse_rate_limits_payload(self.provider_id, params)
                 self._cached_quota = quota
@@ -1038,22 +1040,44 @@ class CodexAppServerAdapter(ProviderAdapter):
             elif "tokenUsage" in method or "usage" in method.lower():
                 tu = params.get("tokenUsage") or params.get("usage") or params
                 if isinstance(tu, dict):
-                    last = tu.get("last") or tu.get("total") or tu
-                    if isinstance(last, dict):
-                        in_t = int(last.get("inputTokens") or last.get("input_tokens") or last.get("totalTokens") or 0)
-                        out_t = int(last.get("outputTokens") or last.get("output_tokens") or 0)
-                        if in_t or out_t:
-                            reported_in_tokens = max(reported_in_tokens, in_t)
-                            reported_out_tokens = max(reported_out_tokens, out_t)
-                            await emit(
-                                "usage_updated",
-                                {
-                                    "provider_id": self.provider_id,
-                                    "input_tokens": reported_in_tokens,
-                                    "output_tokens": reported_out_tokens,
-                                    "context_window": int(tu.get("modelContextWindow") or 0),
-                                },
-                            )
+                    last = tu.get("last") if isinstance(tu.get("last"), dict) else None
+                    total = tu.get("total") if isinstance(tu.get("total"), dict) else None
+                    # Aligned with T3 Code codexProviderTurnTokenUsage:
+                    # `last.totalTokens` is real-time context occupancy; never fall back to cumulative `total`.
+                    if last is not None:
+                        last_used = int(
+                            last.get("totalTokens")
+                            or last.get("total_tokens")
+                            or last.get("inputTokens")
+                            or last.get("input_tokens")
+                            or 0
+                        )
+                        reported_context_used = max(0, last_used)
+                    billing_src = total or last or tu
+                    in_t = int(
+                        billing_src.get("inputTokens")
+                        or billing_src.get("input_tokens")
+                        or billing_src.get("totalTokens")
+                        or 0
+                    )
+                    out_t = int(billing_src.get("outputTokens") or billing_src.get("output_tokens") or 0)
+                    ctx_w = int(tu.get("modelContextWindow") or tu.get("contextWindow") or 0)
+                    if in_t:
+                        reported_in_tokens = max(reported_in_tokens, in_t)
+                    if out_t:
+                        reported_out_tokens = max(reported_out_tokens, out_t)
+                    if ctx_w:
+                        reported_context_window = ctx_w
+                    if reported_in_tokens or reported_out_tokens or reported_context_used is not None:
+                        payload_u: Dict[str, Any] = {
+                            "provider_id": self.provider_id,
+                            "input_tokens": reported_in_tokens,
+                            "output_tokens": reported_out_tokens,
+                            "context_window": reported_context_window,
+                        }
+                        if reported_context_used is not None:
+                            payload_u["context_used_tokens"] = reported_context_used
+                        await emit("usage_updated", payload_u)
             elif method == "item/agentMessage/delta":
                 delta = str(params.get("delta", ""))
                 if delta:

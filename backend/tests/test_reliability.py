@@ -652,11 +652,18 @@ async def test_10_project_switch_epoch_isolates_late_async_callbacks(tmp_path: P
     assert pm.pdf_version == 0
     assert not (proj_b / "main.pdf").exists()
 
-    # Project A's stale turn emitted NO post-switch WS events, was marked cancelled, and cleaned staging
+    # Project A's stale turn emitted NO post-switch WS events, did not silently reopen closed db_a, cleaned staging,
+    # and reopening Project A self-heals the interrupted turn cleanly to 'cancelled'
+    from app.db import DatabaseClosedError
+
     assert len(emit_log.events) == events_before_switch
     assert turn_res["status"] == "cancelled"
-    assert db_a.get_turn(turn_res["turn_id"])["status"] == "cancelled"  # type: ignore[index]
     assert not (staging_root_a / turn_res["turn_id"]).exists()
+    with pytest.raises(DatabaseClosedError):
+        db_a.get_turn(turn_res["turn_id"])
+    pm.open_project(proj_a)
+    assert pm.db is not None
+    assert pm.db.get_turn(turn_res["turn_id"])["status"] == "cancelled"  # type: ignore[index]
 
 
 # ---------------------------------------------------------------------------

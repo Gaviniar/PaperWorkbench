@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 import json
 import re
 import shlex
@@ -20,12 +21,30 @@ from app.models.schemas import (
 )
 from app.services.agents.base import (
     EventCallback,
+    PermissionRequestCallback,
     ProviderAdapter,
     ProviderTurnResult,
     classify_tool_kind,
+    clean_tool_display,
     extract_relative_tool_file,
 )
-from app.services.process_utils import build_clean_env, decode_process_output, resolve_command
+from app.services.permissions import (
+    ExecutionBudgetTracker,
+    NormalizedPermissionRequest,
+    PermissionCapability,
+    canonicalize_target_paths,
+    evaluate_permission,
+    fingerprint_raw_params,
+    parse_command_tokens,
+    redact_sensitive_text,
+)
+from app.services.process_utils import (
+    build_clean_env,
+    decode_process_output,
+    iter_stream_lines,
+    normalize_agent_path,
+    resolve_command,
+)
 
 _EFFORT_LABELS = {
     "none": "关闭",
@@ -191,11 +210,7 @@ _CODEX_DANGEROUS_CMD_TOKENS = (
 
 
 def _codex_path_inside_cwd(raw_path: str, cwd: Path) -> bool:
-    cleaned = (raw_path or "").strip()
-    if cleaned.startswith("file://"):
-        cleaned = cleaned[7:]
-        if re.match(r"^/[A-Za-z]:", cleaned):
-            cleaned = cleaned[1:]
+    cleaned = normalize_agent_path(raw_path)
     if not cleaned:
         return True
     cwd_res = cwd.resolve()
@@ -308,80 +323,157 @@ def _format_codex_exception(exc: Exception, last_tool_status: str, stderr_lines:
     return " | ".join(parts)
 
 
+def _is_codex_file_read_approval(method: str, params: Dict[str, Any]) -> bool:
+    method_l = (method or "").lower()
+    if any(tok in method_l for tok in ("filechange", "write", "edit", "patch", "delete", "command", "exec", "shell", "terminal")):
+        return False
+    if params.get("command") or params.get("parsedCmd") or params.get("cmd"):
+        return False
+    return any(tok in method_l for tok in ("fileread", "read", "view", "inspect"))
+
+
+def _normalize_codex_permission_request(
+    method: str,
+    params: Dict[str, Any],
+    *,
+    cwd: Path,
+    read_only: bool,
+    workspace_id: str = "",
+    session_id: str = "",
+    turn_id: str = "",
+    permission_mode: str = "strict-auto",
+) -> NormalizedPermissionRequest:
+    method_l = (method or "").lower()
+    params = params or {}
+    cand_paths = tuple(_collect_codex_paths(params))
+    target_paths = canonicalize_target_paths(cand_paths, cwd)
+    raw_cmd = params.get("command") or params.get("parsedCmd") or params.get("cmd")
+    cmd_str, cmd_argv = parse_command_tokens(raw_cmd)
+    is_file_read = _is_codex_file_read_approval(method, params)
+    is_exec = (
+        any(tok in method_l for tok in ("command", "exec", "shell", "terminal"))
+        or raw_cmd is not None
+    )
+    capability: PermissionCapability
+    if is_exec:
+        capability = "execute"
+    elif is_file_read:
+        capability = "read"
+    else:
+        capability = "edit"
+
+    rel_file = extract_relative_tool_file(cand_paths, cwd)
+    if cmd_str:
+        full_detail = cmd_str
+    elif target_paths:
+        full_detail = "\n".join(target_paths)
+    else:
+        try:
+            full_detail = json.dumps(params, ensure_ascii=False, indent=2) if params else method
+        except Exception:
+            full_detail = method
+
+    return NormalizedPermissionRequest(
+        workspace_id=workspace_id,
+        session_id=session_id,
+        turn_id=turn_id,
+        provider="codex",
+        permission_mode=permission_mode,
+        read_only=read_only,
+        capability=capability,
+        tool_name=method or "requestApproval",
+        cwd=cwd.resolve(),
+        raw_paths=cand_paths,
+        target_paths=target_paths,
+        command=cmd_str,
+        command_argv=cmd_argv,
+        raw_params_fingerprint=fingerprint_raw_params({"method": method, "params": params}),
+        supported_decisions=("allow_once", "allow_session", "reject"),
+        only_permanent_allow=False,
+        display_detail=full_detail,
+        display_file=rel_file or (target_paths[0] if target_paths else ""),
+    )
+
+
 def select_codex_approval_decision(
     method: str,
     params: Dict[str, Any],
     *,
     cwd: Path,
     read_only: bool,
+    orig_root_dir: Optional[Path] = None,
+    home_dir: Optional[Path] = None,
 ) -> Tuple[str, str]:
-    """Sandbox-verify Codex `requestApproval` payloads; returns ('accept' | 'decline', reason).
-
-    - read_only=True: always declines.
-    - read_only=False:
-      * Rejects any path escaping staging cwd (including '..', orig_root_dir, or external absolute paths).
-      * Rejects command/exec approvals unless strictly safe read-only commands scoped inside cwd.
-      * Requires at least one verified in-cwd target path for file-modification approvals.
-    """
-    if read_only:
-        return "decline", "blocked_read_only"
-
-    method_l = (method or "").lower()
-    params = params or {}
-    cand_paths = _collect_codex_paths(params)
-
-    # First check: ANY path escaping staging cwd is immediately declined
-    for p in cand_paths:
-        if not _codex_path_inside_cwd(p, cwd):
-            return "decline", f"blocked_escaping_path:{p}"
-
-    # Check if this is a command / shell execution approval
-    raw_cmd = params.get("command") or params.get("parsedCmd") or params.get("cmd")
-    is_exec_approval = (
-        any(tok in method_l for tok in ("command", "exec", "shell", "terminal"))
-        or raw_cmd is not None
+    """Sandbox-verify Codex `requestApproval` payloads via unified permission policy."""
+    norm_req = _normalize_codex_permission_request(
+        method,
+        params,
+        cwd=cwd,
+        read_only=read_only,
+        permission_mode="strict-auto",
     )
-    if is_exec_approval:
-        if isinstance(raw_cmd, list):
-            cmd_tokens = [str(x) for x in raw_cmd if str(x).strip()]
-            cmd_str = " ".join(cmd_tokens)
-        else:
-            cmd_str = str(raw_cmd or "").strip()
+    ev = evaluate_permission(norm_req, orig_root_dir=orig_root_dir, home_dir=home_dir)
+    if ev.disposition == "allow":
+        return "accept", ev.reason
+    return "decline", ev.reason
+
+
+@dataclass
+class _WarmCodexProcess:
+    proc: asyncio.subprocess.Process
+    process_cwd: Path
+    reader_task: asyncio.Task[Any]
+    stderr_task: asyncio.Task[Any]
+    pending: Dict[int, asyncio.Future[Dict[str, Any]]] = field(default_factory=dict)
+    stderr_lines: List[str] = field(default_factory=list)
+    req_seq: int = 0
+    initialized: bool = False
+    busy: bool = False
+    last_used_at: float = field(default_factory=time.monotonic)
+    write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    on_notification: Optional[Callable[[str, Dict[str, Any]], Awaitable[None]]] = None
+    on_approval: Optional[Callable[[int, str, Dict[str, Any]], Awaitable[None]]] = None
+    on_activity: Optional[Callable[[], None]] = None
+    on_eof: Optional[Callable[[Exception], None]] = None
+
+    async def send_json(self, obj: Dict[str, Any]) -> None:
+        assert self.proc.stdin is not None
+        async with self.write_lock:
+            self.proc.stdin.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+            await self.proc.stdin.drain()
+
+    async def request(self, method: str, params: Dict[str, Any], timeout: float = 30.0) -> Dict[str, Any]:
+        self.req_seq += 1
+        rid = self.req_seq
+        fut: asyncio.Future[Dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self.pending[rid] = fut
+        await self.send_json({"id": rid, "method": method, "params": params})
+        return await asyncio.wait_for(fut, timeout=timeout)
+
+    async def close(self) -> None:
+        self.on_notification = None
+        self.on_approval = None
+        self.on_activity = None
+        self.on_eof = None
+        if self.proc.returncode is None:
             try:
-                cmd_tokens = shlex.split(cmd_str, posix=False) if cmd_str else []
-            except ValueError:
-                return "decline", "blocked_unparseable_command"
-        cmd_lower = cmd_str.lower()
-        if not cmd_tokens:
-            return "decline", "blocked_empty_command"
-        # Disallow shell chaining/redirection, parent escapes, or external/dangerous commands
-        if any(op in cmd_str for op in ("&&", "||", ";", "|", "`", "$(", ">", "<")):
-            return "decline", "blocked_shell_metacharacters"
-        if _CODEX_PARENT_ESC_RE.search(cmd_str):
-            return "decline", "blocked_parent_traversal_command"
-        if any(tok in cmd_lower for tok in _CODEX_DANGEROUS_CMD_TOKENS):
-            return "decline", "blocked_external_or_dangerous_command"
-        base_cmd = Path(cmd_tokens[0].strip("\"'")).name.lower()
-        if base_cmd not in _CODEX_SAFE_READONLY_CMDS:
-            return "decline", f"blocked_disallowed_command:{base_cmd}"
-        # Verify every path-like argument stays inside staging cwd
-        for arg in cmd_tokens[1:]:
-            clean_arg = arg.strip("\"'")
-            if clean_arg.startswith("-"):
-                continue
-            if not _codex_path_inside_cwd(clean_arg, cwd):
-                return "decline", f"blocked_command_escaping_arg:{clean_arg}"
-        return "accept", "approved_safe_readonly_cmd_in_staging"
-
-    # File modification / patch approval MUST explicitly identify target path(s) inside staging cwd
-    if not cand_paths:
-        return "decline", "blocked_pathless_approval"
-
-    return "accept", "approved_in_staging"
+                self.proc.terminate()
+                await asyncio.wait_for(self.proc.wait(), timeout=3.0)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+        self.reader_task.cancel()
+        self.stderr_task.cancel()
+        for fut in list(self.pending.values()):
+            if not fut.done():
+                fut.cancel()
+        self.pending.clear()
 
 
 class CodexAppServerAdapter(ProviderAdapter):
-    """Wraps local `codex app-server` using ChatGPT subscription auth (strips OPENAI_API_KEY)."""
+    """Wraps local `codex app-server` using ChatGPT subscription auth (strips OPENAI_API_KEY) with warm process pool."""
 
     provider_id = "codex"
     display_name = "Codex (ChatGPT Subscription)"
@@ -389,12 +481,15 @@ class CodexAppServerAdapter(ProviderAdapter):
     supports_native_resume = True
     idle_timeout_sec: float = 120.0
     total_timeout_sec: float = 1200.0
+    warm_idle_ttl_sec: float = 900.0
+    max_warm_sessions: int = 4
 
     def __init__(self, binary_getter: Optional[Callable[[], str]] = None) -> None:
         self._binary_getter = binary_getter or (lambda: "codex")
         self._active_procs: Dict[str, asyncio.subprocess.Process] = {}
         self._active_threads: Dict[str, tuple[str, str]] = {}
         self._active_steers: Dict[str, Callable[[str, Sequence[Path]], Awaitable[bool]]] = {}
+        self._warm_processes: Dict[str, _WarmCodexProcess] = {}
         self._cached_info: Optional[ProviderInfo] = None
         self._cached_info_ts: float = 0.0
         self._cached_quota: Optional[ProviderQuota] = None
@@ -408,6 +503,171 @@ class CodexAppServerAdapter(ProviderAdapter):
         # Strictly strip OPENAI_API_KEY so local ChatGPT subscription login is never overridden.
         return build_clean_env(strip_keys=("OPENAI_API_KEY",))
 
+    async def close_session(self, session_id: str) -> None:
+        if not session_id:
+            return
+        warm = self._warm_processes.pop(session_id, None)
+        if warm is not None:
+            await warm.close()
+
+    async def close_all_sessions(self) -> None:
+        items = list(self._warm_processes.values())
+        self._warm_processes.clear()
+        for warm in items:
+            await warm.close()
+
+    async def _evict_stale_warm_processes(self) -> None:
+        now = time.monotonic()
+        stale_keys = [
+            sid
+            for sid, ws in list(self._warm_processes.items())
+            if not ws.busy and (ws.proc.returncode is not None or (now - ws.last_used_at) > self.warm_idle_ttl_sec)
+        ]
+        for sid in stale_keys:
+            ws = self._warm_processes.pop(sid, None)
+            if ws is not None:
+                await ws.close()
+        idle_items = sorted(
+            [(sid, ws) for sid, ws in self._warm_processes.items() if not ws.busy],
+            key=lambda item: item[1].last_used_at,
+        )
+        while len(idle_items) > self.max_warm_sessions:
+            sid, ws = idle_items.pop(0)
+            self._warm_processes.pop(sid, None)
+            await ws.close()
+
+    async def _spawn_codex_process(self, process_cwd: Path) -> _WarmCodexProcess:
+        argv = resolve_command(self._binary(), ["app-server"])
+        os_cwd = process_cwd.resolve()
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(os_cwd),
+            env=self._clean_env(),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+        holder: List[Optional[_WarmCodexProcess]] = [None]
+        perm_tasks: set[asyncio.Task[Any]] = set()
+
+        async def _drain_stderr() -> None:
+            assert proc.stderr is not None
+            try:
+                async for line in iter_stream_lines(proc.stderr):
+                    text = decode_process_output(line).strip()
+                    ws = holder[0]
+                    if text and ws is not None:
+                        ws.stderr_lines.append(text)
+                        if len(ws.stderr_lines) > 40:
+                            ws.stderr_lines = ws.stderr_lines[-40:]
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                ws = holder[0]
+                if ws is not None:
+                    ws.stderr_lines.append(f"[stderr reader error] {exc}")
+
+        async def _read_stdout() -> None:
+            assert proc.stdout is not None
+            reader_exc: Optional[BaseException] = None
+            try:
+                async for raw in iter_stream_lines(proc.stdout):
+                    ws = holder[0]
+                    if ws is not None and ws.on_activity is not None:
+                        ws.on_activity()
+                    line = decode_process_output(raw).strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if ws is None:
+                        continue
+
+                    if "id" in msg and "method" not in msg:
+                        rid = msg["id"]
+                        fut = ws.pending.pop(rid, None)
+                        if fut and not fut.done():
+                            if "error" in msg and msg["error"]:
+                                fut.set_exception(RuntimeError(str(msg["error"])))
+                            else:
+                                fut.set_result(msg.get("result", {}))
+                        continue
+
+                    if "id" in msg and "method" in msg:
+                        method = msg["method"]
+                        rid = msg["id"]
+                        params_req = msg.get("params", {}) or {}
+                        if ("Approval" in method or "requestApproval" in method) and ws.on_approval is not None:
+                            handler = ws.on_approval
+
+                            async def _run_approval(
+                                _h: Callable[[int, str, Dict[str, Any]], Awaitable[None]] = handler,
+                                _rid: int = rid,
+                                _method: str = method,
+                                _params: Dict[str, Any] = params_req,
+                            ) -> None:
+                                try:
+                                    await _h(_rid, _method, _params)
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception:
+                                    try:
+                                        await ws.send_json({"id": _rid, "result": {"decision": "decline"}})
+                                    except Exception:
+                                        pass
+
+                            t = asyncio.create_task(_run_approval())
+                            perm_tasks.add(t)
+                            t.add_done_callback(perm_tasks.discard)
+                        else:
+                            await ws.send_json(
+                                {"id": rid, "error": {"code": -32601, "message": f"Unsupported request: {method}"}}
+                            )
+                        continue
+
+                    method = msg.get("method", "")
+                    params = msg.get("params", {}) or {}
+                    if ws.on_notification is not None:
+                        await ws.on_notification(method, params)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                reader_exc = exc
+            finally:
+                for t in list(perm_tasks):
+                    if not t.done():
+                        t.cancel()
+                perm_tasks.clear()
+                ws = holder[0]
+                if ws is not None:
+                    err_msg = (
+                        f"codex app-server stdout stream error: {reader_exc}"
+                        if reader_exc is not None
+                        else "codex app-server exited prematurely"
+                    )
+                    err = RuntimeError(err_msg)
+                    for fut in list(ws.pending.values()):
+                        if not fut.done():
+                            fut.set_exception(err)
+                    ws.pending.clear()
+                    if ws.on_eof is not None:
+                        ws.on_eof(err)
+
+        reader_task = asyncio.create_task(_read_stdout())
+        stderr_task = asyncio.create_task(_drain_stderr())
+        warm = _WarmCodexProcess(
+            proc=proc,
+            process_cwd=os_cwd,
+            reader_task=reader_task,
+            stderr_task=stderr_task,
+        )
+        holder[0] = warm
+        return warm
+
     async def _rpc_query_models_and_quota(self) -> Tuple[List[ProviderModelOption], str, ProviderQuota]:
         argv = resolve_command(self._binary(), ["app-server"])
         proc = await asyncio.create_subprocess_exec(
@@ -418,6 +678,7 @@ class CodexAppServerAdapter(ProviderAdapter):
             stderr=asyncio.subprocess.PIPE,
         )
         assert proc.stdin is not None and proc.stdout is not None
+        stdout_iter = iter_stream_lines(proc.stdout).__aiter__()
 
         async def _send(obj: Dict[str, Any]) -> None:
             assert proc.stdin is not None
@@ -425,13 +686,13 @@ class CodexAppServerAdapter(ProviderAdapter):
             await proc.stdin.drain()
 
         async def _recv_id(target_id: int, timeout: float = 12.0) -> Dict[str, Any]:
-            assert proc.stdout is not None
             deadline = time.monotonic() + timeout
             while True:
                 rem = max(0.1, deadline - time.monotonic())
-                raw = await asyncio.wait_for(proc.stdout.readline(), timeout=rem)
-                if not raw:
-                    raise RuntimeError("codex app-server closed stdout")
+                try:
+                    raw = await asyncio.wait_for(stdout_iter.__anext__(), timeout=rem)
+                except StopAsyncIteration as exc:
+                    raise RuntimeError("codex app-server closed stdout") from exc
                 line = decode_process_output(raw).strip()
                 if not line:
                     continue
@@ -627,237 +888,227 @@ class CodexAppServerAdapter(ProviderAdapter):
         fallback_prompt: Optional[str] = None,
         read_only: bool = False,
         image_paths: Optional[Sequence[Path]] = None,
+        process_cwd: Optional[Path] = None,
+        orig_root_dir: Optional[Path] = None,
+        workspace_id: str = "",
+        permission_mode: str = "workspace-auto",
+        request_permission: Optional[PermissionRequestCallback] = None,
         emit: EventCallback,
     ) -> ProviderTurnResult:
-        argv = resolve_command(self._binary(), ["app-server"])
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            cwd=str(cwd),
-            env=self._clean_env(),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        self._active_procs[turn_id] = proc
-        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        await self._evict_stale_warm_processes()
+        cwd_res = cwd.resolve()
+        os_cwd = (process_cwd or cwd_res).resolve()
+        warm: Optional[_WarmCodexProcess] = None
 
-        req_seq = 0
-        pending: Dict[int, asyncio.Future[Dict[str, Any]]] = {}
+        if session_id:
+            existing = self._warm_processes.get(session_id)
+            if (
+                existing is not None
+                and not existing.busy
+                and existing.proc.returncode is None
+                and existing.process_cwd == os_cwd
+            ):
+                warm = existing
+            elif existing is not None:
+                self._warm_processes.pop(session_id, None)
+                await existing.close()
+
+        if warm is None:
+            warm = await self._spawn_codex_process(os_cwd)
+
+        warm.busy = True
+        self._active_procs[turn_id] = warm.proc
+
         turn_done_event = asyncio.Event()
         final_chunks: List[str] = []
         turn_error = ""
         stop_reason = "completed"
-        stderr_lines: List[str] = []
         reported_in_tokens = 0
         reported_out_tokens = 0
-        last_activity = time.monotonic()
-        turn_started = last_activity
+        budget = ExecutionBudgetTracker()
         last_tool_status = ""
         native_resumed = False
         tool_meta: Dict[str, Tuple[float, str, str, str]] = {}
         tool_seq = 0
 
         def _touch_activity() -> None:
-            nonlocal last_activity
-            last_activity = time.monotonic()
+            budget.touch_activity()
 
-        async def _send_json(obj: Dict[str, Any]) -> None:
-            assert proc.stdin is not None
-            proc.stdin.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
-            await proc.stdin.drain()
+        def _on_eof(exc: Exception) -> None:
+            nonlocal turn_error, stop_reason
+            if not turn_done_event.is_set():
+                turn_error = str(exc) or "codex app-server exited prematurely"
+                stop_reason = "error"
+                turn_done_event.set()
 
-        async def _request(method: str, params: Dict[str, Any], timeout: float = 30.0) -> Dict[str, Any]:
-            nonlocal req_seq
-            req_seq += 1
-            rid = req_seq
-            fut: asyncio.Future[Dict[str, Any]] = asyncio.get_running_loop().create_future()
-            pending[rid] = fut
-            await _send_json({"id": rid, "method": method, "params": params})
-            return await asyncio.wait_for(fut, timeout=timeout)
+        async def _handle_approval(rid: int, method: str, params_req: Dict[str, Any]) -> None:
+            nonlocal last_tool_status
+            _touch_activity()
+            norm_req = _normalize_codex_permission_request(
+                method,
+                params_req,
+                cwd=cwd_res,
+                read_only=read_only,
+                workspace_id=workspace_id,
+                session_id=session_id or "",
+                turn_id=turn_id,
+                permission_mode=permission_mode,
+            )
+            ev = evaluate_permission(norm_req, orig_root_dir=orig_root_dir)
+            call_id = str(params_req.get("itemId") or params_req.get("callId") or f"codex_perm_{rid}")
+            rel_file = extract_relative_tool_file(norm_req.raw_paths, cwd_res)
 
-        async def _drain_stderr() -> None:
-            assert proc.stderr is not None
-            while True:
-                line = await proc.stderr.readline()
-                if not line:
-                    break
-                text = decode_process_output(line).strip()
-                if text:
-                    stderr_lines.append(text)
-
-        async def _read_stdout() -> None:
-            nonlocal turn_error, stop_reason, reported_in_tokens, reported_out_tokens, last_tool_status, tool_seq
-            assert proc.stdout is not None
-            while True:
-                raw = await proc.stdout.readline()
-                if not raw:
-                    break
-                _touch_activity()
-                line = decode_process_output(raw).strip()
-                if not line:
-                    continue
+            reason = ev.reason
+            user_interacted = False
+            if ev.disposition == "allow":
+                decision = "accept"
+            elif ev.disposition == "ask" and request_permission is not None:
+                user_interacted = True
+                budget.enter_wait()
                 try:
-                    msg = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
+                    user_choice = await request_permission(norm_req, reason)
+                finally:
+                    budget.exit_wait()
 
-                if "id" in msg and "method" not in msg:
-                    rid = msg["id"]
-                    fut = pending.pop(rid, None)
-                    if fut and not fut.done():
-                        if "error" in msg and msg["error"]:
-                            fut.set_exception(RuntimeError(str(msg["error"])))
-                        else:
-                            fut.set_result(msg.get("result", {}))
-                    continue
+                if user_choice in ("allow_once", "allow_session"):
+                    decision = "accept"
+                    reason = f"approved by user ({user_choice})"
+                else:
+                    decision = "decline"
+                    reason = "rejected by user"
+            else:
+                decision = "decline"
 
-                if "id" in msg and "method" in msg:
-                    method = msg["method"]
-                    rid = msg["id"]
-                    params_req = msg.get("params", {}) or {}
-                    if "Approval" in method or "requestApproval" in method:
-                        decision, reason = select_codex_approval_decision(
-                            method,
-                            params_req,
-                            cwd=cwd,
-                            read_only=read_only,
-                        )
-                        call_id = str(params_req.get("itemId") or params_req.get("callId") or f"codex_perm_{rid}")
-                        rel_file = extract_relative_tool_file(_collect_codex_paths(params_req), cwd)
-                        last_tool_status = f"{method} -> {decision} ({reason})"
-                        await emit(
-                            "tool_call",
-                            {
-                                "call_id": call_id,
-                                "name": method,
-                                "kind": "permission",
-                                "detail": reason,
-                                "file": rel_file,
-                            },
-                        )
-                        await emit(
-                            "tool_result",
-                            {
-                                "call_id": call_id,
-                                "name": method,
-                                "kind": "permission",
-                                "status": "done" if decision == "accept" else "declined",
-                                "detail": reason,
-                                "file": rel_file,
-                                "duration_ms": 0,
-                            },
-                        )
-                        await _send_json({"id": rid, "result": {"decision": decision}})
-                    else:
-                        await _send_json(
-                            {"id": rid, "error": {"code": -32601, "message": f"Unsupported request: {method}"}}
-                        )
-                    continue
+            safe_reason, _ = redact_sensitive_text(reason)
+            last_tool_status = f"{method} -> {decision} ({safe_reason})"
+            should_emit_perm_row = (decision != "accept") or user_interacted or (call_id not in tool_meta)
+            if should_emit_perm_row:
+                perm_call_id = f"{call_id}:perm" if (call_id in tool_meta and decision != "accept") else call_id
+                await emit(
+                    "tool_call",
+                    {
+                        "call_id": perm_call_id,
+                        "name": method,
+                        "kind": "permission",
+                        "detail": safe_reason,
+                        "file": rel_file,
+                    },
+                )
+                await emit(
+                    "tool_result",
+                    {
+                        "call_id": perm_call_id,
+                        "name": method,
+                        "kind": "permission",
+                        "status": "done" if decision == "accept" else "declined",
+                        "detail": safe_reason,
+                        "file": rel_file,
+                        "duration_ms": 0,
+                    },
+                )
+            await warm.send_json({"id": rid, "result": {"decision": decision}})
 
-                method = msg.get("method", "")
-                params = msg.get("params", {}) or {}
-
-                if method == "account/rateLimits/updated":
-                    quota = _parse_rate_limits_payload(self.provider_id, params)
-                    self._cached_quota = quota
-                    self._cached_quota_ts = time.monotonic()
-                    await emit("quota_updated", quota.model_dump())
-                elif "tokenUsage" in method or "usage" in method.lower():
-                    tu = params.get("tokenUsage") or params.get("usage") or params
-                    if isinstance(tu, dict):
-                        last = tu.get("last") or tu.get("total") or tu
-                        if isinstance(last, dict):
-                            in_t = int(last.get("inputTokens") or last.get("input_tokens") or last.get("totalTokens") or 0)
-                            out_t = int(last.get("outputTokens") or last.get("output_tokens") or 0)
-                            if in_t or out_t:
-                                reported_in_tokens = max(reported_in_tokens, in_t)
-                                reported_out_tokens = max(reported_out_tokens, out_t)
-                                await emit(
-                                    "usage_updated",
-                                    {
-                                        "provider_id": self.provider_id,
-                                        "input_tokens": reported_in_tokens,
-                                        "output_tokens": reported_out_tokens,
-                                        "context_window": int(tu.get("modelContextWindow") or 0),
-                                    },
-                                )
-                elif method == "item/agentMessage/delta":
-                    delta = str(params.get("delta", ""))
-                    if delta:
-                        final_chunks.append(delta)
-                        await emit("message_delta", {"delta": delta})
-                elif "reasoning" in method.lower() and "delta" in params:
-                    delta = str(params.get("delta", ""))
-                    if delta:
-                        await emit("thought", {"delta": delta})
-                elif method == "item/started":
-                    item = params.get("item", {}) or {}
-                    itype = str(item.get("type") or "step")
-                    if itype not in ("agentMessage", "userMessage"):
-                        tool_seq += 1
-                        call_id = str(item.get("id") or item.get("callId") or f"codex_item_{tool_seq}")
-                        summary = item.get("command") or item.get("path") or item.get("file") or item.get("toolName") or itype
-                        rel_file = extract_relative_tool_file(_collect_codex_paths(item), cwd)
-                        kind = classify_tool_kind(itype, str(summary), "")
-                        tool_meta[call_id] = (time.monotonic(), itype, kind, rel_file)
-                        last_tool_status = f"{itype}: {str(summary)[:120]}"
-                        await emit(
-                            "tool_call",
-                            {
-                                "call_id": call_id,
-                                "name": itype,
-                                "kind": kind,
-                                "detail": str(summary)[:160],
-                                "file": rel_file,
-                            },
-                        )
-                elif method == "item/completed":
-                    item = params.get("item", {}) or {}
-                    itype = str(item.get("type") or "")
-                    if params.get("contentTokenCount"):
-                        reported_out_tokens += int(params["contentTokenCount"])
-                    if itype == "agentMessage" and not final_chunks:
-                        text = item.get("text") or ""
-                        if text:
-                            final_chunks.append(text)
-                            await emit("message_delta", {"delta": text})
-                    elif itype not in ("agentMessage", "userMessage", ""):
-                        call_id = str(item.get("id") or item.get("callId") or "")
-                        meta = tool_meta.pop(call_id, None) if call_id else None
-                        tstatus = str(item.get("status", "done"))
-                        rel_file = extract_relative_tool_file(_collect_codex_paths(item), cwd) or (
-                            meta[3] if meta else ""
-                        )
-                        kind = meta[2] if meta else classify_tool_kind(itype, "", "")
-                        duration_ms = int(round((time.monotonic() - meta[0]) * 1000)) if meta else None
-                        last_tool_status = f"{itype} [{tstatus}]"
-                        res_payload: Dict[str, Any] = {
+        async def _handle_notification(method: str, params: Dict[str, Any]) -> None:
+            nonlocal turn_error, stop_reason, reported_in_tokens, reported_out_tokens, last_tool_status, tool_seq
+            if method == "account/rateLimits/updated":
+                quota = _parse_rate_limits_payload(self.provider_id, params)
+                self._cached_quota = quota
+                self._cached_quota_ts = time.monotonic()
+                await emit("quota_updated", quota.model_dump())
+            elif "tokenUsage" in method or "usage" in method.lower():
+                tu = params.get("tokenUsage") or params.get("usage") or params
+                if isinstance(tu, dict):
+                    last = tu.get("last") or tu.get("total") or tu
+                    if isinstance(last, dict):
+                        in_t = int(last.get("inputTokens") or last.get("input_tokens") or last.get("totalTokens") or 0)
+                        out_t = int(last.get("outputTokens") or last.get("output_tokens") or 0)
+                        if in_t or out_t:
+                            reported_in_tokens = max(reported_in_tokens, in_t)
+                            reported_out_tokens = max(reported_out_tokens, out_t)
+                            await emit(
+                                "usage_updated",
+                                {
+                                    "provider_id": self.provider_id,
+                                    "input_tokens": reported_in_tokens,
+                                    "output_tokens": reported_out_tokens,
+                                    "context_window": int(tu.get("modelContextWindow") or 0),
+                                },
+                            )
+            elif method == "item/agentMessage/delta":
+                delta = str(params.get("delta", ""))
+                if delta:
+                    final_chunks.append(delta)
+                    await emit("message_delta", {"delta": delta})
+            elif "reasoning" in method.lower() and "delta" in params:
+                delta = str(params.get("delta", ""))
+                if delta:
+                    await emit("thought", {"delta": delta})
+            elif method == "item/started":
+                item = params.get("item", {}) or {}
+                itype = str(item.get("type") or "step")
+                if itype not in ("agentMessage", "userMessage"):
+                    tool_seq += 1
+                    call_id = str(item.get("id") or item.get("callId") or f"codex_item_{tool_seq}")
+                    summary = item.get("command") or item.get("path") or item.get("file") or item.get("toolName") or itype
+                    rel_file = extract_relative_tool_file(_collect_codex_paths(item), cwd_res)
+                    clean_name, clean_detail = clean_tool_display(itype, str(summary)[:160], rel_file, cwd_res)
+                    kind = classify_tool_kind(clean_name, str(summary), "")
+                    tool_meta[call_id] = (time.monotonic(), clean_name, kind, rel_file)
+                    last_tool_status = f"{clean_name}: {str(summary)[:120]}"
+                    await emit(
+                        "tool_call",
+                        {
                             "call_id": call_id,
-                            "name": itype,
+                            "name": clean_name,
                             "kind": kind,
-                            "status": tstatus,
+                            "detail": clean_detail,
                             "file": rel_file,
-                        }
-                        if duration_ms is not None:
-                            res_payload["duration_ms"] = max(0, duration_ms)
-                        await emit("tool_result", res_payload)
-                elif method == "turn/completed":
-                    turn_obj = params.get("turn", {}) or {}
-                    stop_reason = str(turn_obj.get("status", "completed"))
-                    if turn_obj.get("error"):
-                        turn_error = str(turn_obj["error"])
-                    turn_done_event.set()
-                elif method == "error":
-                    turn_error = str(params.get("message") or params)
-                    await emit("error", {"message": turn_error})
+                        },
+                    )
+            elif method == "item/completed":
+                item = params.get("item", {}) or {}
+                itype = str(item.get("type") or "")
+                if params.get("contentTokenCount"):
+                    reported_out_tokens += int(params["contentTokenCount"])
+                if itype == "agentMessage" and not final_chunks:
+                    text = item.get("text") or ""
+                    if text:
+                        final_chunks.append(text)
+                        await emit("message_delta", {"delta": text})
+                elif itype not in ("agentMessage", "userMessage", ""):
+                    call_id = str(item.get("id") or item.get("callId") or "")
+                    meta = tool_meta.pop(call_id, None) if call_id else None
+                    tstatus = str(item.get("status", "done"))
+                    rel_file = extract_relative_tool_file(_collect_codex_paths(item), cwd_res) or (
+                        meta[3] if meta else ""
+                    )
+                    kind = meta[2] if meta else classify_tool_kind(itype, "", "")
+                    duration_ms = int(round((time.monotonic() - meta[0]) * 1000)) if meta else None
+                    last_tool_status = f"{itype} [{tstatus}]"
+                    res_payload: Dict[str, Any] = {
+                        "call_id": call_id,
+                        "name": meta[1] if meta else itype,
+                        "kind": kind,
+                        "status": tstatus,
+                        "file": rel_file,
+                    }
+                    if duration_ms is not None:
+                        res_payload["duration_ms"] = max(0, duration_ms)
+                    await emit("tool_result", res_payload)
+            elif method == "turn/completed":
+                turn_obj = params.get("turn", {}) or {}
+                stop_reason = str(turn_obj.get("status", "completed"))
+                if turn_obj.get("error"):
+                    turn_error = str(turn_obj["error"])
+                turn_done_event.set()
+            elif method == "error":
+                turn_error = str(params.get("message") or params)
+                await emit("error", {"message": turn_error})
 
-            for fut in pending.values():
-                if not fut.done():
-                    fut.set_exception(RuntimeError("codex app-server exited prematurely"))
-            turn_done_event.set()
-
-        reader_task = asyncio.create_task(_read_stdout())
-        stderr_task = asyncio.create_task(_drain_stderr())
+        warm.on_activity = _touch_activity
+        warm.on_approval = _handle_approval
+        warm.on_notification = _handle_notification
+        warm.on_eof = _on_eof
 
         def _build_turn_input(text: str, imgs: Optional[Sequence[Path]]) -> List[Dict[str, Any]]:
             items: List[Dict[str, Any]] = [{"type": "text", "text": text}]
@@ -867,27 +1118,35 @@ class CodexAppServerAdapter(ProviderAdapter):
                     items.append({"type": "localImage", "path": str(img_path)})
             return items
 
+        keep_warm_after_turn = False
         try:
-            await _request(
-                "initialize",
-                {"clientInfo": {"name": "paper-workbench", "version": "0.0.4"}},
-            )
-            await _send_json({"method": "initialized", "params": {}})
+            if not warm.initialized:
+                await warm.request(
+                    "initialize",
+                    {"clientInfo": {"name": "paper-workbench", "version": "0.0.4"}},
+                )
+                await warm.send_json({"method": "initialized", "params": {}})
+                warm.initialized = True
 
             thread_id = ""
             sandbox_mode = "read-only" if read_only else "workspace-write"
+            approval_policy = (
+                "on-request"
+                if (permission_mode == "workspace-auto" and request_permission is not None)
+                else "never"
+            )
             if provider_session_id:
                 resume_params: Dict[str, Any] = {
                     "threadId": provider_session_id,
-                    "cwd": str(cwd),
+                    "cwd": str(cwd_res),
                     "sandbox": sandbox_mode,
-                    "approvalPolicy": "never",
+                    "approvalPolicy": approval_policy,
                     "excludeTurns": True,
                 }
                 if model:
                     resume_params["model"] = model
                 try:
-                    resumed = await _request("thread/resume", resume_params, timeout=20.0)
+                    resumed = await warm.request("thread/resume", resume_params, timeout=20.0)
                     thread_id = str((resumed.get("thread") or {}).get("id") or provider_session_id)
                     native_resumed = bool(thread_id)
                 except Exception:
@@ -896,21 +1155,21 @@ class CodexAppServerAdapter(ProviderAdapter):
 
             if not thread_id:
                 thread_params: Dict[str, Any] = {
-                    "cwd": str(cwd),
-                    "approvalPolicy": "never",
+                    "cwd": str(cwd_res),
+                    "approvalPolicy": approval_policy,
                     "sandbox": sandbox_mode,
                     "ephemeral": False,
                 }
                 if model:
                     thread_params["model"] = model
-                thread_res = await _request("thread/start", thread_params)
+                thread_res = await warm.request("thread/start", thread_params)
                 thread_id = thread_res["thread"]["id"]
 
             effective_prompt = prompt if native_resumed else (fallback_prompt or prompt)
             turn_params: Dict[str, Any] = {
                 "threadId": thread_id,
-                "cwd": str(cwd),
-                "approvalPolicy": "never",
+                "cwd": str(cwd_res),
+                "approvalPolicy": approval_policy,
                 "input": _build_turn_input(effective_prompt, image_paths),
             }
             if effort and effort.strip():
@@ -918,17 +1177,17 @@ class CodexAppServerAdapter(ProviderAdapter):
             if model:
                 turn_params["model"] = model
 
-            turn_res = await _request("turn/start", turn_params)
+            turn_res = await warm.request("turn/start", turn_params)
             codex_turn_id = turn_res["turn"]["id"]
             self._active_threads[turn_id] = (thread_id, codex_turn_id)
 
             async def _do_steer(steer_prompt: str, steer_imgs: Sequence[Path]) -> bool:
                 nonlocal codex_turn_id
-                if proc.returncode is not None or not proc.stdin or turn_done_event.is_set():
+                if warm.proc.returncode is not None or not warm.proc.stdin or turn_done_event.is_set():
                     return False
                 _touch_activity()
                 try:
-                    steer_res = await _request(
+                    steer_res = await warm.request(
                         "turn/steer",
                         {
                             "threadId": thread_id,
@@ -947,22 +1206,28 @@ class CodexAppServerAdapter(ProviderAdapter):
 
             self._active_steers[turn_id] = _do_steer
 
-            # Idle activity watchdog (resets on every stdout RPC event) + total turn wall-clock cap
+            # Idle activity watchdog & active execution budget (both paused during user approval waits)
             idle_lim = max(0.05, float(self.idle_timeout_sec))
             total_lim = max(idle_lim, float(self.total_timeout_sec))
             step = min(1.0, max(0.05, idle_lim / 4.0))
             while not turn_done_event.is_set():
-                now = time.monotonic()
-                if now - turn_started >= total_lim:
+                if budget.is_waiting:
+                    try:
+                        await asyncio.wait_for(turn_done_event.wait(), timeout=step)
+                    except asyncio.TimeoutError:
+                        continue
+                    continue
+                active_elapsed = budget.active_elapsed_sec()
+                if active_elapsed >= total_lim:
                     raise asyncio.TimeoutError(
-                        f"Codex (codex app-server) 单轮总执行时长超过上限（{total_lim:.0f} 秒）"
+                        f"Codex (codex app-server) 单轮有效执行时长超过上限（{total_lim:.0f} 秒）"
                     )
-                idle_elapsed = now - last_activity
+                idle_elapsed = budget.idle_elapsed_sec()
                 if idle_elapsed >= idle_lim:
                     raise asyncio.TimeoutError(
                         f"Codex (codex app-server) 空闲超时（连续 {idle_elapsed:.1f} 秒未收到任何流式事件，上限 {idle_lim:.0f} 秒）"
                     )
-                wait_slice = min(step, max(0.02, idle_lim - idle_elapsed), max(0.02, total_lim - (now - turn_started)))
+                wait_slice = min(step, max(0.02, idle_lim - idle_elapsed), max(0.02, total_lim - active_elapsed))
                 try:
                     await asyncio.wait_for(turn_done_event.wait(), timeout=wait_slice)
                 except asyncio.TimeoutError:
@@ -970,12 +1235,20 @@ class CodexAppServerAdapter(ProviderAdapter):
 
             self._cached_quota_ts = 0.0
             ok = (not turn_error) and stop_reason in ("completed", "done", "")
+            # Keep warm process alive across BOTH ask AND edit turns when OS process cwd is persistent (.paper-workbench)
+            keep_warm_after_turn = bool(
+                ok
+                and session_id
+                and warm.proc.returncode is None
+                and (read_only or (process_cwd is not None and os_cwd != cwd_res))
+            )
+            warm.last_used_at = time.monotonic()
             return ProviderTurnResult(
                 ok=ok,
                 final_message="".join(final_chunks).strip(),
                 session_id=thread_id,
                 stop_reason=stop_reason,
-                error=turn_error or ("" if ok else "; ".join(stderr_lines[-5:])),
+                error=turn_error or ("" if ok else "; ".join(warm.stderr_lines[-5:])),
                 input_tokens=reported_in_tokens,
                 output_tokens=reported_out_tokens,
                 session_resumed=native_resumed,
@@ -983,20 +1256,20 @@ class CodexAppServerAdapter(ProviderAdapter):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            err_detail = _format_codex_exception(exc, last_tool_status, stderr_lines)
+            err_detail = _format_codex_exception(exc, last_tool_status, warm.stderr_lines)
             return ProviderTurnResult(ok=False, error=err_detail, stop_reason="error")
         finally:
             self._active_procs.pop(turn_id, None)
             self._active_threads.pop(turn_id, None)
             self._active_steers.pop(turn_id, None)
-            if proc.returncode is None:
-                try:
-                    proc.terminate()
-                    await asyncio.wait_for(proc.wait(), timeout=3.0)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-            reader_task.cancel()
-            stderr_task.cancel()
+            warm.on_activity = None
+            warm.on_approval = None
+            warm.on_notification = None
+            warm.on_eof = None
+            warm.busy = False
+            if keep_warm_after_turn and session_id:
+                self._warm_processes[session_id] = warm
+            else:
+                if session_id and self._warm_processes.get(session_id) is warm:
+                    self._warm_processes.pop(session_id, None)
+                await warm.close()

@@ -4,8 +4,13 @@ import '@testing-library/jest-dom/vitest'
 import { AgentPane } from '../components/AgentPane'
 import { SettingsModal } from '../components/SettingsModal'
 import { api } from '../services/api'
-import { findRetryUserMessageIndex, findTruncatedPendingTurnId } from '../utils/turnSync'
-import type { ChatMessageItem, TurnDiffResponse } from '../types'
+import {
+  canDispatchQueuedMessage,
+  findRetryUserMessageIndex,
+  findTruncatedPendingTurnId,
+  resetBranchBeforeResend,
+} from '../utils/turnSync'
+import type { ChatMessageItem, QueuedAgentMessage, TurnDiffResponse } from '../types'
 
 afterEach(() => {
   cleanup()
@@ -67,6 +72,12 @@ describe('AgentPane Live Steer & Queued Messages', () => {
         queuedMessages={[
           {
             id: 'q1',
+            workspaceId: 'ws_1',
+            sessionId: 'sess_1',
+            provider: 'codex',
+            model: 'gpt-test',
+            effort: 'medium',
+            permissionMode: 'workspace-auto',
             prompt: '改完后顺便润色摘要',
             mode: 'edit',
             contextChip: null,
@@ -469,5 +480,330 @@ describe('AgentPane Live Steer & Queued Messages', () => {
     expect(
       findTruncatedPendingTurnId(messages.slice(2), { ...activePending, status: 'accepted' }),
     ).toBeNull()
+  })
+
+  it('renders interactive permission approval card, switches permission mode, and deduplicates tool timeline rows', async () => {
+    const onReplyPermissionMock = vi.fn(async () => {})
+    const onChangePermModeMock = vi.fn()
+
+    render(
+      <AgentPane
+        providers={[
+          {
+            id: 'agy',
+            name: 'Antigravity',
+            protocol: 'acp-jsonrpc-2.0',
+            available: true,
+            authenticated: true,
+            status_message: 'ok',
+            models: [
+              {
+                id: 'Gemini 4 Neon',
+                label: 'Gemini 4 Neon',
+                supported_efforts: [{ effort: 'high', label: 'High' }],
+                context_window: 1000000,
+              },
+            ],
+            default_model: 'Gemini 4 Neon',
+            supports_login: true,
+            supports_quota: true,
+          },
+        ]}
+        selectedProvider="agy"
+        selectedModel="Gemini 4 Neon"
+        effort="high"
+        mode="edit"
+        permissionMode="workspace-auto"
+        pendingPermissions={[
+          {
+            request_id: 'perm_abc123',
+            turn_id: 'turn_99',
+            provider: 'agy',
+            tool_name: 'run_command',
+            kind: 'execute',
+            detail: 'python scripts/check_tables.py',
+            file: 'scripts/check_tables.py',
+            reason: 'blocked shell/command/network permission',
+            options: ['allow_once', 'allow_session', 'reject'],
+          },
+        ]}
+        running={true}
+        messages={[
+          {
+            id: 'a_dedup',
+            role: 'assistant',
+            text: '正在读取主文档',
+            tools: [
+              {
+                call_id: 'tc_dup_1',
+                name: 'File',
+                kind: 'read',
+                file: 'main.tex',
+                detail: 'File /C:/Users/demo/paper/main.tex',
+              },
+              {
+                call_id: 'tc_dup_1',
+                name: 'File',
+                kind: 'read',
+                file: 'main.tex',
+                detail: 'File main.tex',
+                status: 'completed',
+                duration_ms: 42,
+              },
+            ],
+            status: 'streaming',
+          },
+        ]}
+        contextChip={null}
+        marks={[]}
+        activeMarkId={null}
+        slashCommands={[]}
+        globalRules=""
+        paperSummary=""
+        lang="zh"
+        onChangeProvider={() => {}}
+        onChangeModel={() => {}}
+        onChangeEffort={() => {}}
+        onChangeMode={() => {}}
+        onChangePermissionMode={onChangePermModeMock}
+        onReplyPermission={onReplyPermissionMock}
+        onClearContext={() => {}}
+        onNewSession={() => {}}
+        onSend={() => true}
+        onInterrupt={() => {}}
+        onOpenDiff={() => {}}
+        onRefreshQuota={async () => {}}
+        onOpenProviderSettings={() => {}}
+        onSummarySaved={() => {}}
+        onToggleMark={async () => {}}
+        onToggleAllMarks={async () => {}}
+        onEditMarkInstruction={async () => {}}
+        onDeleteMark={async () => {}}
+        onJumpToMark={() => {}}
+      />,
+    )
+
+    // 1. ToolTimeline deduplicates duplicate call_id rows and suppresses redundant path detail
+    const timelineItems = screen.getAllByTestId('tool-timeline-item')
+    expect(timelineItems).toHaveLength(1)
+    expect(screen.getByRole('button', { name: 'main.tex' })).toBeInTheDocument()
+    expect(screen.queryByText('File main.tex')).not.toBeInTheDocument()
+    expect(screen.queryByText('/C:/Users/demo/paper/main.tex')).not.toBeInTheDocument()
+
+    // 2. Permission approval card renders detail/reason and wires all 3 approval buttons
+    expect(screen.getByTestId('permission-approval-card')).toBeInTheDocument()
+    expect(screen.getByText('命令执行审批')).toBeInTheDocument()
+    expect(screen.getByText('python scripts/check_tables.py')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '允许一次' }))
+    await waitFor(() => {
+      expect(onReplyPermissionMock).toHaveBeenCalledWith('perm_abc123', 'allow_once', 'turn_99')
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: '本会话允许' }))
+    await waitFor(() => {
+      expect(onReplyPermissionMock).toHaveBeenCalledWith('perm_abc123', 'allow_session', 'turn_99')
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: '拒绝' }))
+    await waitFor(() => {
+      expect(onReplyPermissionMock).toHaveBeenCalledWith('perm_abc123', 'reject', 'turn_99')
+    })
+
+    // 3. Permission mode selector opens (Radix DropdownMenu) and switches to strict-auto
+    const permModeBtn = screen.getByTitle('切换权限审批策略（智能审批 / 严格沙盒）')
+    expect(permModeBtn).toHaveTextContent('智能审批')
+    fireEvent.pointerDown(permModeBtn, { button: 0, ctrlKey: false })
+    await waitFor(() => {
+      expect(screen.getByText('严格沙盒')).toBeInTheDocument()
+    })
+    fireEvent.click(screen.getByText('严格沙盒'))
+    expect(onChangePermModeMock).toHaveBeenCalledWith('strict-auto')
+  })
+
+  it('P1-4: renders full untruncated long command, cwd, target_paths, redacted badge, expand/copy, and strict protocol options', async () => {
+    const onReplyPermissionMock = vi.fn(async () => {})
+    const writeTextMock = vi.fn(async () => {})
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    })
+
+    const tailMarker = '--final-target=sections/appendix_proofs.tex'
+    const longCmd =
+      'python scripts/audit.py --token [REDACTED] ' +
+      Array.from({ length: 40 }, (_, i) => `--arg-${i}=val_${i}`).join(' ') +
+      ' ' +
+      tailMarker
+
+    render(
+      <AgentPane
+        providers={[
+          {
+            id: 'agy',
+            name: 'Antigravity',
+            protocol: 'acp-jsonrpc-2.0',
+            available: true,
+            authenticated: true,
+            status_message: 'ok',
+            models: [
+              {
+                id: 'Gemini 4 Neon',
+                label: 'Gemini 4 Neon',
+                supported_efforts: [{ effort: 'high', label: 'High' }],
+                context_window: 1000000,
+              },
+            ],
+            default_model: 'Gemini 4 Neon',
+            supports_login: true,
+            supports_quota: false,
+          },
+        ]}
+        selectedProvider="agy"
+        selectedModel="Gemini 4 Neon"
+        effort="high"
+        mode="edit"
+        permissionMode="workspace-auto"
+        pendingPermissions={[
+          {
+            request_id: 'perm_long_1',
+            turn_id: 'turn_long',
+            provider: 'agy',
+            tool_name: 'run_command',
+            kind: 'execute',
+            cwd: '/tmp/paper/.paper-workbench/staging/turn_long',
+            command: longCmd,
+            target_paths: ['sections/intro.tex', 'sections/appendix_proofs.tex'],
+            detail: longCmd,
+            reason: 'command requires confirmation',
+            sensitive_redacted: true,
+            options: ['reject'],
+          },
+        ]}
+        running={true}
+        messages={[]}
+        contextChip={null}
+        marks={[]}
+        activeMarkId={null}
+        slashCommands={[]}
+        globalRules=""
+        paperSummary=""
+        lang="zh"
+        onChangeProvider={() => {}}
+        onChangeModel={() => {}}
+        onChangeEffort={() => {}}
+        onChangeMode={() => {}}
+        onReplyPermission={onReplyPermissionMock}
+        onClearContext={() => {}}
+        onNewSession={() => {}}
+        onSend={() => true}
+        onInterrupt={() => {}}
+        onOpenDiff={() => {}}
+        onRefreshQuota={async () => {}}
+        onOpenProviderSettings={() => {}}
+        onSummarySaved={() => {}}
+        onToggleMark={async () => {}}
+        onToggleAllMarks={async () => {}}
+        onEditMarkInstruction={async () => {}}
+        onDeleteMark={async () => {}}
+        onJumpToMark={() => {}}
+      />,
+    )
+
+    // Full untruncated detail, cwd, all target paths, and redaction badge rendered
+    expect(screen.getByTestId('permission-redacted-badge')).toHaveTextContent('敏感信息已脱敏')
+    expect(screen.getByTestId('permission-cwd')).toHaveTextContent('/tmp/paper/.paper-workbench/staging/turn_long')
+    expect(screen.getByTestId('permission-target-paths')).toHaveTextContent('sections/intro.tex')
+    expect(screen.getByTestId('permission-target-paths')).toHaveTextContent('sections/appendix_proofs.tex')
+    expect(screen.getByTestId('permission-full-detail')).toHaveTextContent(tailMarker)
+
+    // Expand / collapse toggle works on long command
+    const expandBtn = screen.getByTestId('permission-expand-toggle')
+    expect(expandBtn).toHaveTextContent('展开全部')
+    fireEvent.click(expandBtn)
+    expect(expandBtn).toHaveTextContent('收起')
+
+    // Copy button copies full redacted command
+    fireEvent.click(screen.getByTestId('permission-copy-btn'))
+    await waitFor(() => {
+      expect(writeTextMock).toHaveBeenCalledWith(longCmd)
+    })
+
+    // Strictly protocol-driven buttons: options=['reject'] MUST NOT render allow buttons!
+    expect(screen.queryByRole('button', { name: '允许一次' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '本会话允许' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '拒绝' }))
+    await waitFor(() => {
+      expect(onReplyPermissionMock).toHaveBeenCalledWith('perm_long_1', 'reject', 'turn_long')
+    })
+  })
+
+  it('P2-7 & P2-10: guards queued dispatch across workspace/session switches and fails closed when resetSessionProvider errors', async () => {
+    const frozenItem: QueuedAgentMessage = {
+      id: 'q_frozen',
+      workspaceId: 'ws_paperA',
+      sessionId: 'sess_1',
+      provider: 'codex',
+      model: 'gpt-5',
+      effort: 'high',
+      permissionMode: 'strict-auto',
+      prompt: 'Polish theorem 1',
+      mode: 'edit',
+      contextChip: null,
+      markIds: [],
+      markNos: [],
+      createdAt: 100,
+    }
+
+    // Same workspace + same session -> allowed
+    expect(canDispatchQueuedMessage(frozenItem, 'ws_paperA', 'sess_1')).toBe(true)
+    // Workspace switched -> blocked!
+    expect(canDispatchQueuedMessage(frozenItem, 'ws_paperB', 'sess_1')).toBe(false)
+    // Session switched or reset -> blocked!
+    expect(canDispatchQueuedMessage(frozenItem, 'ws_paperA', 'sess_2')).toBe(false)
+    expect(canDispatchQueuedMessage(frozenItem, 'ws_paperA', '')).toBe(false)
+
+    // P2-10: resetBranchBeforeResend fails closed on rejection or ok=false so caller preserves history & never sends
+    const failingReset = vi.fn(async () => {
+      throw new Error('HTTP 500 backend reset failed')
+    })
+    const resErr = await resetBranchBeforeResend({
+      sessionId: 'sess_1',
+      truncatedMessages: [{ id: 'u1', role: 'user', text: 'first' }],
+      fallbackTitle: 'edited',
+      provider: 'codex',
+      model: 'gpt-5',
+      resetFn: failingReset,
+    })
+    expect(resErr.ok).toBe(false)
+    expect(resErr.error).toContain('重置原生会话失败')
+
+    const falseReset = vi.fn(async () => ({ ok: false }))
+    const resFalse = await resetBranchBeforeResend({
+      sessionId: 'sess_1',
+      truncatedMessages: [],
+      fallbackTitle: 'edited',
+      provider: 'codex',
+      model: 'gpt-5',
+      resetFn: falseReset,
+    })
+    expect(resFalse.ok).toBe(false)
+
+    const okReset = vi.fn(async () => ({ ok: true }))
+    const resOk = await resetBranchBeforeResend({
+      sessionId: 'sess_1',
+      truncatedMessages: [{ id: 'u1', role: 'user', text: 'first' }],
+      fallbackTitle: 'edited',
+      provider: 'codex',
+      model: 'gpt-5',
+      resetFn: okReset,
+    })
+    expect(resOk.ok).toBe(true)
+    expect(okReset).toHaveBeenCalledWith('sess_1', {
+      messages: [{ id: 'u1', role: 'user', text: 'first' }],
+      title: 'first',
+      provider: 'codex',
+      model: 'gpt-5',
+    })
   })
 })

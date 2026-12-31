@@ -9,8 +9,11 @@ import re
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 
 from app.models.schemas import ProviderInfo, ProviderQuota
+from app.services.permissions import NormalizedPermissionRequest
+from app.services.process_utils import normalize_agent_path
 
 EventCallback = Callable[[str, Dict[str, Any]], Awaitable[None]]
+PermissionRequestCallback = Callable[[NormalizedPermissionRequest, str], Awaitable[str]]
 
 
 def classify_tool_kind(name: str, detail: str = "", explicit_kind: str = "") -> str:
@@ -48,13 +51,9 @@ def extract_relative_tool_file(raw_candidates: Sequence[str], cwd: Path) -> str:
     """Return the first candidate path residing strictly inside cwd as a POSIX relative path."""
     cwd_res = cwd.resolve()
     for raw in raw_candidates:
-        cleaned = (raw or "").strip().strip("\"'`")
+        cleaned = normalize_agent_path(raw)
         if not cleaned:
             continue
-        if cleaned.startswith("file://"):
-            cleaned = cleaned[7:]
-            if re.match(r"^/[A-Za-z]:", cleaned):
-                cleaned = cleaned[1:]
         try:
             p = Path(cleaned)
             resolved = p.resolve() if p.is_absolute() else (cwd_res / p).resolve()
@@ -67,6 +66,77 @@ def extract_relative_tool_file(raw_candidates: Sequence[str], cwd: Path) -> str:
             if rel and not rel.startswith(".."):
                 return rel
     return ""
+
+
+_RAW_PATH_TOKEN_RE = re.compile(
+    r"(?:file://[^\s\"'`]+|/+[A-Za-z]:[\\/][^\s\"'`]+|[A-Za-z]:[\\/][^\s\"'`]+)",
+    re.IGNORECASE,
+)
+
+
+def clean_tool_display(name: str, detail: str, rel_file: str, cwd: Path) -> tuple[str, str]:
+    """Strip raw URI/leading-slash absolute paths and redundant filename repetition from tool titles/details."""
+    cwd_res = cwd.resolve()
+
+    def _rewrite_paths(text: str) -> str:
+        if not text:
+            return ""
+
+        def _repl(m: re.Match[str]) -> str:
+            tok = m.group(0)
+            norm = normalize_agent_path(tok)
+            if not norm:
+                return tok
+            try:
+                p = Path(norm)
+                resolved = p.resolve() if p.is_absolute() else (cwd_res / p).resolve()
+                if cwd_res in resolved.parents:
+                    return resolved.relative_to(cwd_res).as_posix()
+            except OSError:
+                pass
+            return norm
+
+        return _RAW_PATH_TOKEN_RE.sub(_repl, text).strip()
+
+    clean_name = _rewrite_paths(name or "tool")
+    clean_detail = _rewrite_paths(detail or "")
+
+    if rel_file:
+        rel_posix = rel_file.replace("\\", "/")
+        base_name = Path(rel_posix).name
+        # Turn "File main.tex" / "Read sections/intro.tex" / "Edit main.tex" into concise verb when chip shows rel_file
+        for candidate in (rel_posix, base_name):
+            if not candidate:
+                continue
+            m = re.match(
+                rf"^([A-Za-z][A-Za-z0-9 _.-]{{0,32}}?)(?:\s+|:\s*){re.escape(candidate)}\??$",
+                clean_name,
+                re.IGNORECASE,
+            )
+            if m and m.group(1).strip():
+                clean_name = m.group(1).strip()
+                break
+
+        # Suppress redundant detail that only repeats the tool name and/or rel_file
+        norm_det = clean_detail.strip().rstrip("?").strip()
+        norm_name = clean_name.strip().rstrip("?").strip()
+        redundant_details = {
+            "",
+            norm_name.lower(),
+            rel_posix.lower(),
+            base_name.lower(),
+            f"{norm_name} {rel_posix}".lower(),
+            f"{norm_name}: {rel_posix}".lower(),
+            f"{norm_name} {base_name}".lower(),
+            f"{norm_name}: {base_name}".lower(),
+        }
+        if norm_det.lower() in redundant_details:
+            clean_detail = ""
+    else:
+        if clean_detail.strip().lower() == clean_name.strip().lower():
+            clean_detail = ""
+
+    return clean_name or "tool", clean_detail[:160]
 
 
 @dataclass

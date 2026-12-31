@@ -457,9 +457,13 @@ def test_workbench_db_persistent_connection_reuse_and_close(tmp_path: Path):
     finally:
         db.close()
 
-    # Closing releases the cached handle cleanly; subsequent calls lazily reopen if needed
+    # Closing permanently retires the DB handle; late tasks receive DatabaseClosedError
+    # instead of silently reopening SQLite and 64MiB mmap handles.
+    from app.db import DatabaseClosedError
+
     assert db._conn_box[0] is None
-    with db.connect() as c3:
-        assert c3 is not None
-    db.close()
+    assert db.is_closed is True
+    with pytest.raises(DatabaseClosedError):
+        with db.connect():
+            pass
     assert db._conn_box[0] is None

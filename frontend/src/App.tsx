@@ -31,6 +31,9 @@ import type {
   MarkDraft,
   MarkItem,
   PdfColorMode,
+  PendingPermissionRequest,
+  PermissionDecision,
+  PermissionMode,
   ProjectFigureAsset,
   ProjectInfo,
   ProviderInfo,
@@ -50,9 +53,11 @@ import type {
 import { dispatchTaskNotification } from './utils/notifications'
 import { matchesShortcut } from './utils/shortcuts'
 import {
+  canDispatchQueuedMessage,
   findRetryUserMessageIndex,
   findTruncatedPendingTurnId,
   reconcileActiveTurnState,
+  resetBranchBeforeResend,
 } from './utils/turnSync'
 
 const EMPTY_MACROS: Record<string, string> = {}
@@ -165,6 +170,9 @@ export default function App() {
     setPdfScrollTarget(null)
     return () => locationRequest.current?.abort()
   }, [project?.workspace_id, project?.main_tex, project?.pdf_version, project?.pdf_ready])
+  useEffect(() => {
+    setPendingPermissions([])
+  }, [project?.workspace_id])
   const [activeBlockId, setActiveBlockId] = useState('')
   const [contextChip, setContextChip] = useState<SelectionContext | null>(null)
   const [lockedSelection, setLockedSelection] = useState<ActiveSelectionState | null>(null)
@@ -174,6 +182,8 @@ export default function App() {
 
   const [messages, setMessages] = useState<ChatMessageItem[]>([])
   const [queuedMessages, setQueuedMessages] = useState<QueuedAgentMessage[]>([])
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>('workspace-auto')
+  const [pendingPermissions, setPendingPermissions] = useState<PendingPermissionRequest[]>([])
   const [agentRunning, setAgentRunning] = useState(false)
   const [sessionId, setSessionId] = useState<string>('')
 
@@ -212,12 +222,20 @@ export default function App() {
   selectedProviderRef.current = selectedProvider
   const selectedModelRef = useRef(selectedModel)
   selectedModelRef.current = selectedModel
+  const effortRef = useRef(effort)
+  effortRef.current = effort
+  const permissionModeRef = useRef(permissionMode)
+  permissionModeRef.current = permissionMode
   const settingsRef = useRef(settings)
   settingsRef.current = settings
   const messagesRef = useRef(messages)
   messagesRef.current = messages
   const queuedMessagesRef = useRef(queuedMessages)
   queuedMessagesRef.current = queuedMessages
+  const dequeueTimerRef = useRef<number | null>(null)
+  const snapshotSeqRef = useRef(0)
+  const activeWorkspaceIdRef = useRef('')
+  const branchActionBusyRef = useRef(false)
   const lastLocalSteerRef = useRef<{ turnId: string; ts: number } | null>(null)
   const handleSendAgentRef = useRef<
     (
@@ -226,8 +244,25 @@ export default function App() {
       modeOverride?: 'edit' | 'ask',
       contextOverride?: SelectionContext | null,
       attachmentsOverride?: ChatAttachment[],
+      executionOverride?: {
+        workspaceId?: string
+        sessionId?: string
+        provider?: string
+        model?: string
+        effort?: string
+        permissionMode?: PermissionMode
+      },
     ) => boolean
   >(() => false)
+
+  const clearPendingDequeueTimer = useCallback(() => {
+    if (dequeueTimerRef.current !== null) {
+      window.clearTimeout(dequeueTimerRef.current)
+      dequeueTimerRef.current = null
+    }
+  }, [])
+
+  useEffect(() => () => clearPendingDequeueTimer(), [clearPendingDequeueTimer])
   const sessionIdRef = useRef(sessionId)
   sessionIdRef.current = sessionId
   const blocksRef = useRef(blocks)
@@ -419,6 +454,14 @@ export default function App() {
   }, [project?.workspace_id])
 
   const applyWorkspaceSnapshot = useCallback((snap: WorkspaceSnapshot) => {
+    if (snap.workspace_id) {
+      if (activeWorkspaceIdRef.current && snap.workspace_id !== activeWorkspaceIdRef.current) {
+        return false
+      }
+      if (!activeWorkspaceIdRef.current) {
+        activeWorkspaceIdRef.current = snap.workspace_id
+      }
+    }
     setProject(snap.project)
     setBlocks(snap.blocks)
     setMarks(snap.marks)
@@ -427,11 +470,22 @@ export default function App() {
     setProjectFigures(snap.figures || [])
     setSessions(snap.sessions || [])
     setUndoableTurn(snap.last_undoable?.available ? snap.last_undoable.turn : null)
+    return true
   }, [])
 
   const refreshProjectAndBlocks = useCallback(async () => {
+    const seq = ++snapshotSeqRef.current
+    const expectedWsId = activeWorkspaceIdRef.current
     const snap = await api.getWorkspaceSnapshot()
-    applyWorkspaceSnapshot(snap)
+    if (seq !== snapshotSeqRef.current) {
+      return null
+    }
+    if (expectedWsId && snap.workspace_id && snap.workspace_id !== expectedWsId) {
+      return null
+    }
+    if (!applyWorkspaceSnapshot(snap)) {
+      return null
+    }
     return { info: snap.project, blks: snap.blocks, mks: snap.marks }
   }, [applyWorkspaceSnapshot])
 
@@ -457,6 +511,11 @@ export default function App() {
       const action = reconcileActiveTurnState(state, pendingDiffRef.current)
       runningTurn.current = state.running_turn_id || ''
       setAgentRunning(action.running)
+      setPendingPermissions(
+        state.has_running && Array.isArray(state.pending_permissions)
+          ? state.pending_permissions
+          : [],
+      )
       if (action.kind === 'open_diff') {
         await openDiffForTurn(action.turnId, action.sourceLabel)
       } else if (action.kind === 'clear_stale_pending_diff') {
@@ -975,32 +1034,87 @@ export default function App() {
         scheduleStreamFlush()
         return
       }
+      if (type === 'permission_requested' && payload?.request_id) {
+        const reqItem: PendingPermissionRequest = {
+          request_id: String(payload.request_id),
+          turn_id: String(payload.turn_id || ''),
+          workspace_id: payload.workspace_id ? String(payload.workspace_id) : undefined,
+          provider: String(payload.provider || ''),
+          tool_name: String(payload.tool_name || 'permission'),
+          kind: String(payload.kind || 'other'),
+          detail: String(payload.detail || ''),
+          file: payload.file ? String(payload.file) : undefined,
+          cwd: payload.cwd ? String(payload.cwd) : undefined,
+          command: payload.command ? String(payload.command) : undefined,
+          args: Array.isArray(payload.args) ? payload.args.map(String) : undefined,
+          target_paths: Array.isArray(payload.target_paths)
+            ? payload.target_paths.map(String)
+            : undefined,
+          reason: payload.reason ? String(payload.reason) : undefined,
+          expires_at: typeof payload.expires_at === 'number' ? payload.expires_at : undefined,
+          sensitive_redacted: Boolean(payload.sensitive_redacted),
+          options: Array.isArray(payload.options)
+            ? (payload.options as PermissionDecision[])
+            : ['reject'],
+        }
+        setPendingPermissions((prev) =>
+          prev.some((p) => p.request_id === reqItem.request_id) ? prev : [...prev, reqItem],
+        )
+        dispatchTaskNotification({
+          settings: settingsRef.current?.notifications,
+          event: 'agent_done',
+          title: 'Paper Workbench · 需要审批权限',
+          body: `${reqItem.tool_name}: ${reqItem.detail || reqItem.file || '等待确认'}`,
+          action: 'agent',
+          turnId: reqItem.turn_id,
+        }).catch(() => {})
+        return
+      }
+      if (type === 'permission_resolved' && payload?.request_id) {
+        const resolvedId = String(payload.request_id)
+        setPendingPermissions((prev) => prev.filter((p) => p.request_id !== resolvedId))
+        return
+      }
       if (type === 'tool_call') {
         flushStreamBuffer()
         const mid = streamingMsgIdRef.current
         if (!mid) return
         const now = Date.now()
+        const incomingCallId = payload.call_id ? String(payload.call_id) : undefined
         setMessages((prev) =>
           prev.map((m) => {
             if (m.id !== mid) return m
             const finishThinking = Boolean(m.thoughtStartedAt && !m.thoughtDone)
+            const prevTools = m.tools || []
+            const nextItem = {
+              call_id: incomingCallId,
+              name: String(payload.name || 'tool'),
+              kind: payload.kind || undefined,
+              detail: payload.detail ? String(payload.detail) : undefined,
+              file: payload.file ? String(payload.file) : undefined,
+              startedAt: now,
+            }
+            const existingIdx = incomingCallId
+              ? prevTools.findIndex((t) => t.call_id === incomingCallId)
+              : -1
+            let nextTools = prevTools
+            if (existingIdx >= 0) {
+              nextTools = [...prevTools]
+              nextTools[existingIdx] = {
+                ...prevTools[existingIdx],
+                ...nextItem,
+                startedAt: prevTools[existingIdx].startedAt ?? now,
+              }
+            } else {
+              nextTools = [...prevTools, nextItem]
+            }
             return {
               ...m,
               thoughtDone: finishThinking ? true : m.thoughtDone,
               thoughtDurationMs: finishThinking
                 ? Math.max(100, now - m.thoughtStartedAt!)
                 : m.thoughtDurationMs,
-              tools: [
-                ...(m.tools || []),
-                {
-                  call_id: payload.call_id ? String(payload.call_id) : undefined,
-                  name: String(payload.name || 'tool'),
-                  kind: payload.kind || undefined,
-                  detail: payload.detail ? String(payload.detail) : undefined,
-                  file: payload.file ? String(payload.file) : undefined,
-                  startedAt: now,
-                },
-              ],
+              tools: nextTools,
             }
           }),
         )
@@ -1134,6 +1248,15 @@ export default function App() {
         if (runningTurn.current && runningTurn.current !== payload.turn_id) return
         runningTurn.current = ''
         setAgentRunning(false)
+        const doneTid = String(payload.turn_id || '')
+        if (doneTid) {
+          const fixTid = `${doneTid}_fix`
+          setPendingPermissions((prev) =>
+            prev.filter((p) => p.turn_id !== doneTid && p.turn_id !== fixTid),
+          )
+        } else {
+          setPendingPermissions([])
+        }
         const mid = streamingMsgIdRef.current
         const nowDone = Date.now()
         let updatedMsgs: ChatMessageItem[] = messagesRef.current
@@ -1198,23 +1321,46 @@ export default function App() {
             },
           }).catch(() => {})
 
-          // Auto-dequeue head follow-up message when the turn completed normally
+          // Auto-dequeue head follow-up message when the turn completed normally (P2-7 frozen config + guard)
           if (!partialAborted && queuedMessagesRef.current.length > 0) {
             const [next, ...rest] = queuedMessagesRef.current
-            queuedMessagesRef.current = rest
-            setQueuedMessages(rest)
-            window.setTimeout(() => {
-              const sent = handleSendAgentRef.current(
-                next.prompt,
-                next.markIds,
-                next.mode,
-                next.contextChip,
-                next.attachments || [],
-              )
-              if (!sent) {
-                setQueuedMessages((prev) => [next, ...prev])
-              }
-            }, 120)
+            const curWs = projectRef.current?.workspace_id || ''
+            const curSid = sessionIdRef.current || ''
+            if (!canDispatchQueuedMessage(next, curWs, curSid)) {
+              queuedMessagesRef.current = []
+              setQueuedMessages([])
+              showToast('工程或会话已切换，已清空旧上下文待发队列')
+            } else {
+              queuedMessagesRef.current = rest
+              setQueuedMessages(rest)
+              clearPendingDequeueTimer()
+              dequeueTimerRef.current = window.setTimeout(() => {
+                dequeueTimerRef.current = null
+                const liveWs = projectRef.current?.workspace_id || ''
+                const liveSid = sessionIdRef.current || ''
+                if (runningTurn.current || !canDispatchQueuedMessage(next, liveWs, liveSid)) {
+                  return
+                }
+                const sent = handleSendAgentRef.current(
+                  next.prompt,
+                  next.markIds,
+                  next.mode,
+                  next.contextChip,
+                  next.attachments || [],
+                  {
+                    workspaceId: next.workspaceId,
+                    sessionId: next.sessionId,
+                    provider: next.provider,
+                    model: next.model,
+                    effort: next.effort,
+                    permissionMode: next.permissionMode,
+                  },
+                )
+                if (!sent) {
+                  setQueuedMessages((prev) => [next, ...prev])
+                }
+              }, 120)
+            }
           }
         }
       }
@@ -1233,6 +1379,7 @@ export default function App() {
     }
   }, [
     appendSteerBubble,
+    clearPendingDequeueTimer,
     enqueueTranslations,
     openDiffForTurn,
     persistCurrentSession,
@@ -1249,10 +1396,15 @@ export default function App() {
     if (!confirmDrafts()) return
 
     try {
+      clearPendingDequeueTimer()
+      snapshotSeqRef.current++
       if (sessionIdRef.current && messagesRef.current.length > 0) {
         await persistCurrentSession(messagesRef.current, sessionIdRef.current)
       }
       const openedInfo = await api.openProject(dir)
+      activeWorkspaceIdRef.current = openedInfo.workspace_id
+      snapshotSeqRef.current++
+      clearPendingDequeueTimer()
       setBlocks([])
       setProject(openedInfo)
       setUndoableTurn(null)
@@ -1270,6 +1422,7 @@ export default function App() {
       setContextChip(null)
       setLockedSelection(null)
       setMessages([])
+      queuedMessagesRef.current = []
       setQueuedMessages([])
       setSessionId('')
       setProviderUsage(null)
@@ -1289,7 +1442,7 @@ export default function App() {
     } finally {
       setCompiling(false)
     }
-  }, [confirmDrafts, persistCurrentSession, refreshProjectAndBlocks, refreshWorkspaces, showToast, syncActiveTurnState])
+  }, [clearPendingDequeueTimer, confirmDrafts, persistCurrentSession, refreshProjectAndBlocks, refreshWorkspaces, showToast, syncActiveTurnState])
 
   const handleTrustWorkspace = async () => {
     if (trustBusy) return
@@ -1596,9 +1749,31 @@ export default function App() {
       modeOverride?: 'edit' | 'ask',
       contextOverride?: SelectionContext | null,
       attachmentsOverride: ChatAttachment[] = [],
+      executionOverride?: {
+        workspaceId?: string
+        sessionId?: string
+        provider?: string
+        model?: string
+        effort?: string
+        permissionMode?: PermissionMode
+      },
     ): boolean => {
+      if (
+        executionOverride?.workspaceId &&
+        projectRef.current?.workspace_id &&
+        executionOverride.workspaceId !== projectRef.current.workspace_id
+      ) {
+        showToast('工程已切换，已阻止向错误工程发送旧队列消息。')
+        return false
+      }
       const effectiveMode = modeOverride || agentMode
       const effectiveContext = contextOverride !== undefined ? contextOverride : contextChip
+      const effectiveProvider = executionOverride?.provider || selectedProviderRef.current
+      const effectiveModel =
+        executionOverride?.model !== undefined ? executionOverride.model : selectedModelRef.current
+      const effectiveEffort = executionOverride?.effort || effort
+      const effectivePermissionMode =
+        executionOverride?.permissionMode || permissionModeRef.current
       const selectedMarks = marks.filter((m) => markIds.includes(m.id))
       const displayText =
         prompt ||
@@ -1607,15 +1782,19 @@ export default function App() {
           : attachmentsOverride.length > 0
             ? `附带 ${attachmentsOverride.length} 张图片`
             : '')
-      const curSid = sessionIdRef.current
+      const curSid =
+        executionOverride?.sessionId !== undefined
+          ? executionOverride.sessionId || sessionIdRef.current
+          : sessionIdRef.current
       const sid = curSid || `sess_${Date.now()}`
       const carryOverrides =
         pendingDiffRef.current?.status === 'pending_review' ? diffOverridesRef.current : {}
       const sent = wsRef.current?.send('agent_turn', {
-        provider: selectedProviderRef.current,
-        model: selectedModelRef.current,
-        effort,
+        provider: effectiveProvider,
+        model: effectiveModel,
+        effort: effectiveEffort,
         mode: effectiveMode,
+        permission_mode: effectivePermissionMode,
         prompt,
         context: effectiveContext,
         mark_ids: markIds,
@@ -1654,6 +1833,12 @@ export default function App() {
       const markNos = marks.filter((m) => markIds.includes(m.id)).map((m) => m.mark_no)
       const item: QueuedAgentMessage = {
         id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        workspaceId: projectRef.current?.workspace_id || '',
+        sessionId: sessionIdRef.current || '',
+        provider: selectedProviderRef.current,
+        model: selectedModelRef.current,
+        effort: effortRef.current,
+        permissionMode: permissionModeRef.current,
         prompt: trimmed,
         mode: agentMode,
         contextChip,
@@ -1663,7 +1848,7 @@ export default function App() {
         createdAt: Date.now(),
       }
       setQueuedMessages((prev) => [...prev, item])
-      showToast('已加入待发队列，当前轮次结束后自动发送')
+      showToast('已加入待发队列（已冻结当前模型与权限配置），本轮结束后自动发送')
     },
     [agentMode, contextChip, marks, showToast],
   )
@@ -1729,6 +1914,13 @@ export default function App() {
     async (id: string) => {
       const target = queuedMessagesRef.current.find((m) => m.id === id)
       if (!target) return
+      const curWs = projectRef.current?.workspace_id || ''
+      const curSid = sessionIdRef.current || ''
+      if (!canDispatchQueuedMessage(target, curWs, curSid)) {
+        setQueuedMessages((prev) => prev.filter((m) => m.id !== id))
+        showToast('工程或会话已切换，已移除过期队列消息')
+        return
+      }
       const ok = await handleSteerAgent(
         target.prompt,
         target.markIds,
@@ -1739,7 +1931,28 @@ export default function App() {
         setQueuedMessages((prev) => prev.filter((m) => m.id !== id))
       }
     },
-    [handleSteerAgent],
+    [handleSteerAgent, showToast],
+  )
+
+  const handleReplyPermission = useCallback(
+    async (requestId: string, decision: PermissionDecision, turnId?: string) => {
+      try {
+        const res = await api.replyTurnPermission({
+          request_id: requestId,
+          turn_id: turnId || '',
+          decision,
+        })
+        if (res.ok) {
+          setPendingPermissions((prev) => prev.filter((p) => p.request_id !== requestId))
+        } else {
+          showToast(res.error || '权限请求已过期')
+          setPendingPermissions((prev) => prev.filter((p) => p.request_id !== requestId))
+        }
+      } catch (err) {
+        showToast(`发送权限审批失败：${err}`)
+      }
+    },
+    [showToast],
   )
 
   const rollbackTruncatedPendingDiffIfNeeded = useCallback(
@@ -1767,90 +1980,130 @@ export default function App() {
 
   const handleEditAndResend = useCallback(
     async (messageId: string, newPrompt: string) => {
+      if (branchActionBusyRef.current) return
       if (runningTurn.current) {
         showToast('当前仍有运行中的轮次，请等待完成或先停止后再编辑重发')
         return
       }
-      const list = messagesRef.current
-      const idx = list.findIndex((m) => m.id === messageId)
-      if (idx < 0) return
-      const target = list[idx]
-      const truncated = list.slice(0, idx)
-      const dropped = list.slice(idx)
-      const rolledBack = await rollbackTruncatedPendingDiffIfNeeded(dropped)
-      if (!rolledBack) return
-      setMessages(truncated)
-      setQueuedMessages([])
-      const sid = sessionIdRef.current
-      if (sid) {
-        try {
-          await api.resetSessionProvider(sid, {
-            messages: truncated,
-            title: truncated.find((m) => m.role === 'user')?.text?.slice(0, 60) || newPrompt.slice(0, 60),
-            provider: selectedProviderRef.current,
-            model: selectedModelRef.current,
-          })
-        } catch {
-          // proceed even if reset endpoint returns transient error
+      branchActionBusyRef.current = true
+      try {
+        clearPendingDequeueTimer()
+        const list = messagesRef.current
+        const idx = list.findIndex((m) => m.id === messageId)
+        if (idx < 0) return
+        const target = list[idx]
+        const truncated = list.slice(0, idx)
+        const dropped = list.slice(idx)
+        const startWsId = projectRef.current?.workspace_id || ''
+        const sid = sessionIdRef.current
+        const rolledBack = await rollbackTruncatedPendingDiffIfNeeded(dropped)
+        if (!rolledBack) return
+
+        // P2-10: fail-closed native session reset BEFORE mutating frontend messages or sending
+        const resetOutcome = await resetBranchBeforeResend({
+          sessionId: sid,
+          truncatedMessages: truncated,
+          fallbackTitle: newPrompt,
+          provider: selectedProviderRef.current,
+          model: selectedModelRef.current,
+          resetFn: api.resetSessionProvider,
+        })
+        if (!resetOutcome.ok) {
+          showToast(resetOutcome.error || '重置原生会话失败，已保留当前对话历史。')
+          return
         }
+        if (
+          runningTurn.current ||
+          (startWsId && projectRef.current?.workspace_id !== startWsId) ||
+          sessionIdRef.current !== sid
+        ) {
+          return
+        }
+
+        setMessages(truncated)
+        queuedMessagesRef.current = []
+        setQueuedMessages([])
+        handleSendAgentRef.current(
+          newPrompt,
+          target.markIds ? [...target.markIds] : [],
+          target.mode || agentMode,
+          target.contextChip ?? null,
+          target.attachments || [],
+        )
+      } finally {
+        branchActionBusyRef.current = false
       }
-      handleSendAgentRef.current(
-        newPrompt,
-        target.markIds ? [...target.markIds] : [],
-        target.mode || agentMode,
-        target.contextChip ?? null,
-        target.attachments || [],
-      )
     },
-    [agentMode, rollbackTruncatedPendingDiffIfNeeded, showToast],
+    [agentMode, clearPendingDequeueTimer, rollbackTruncatedPendingDiffIfNeeded, showToast],
   )
 
   const handleRetryMessage = useCallback(
     async (assistantMessageId: string) => {
+      if (branchActionBusyRef.current) return
       if (runningTurn.current) {
         showToast('当前仍有运行中的轮次，请先停止后再重试')
         return
       }
-      const list = messagesRef.current
-      const idx = list.findIndex((m) => m.id === assistantMessageId)
-      if (idx < 0) return
-      const userIdx = findRetryUserMessageIndex(list, idx)
-      if (userIdx < 0) {
-        showToast('未找到对应的上一条用户指令，无法重试')
-        return
-      }
-      const userMsg = list[userIdx]
-      const truncated = list.slice(0, userIdx)
-      const dropped = list.slice(userIdx)
-      const rolledBack = await rollbackTruncatedPendingDiffIfNeeded(dropped)
-      if (!rolledBack) return
-      setMessages(truncated)
-      const sid = sessionIdRef.current
-      if (sid) {
-        try {
-          await api.resetSessionProvider(sid, {
-            messages: truncated,
-            title: truncated.find((m) => m.role === 'user')?.text?.slice(0, 60) || userMsg.text.slice(0, 60),
-            provider: selectedProviderRef.current,
-            model: selectedModelRef.current,
-          })
-        } catch {
-          // ignore transient reset failure
+      branchActionBusyRef.current = true
+      try {
+        clearPendingDequeueTimer()
+        const list = messagesRef.current
+        const idx = list.findIndex((m) => m.id === assistantMessageId)
+        if (idx < 0) return
+        const userIdx = findRetryUserMessageIndex(list, idx)
+        if (userIdx < 0) {
+          showToast('未找到对应的上一条用户指令，无法重试')
+          return
         }
+        const userMsg = list[userIdx]
+        const truncated = list.slice(0, userIdx)
+        const dropped = list.slice(userIdx)
+        const startWsId = projectRef.current?.workspace_id || ''
+        const sid = sessionIdRef.current
+        const rolledBack = await rollbackTruncatedPendingDiffIfNeeded(dropped)
+        if (!rolledBack) return
+
+        // P2-10: fail-closed native session reset BEFORE mutating frontend messages or sending
+        const resetOutcome = await resetBranchBeforeResend({
+          sessionId: sid,
+          truncatedMessages: truncated,
+          fallbackTitle: userMsg.text,
+          provider: selectedProviderRef.current,
+          model: selectedModelRef.current,
+          resetFn: api.resetSessionProvider,
+        })
+        if (!resetOutcome.ok) {
+          showToast(resetOutcome.error || '重置原生会话失败，已保留当前对话历史。')
+          return
+        }
+        if (
+          runningTurn.current ||
+          (startWsId && projectRef.current?.workspace_id !== startWsId) ||
+          sessionIdRef.current !== sid
+        ) {
+          return
+        }
+
+        setMessages(truncated)
+        queuedMessagesRef.current = []
+        setQueuedMessages([])
+        const retryPrompt = userMsg.rawPrompt !== undefined ? userMsg.rawPrompt : userMsg.text
+        handleSendAgentRef.current(
+          retryPrompt,
+          userMsg.markIds ? [...userMsg.markIds] : [],
+          userMsg.mode || agentMode,
+          userMsg.contextChip ?? null,
+          userMsg.attachments || [],
+        )
+      } finally {
+        branchActionBusyRef.current = false
       }
-      const retryPrompt = userMsg.rawPrompt !== undefined ? userMsg.rawPrompt : userMsg.text
-      handleSendAgentRef.current(
-        retryPrompt,
-        userMsg.markIds ? [...userMsg.markIds] : [],
-        userMsg.mode || agentMode,
-        userMsg.contextChip ?? null,
-        userMsg.attachments || [],
-      )
     },
-    [agentMode, rollbackTruncatedPendingDiffIfNeeded, showToast],
+    [agentMode, clearPendingDequeueTimer, rollbackTruncatedPendingDiffIfNeeded, showToast],
   )
 
   const handleInterruptAgent = useCallback(async () => {
+    clearPendingDequeueTimer()
     try {
       if (!runningTurn.current) {
         await syncActiveTurnState()
@@ -1875,47 +2128,56 @@ export default function App() {
       showToast("停止任务失败 " + String(err))
       await syncActiveTurnState()
     }
-  }, [showToast, syncActiveTurnState])
+  }, [clearPendingDequeueTimer, showToast, syncActiveTurnState])
 
   const handleNewSession = useCallback(async () => {
+    clearPendingDequeueTimer()
     if (sessionIdRef.current && messagesRef.current.length > 0) {
       await persistCurrentSession(messagesRef.current, sessionIdRef.current)
     }
     setSessionId('')
     setMessages([])
+    queuedMessagesRef.current = []
     setQueuedMessages([])
     setProviderUsage(null)
     showToast('旧会话已归档保存，已开启新的短会话')
-  }, [persistCurrentSession, showToast])
+  }, [clearPendingDequeueTimer, persistCurrentSession, showToast])
 
   const handleLoadSession = useCallback(
     async (sid: string) => {
+      clearPendingDequeueTimer()
       try {
         if (sessionIdRef.current && sessionIdRef.current !== sid && messagesRef.current.length > 0) {
           await persistCurrentSession(messagesRef.current, sessionIdRef.current)
         }
         const detail = await api.getSession(sid)
+        clearPendingDequeueTimer()
         setSessionId(detail.session_id)
         setMessages(detail.messages || [])
+        queuedMessagesRef.current = []
+        setQueuedMessages([])
         if (mcpModeRef.current) setMcpMode(false)
         showToast(`已载入历史会话：${detail.title}`)
       } catch (err) {
         showToast(`载入会话失败: ${err}`)
       }
     },
-    [persistCurrentSession, showToast],
+    [clearPendingDequeueTimer, persistCurrentSession, showToast],
   )
 
   const handleDeleteSession = useCallback(
     async (sid: string) => {
       await api.deleteSession(sid)
       if (sessionIdRef.current === sid) {
+        clearPendingDequeueTimer()
         setSessionId('')
         setMessages([])
+        queuedMessagesRef.current = []
+        setQueuedMessages([])
       }
       await refreshSessionsAndUndo()
     },
-    [refreshSessionsAndUndo],
+    [clearPendingDequeueTimer, refreshSessionsAndUndo],
   )
 
   const handleUndoLastTurn = useCallback(async () => {
@@ -2015,7 +2277,8 @@ export default function App() {
         setDiffOverrides({})
         setDiffOverridesVerified(true)
         setMiddleMode('translation')
-        const { blks } = await refreshProjectAndBlocks()
+        const refreshed = await refreshProjectAndBlocks()
+        const blks = refreshed?.blks || []
         refreshWorkspaces().catch(() => {})
         if (res.compile_result && !res.compile_result.ok) {
           showToast('文件已写回，但 LaTeX 编译存在报错，PDF 未更新（请点击顶部状态胶囊查看错误）')
@@ -2601,6 +2864,8 @@ export default function App() {
                   selectedModel={selectedModel}
                   effort={effort}
                   mode={agentMode}
+                  permissionMode={permissionMode}
+                  pendingPermissions={pendingPermissions}
                   running={agentRunning}
                   messages={messages}
                   queuedMessages={queuedMessages}
@@ -2621,6 +2886,8 @@ export default function App() {
                   onChangeModel={setSelectedModel}
                   onChangeEffort={setEffort}
                   onChangeMode={setAgentMode}
+                  onChangePermissionMode={setPermissionMode}
+                  onReplyPermission={handleReplyPermission}
                   onClearContext={handleClearContext}
                   onNewSession={handleNewSession}
                   onSend={handleSendAgentFromPane}

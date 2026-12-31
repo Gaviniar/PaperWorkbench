@@ -1,4 +1,9 @@
-import type { ActiveTurnState, ChatMessageItem, TurnDiffResponse } from '../types'
+import type {
+  ActiveTurnState,
+  ChatMessageItem,
+  QueuedAgentMessage,
+  TurnDiffResponse,
+} from '../types'
 
 export type ReconciledTurnAction =
   | { kind: 'open_diff'; turnId: string; sourceLabel: string; running: boolean }
@@ -74,4 +79,62 @@ export function reconcileActiveTurnState(
     return { kind: 'clear_stale_pending_diff', running }
   }
   return { kind: 'noop', running }
+}
+
+/**
+ * Guard queued follow-up dispatch against workspace or session switches (P2-7).
+ */
+export function canDispatchQueuedMessage(
+  item: QueuedAgentMessage,
+  currentWorkspaceId: string,
+  currentSessionId: string,
+): boolean {
+  if (item.workspaceId && currentWorkspaceId && item.workspaceId !== currentWorkspaceId) {
+    return false
+  }
+  if (item.sessionId && currentSessionId !== item.sessionId) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Fail-closed native provider reset required BEFORE mutating frontend messages or re-sending
+ * on Edit & Resend / Retry (P2-10).
+ */
+export async function resetBranchBeforeResend(params: {
+  sessionId: string
+  truncatedMessages: ChatMessageItem[]
+  fallbackTitle: string
+  provider: string
+  model: string
+  resetFn: (
+    sessionId: string,
+    payload: {
+      messages: ChatMessageItem[]
+      title: string
+      provider: string
+      model: string
+    },
+  ) => Promise<{ ok: boolean }>
+}): Promise<{ ok: boolean; error?: string }> {
+  if (!params.sessionId) {
+    return { ok: true }
+  }
+  try {
+    const res = await params.resetFn(params.sessionId, {
+      messages: params.truncatedMessages,
+      title:
+        params.truncatedMessages.find((m) => m.role === 'user')?.text?.slice(0, 60) ||
+        params.fallbackTitle.slice(0, 60),
+      provider: params.provider,
+      model: params.model,
+    })
+    if (!res || !res.ok) {
+      return { ok: false, error: '重置原生会话失败，已中止重发以保持对话分支一致。' }
+    }
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, error: `重置原生会话失败，已中止重发：${err}` }
+  }
 }

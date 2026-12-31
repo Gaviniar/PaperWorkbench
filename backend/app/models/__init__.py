@@ -357,6 +357,7 @@ class AgentTurnRequest(BaseModel):
     model: str = ""
     effort: str = "medium"
     mode: Literal["edit", "ask"] = "edit"
+    permission_mode: Literal["workspace-auto", "strict-auto"] = "workspace-auto"
     prompt: str = ""
     context: Optional[SelectionContext] = None
     mark_ids: List[int] = Field(default_factory=list)
@@ -364,6 +365,12 @@ class AgentTurnRequest(BaseModel):
     session_id: Optional[str] = None
     new_session: bool = False
     carry_overrides: Dict[str, str] = Field(default_factory=dict)
+
+
+class PermissionReplyRequest(BaseModel):
+    request_id: str
+    turn_id: str = ""
+    decision: Literal["allow_once", "allow_session", "reject"]
 
 
 class MarkCreateRequest(BaseModel):

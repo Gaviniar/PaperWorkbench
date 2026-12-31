@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS chat_sessions (
     title TEXT NOT NULL DEFAULT '',
     provider TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
+    native_provider TEXT NOT NULL DEFAULT '',
     provider_session_id TEXT NOT NULL DEFAULT '',
     messages_json TEXT NOT NULL DEFAULT '[]',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -103,6 +104,10 @@ CREATE INDEX IF NOT EXISTS idx_marks_turn ON marks(turn_id);
 """
 
 
+class DatabaseClosedError(RuntimeError):
+    """Raised when a retired/closed WorkbenchDB instance is accessed by a stale background task."""
+
+
 def _close_conn_box(box: List[Optional[sqlite3.Connection]]) -> None:
     conn = box[0]
     box[0] = None
@@ -121,11 +126,18 @@ class WorkbenchDB:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._conn_box: List[Optional[sqlite3.Connection]] = [None]
+        self._closed: bool = False
         self._tx_depth: int = 0
         self._finalizer = weakref.finalize(self, _close_conn_box, self._conn_box)
         self._init_schema()
 
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
     def _get_connection_locked(self) -> sqlite3.Connection:
+        if self._closed:
+            raise DatabaseClosedError(f"WorkbenchDB has already been closed: {self.db_path}")
         conn = self._conn_box[0]
         if conn is None:
             conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
@@ -139,8 +151,9 @@ class WorkbenchDB:
         return conn
 
     def close(self) -> None:
-        """Explicitly close the persistent SQLite connection (safe to call multiple times)."""
+        """Explicitly retire and close the persistent SQLite connection (prevents silent re-open)."""
         with self._lock:
+            self._closed = True
             _close_conn_box(self._conn_box)
 
     @contextmanager
@@ -193,6 +206,17 @@ class WorkbenchDB:
             if "provider_session_id" not in sess_cols:
                 conn.execute(
                     "ALTER TABLE chat_sessions ADD COLUMN provider_session_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "native_provider" not in sess_cols:
+                conn.execute(
+                    "ALTER TABLE chat_sessions ADD COLUMN native_provider TEXT NOT NULL DEFAULT ''"
+                )
+                conn.execute(
+                    """
+                    UPDATE chat_sessions
+                    SET native_provider = provider
+                    WHERE provider_session_id != '' AND native_provider = ''
+                    """
                 )
 
     # --- Glossary CRUD ---
@@ -550,6 +574,14 @@ class WorkbenchDB:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def list_stale_running_turns(self) -> List[Dict[str, Any]]:
+        """Return turns left in 'running' status when a workspace was closed or crashed mid-turn."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM agent_turns WHERE status = 'running'"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def list_session_turns(self, session_id: str, limit: int = 8) -> List[Dict[str, Any]]:
         """Return recent turns belonging to session_id in chronological order."""
         if not session_id:
@@ -753,16 +785,18 @@ class WorkbenchDB:
                     (session_id, clean_title, provider, model, json.dumps(messages, ensure_ascii=False)),
                 )
             else:
+                native_prov = provider if provider_session_id else ""
                 conn.execute(
                     """
                     INSERT INTO chat_sessions(
-                        session_id, title, provider, model, provider_session_id, messages_json, updated_at
+                        session_id, title, provider, model, native_provider, provider_session_id, messages_json, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                     ON CONFLICT(session_id) DO UPDATE SET
                         title = CASE WHEN excluded.title != '' THEN excluded.title ELSE chat_sessions.title END,
                         provider = excluded.provider,
                         model = excluded.model,
+                        native_provider = excluded.native_provider,
                         provider_session_id = excluded.provider_session_id,
                         messages_json = excluded.messages_json,
                         updated_at = CURRENT_TIMESTAMP
@@ -772,6 +806,7 @@ class WorkbenchDB:
                         clean_title,
                         provider,
                         model,
+                        native_prov,
                         provider_session_id,
                         json.dumps(messages, ensure_ascii=False),
                     ),
@@ -784,19 +819,50 @@ class WorkbenchDB:
             return self._row_to_session(row)
 
     def get_session_provider_id(self, session_id: str, provider: str) -> str:
-        """Return stored native provider_session_id only if it belongs to the same provider."""
+        """Return stored native provider_session_id strictly when native_provider matches provider."""
         if not session_id or not provider:
             return ""
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT provider, provider_session_id FROM chat_sessions WHERE session_id = ?",
+                "SELECT native_provider, provider_session_id FROM chat_sessions WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
             if not row:
                 return ""
-            if str(row["provider"] or "") != provider:
+            if str(row["native_provider"] or "") != provider:
                 return ""
             return str(row["provider_session_id"] or "")
+
+    def get_session_native_provider(self, session_id: str) -> str:
+        """Return the provider currently owning the native session binding (or empty string)."""
+        if not session_id:
+            return ""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT native_provider, provider_session_id FROM chat_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if not row:
+                return ""
+            if not str(row["provider_session_id"] or "").strip():
+                return ""
+            return str(row["native_provider"] or "")
+
+    def clear_session_native_binding(self, session_id: str) -> None:
+        """Invalidate stored native provider binding without erasing UI chat messages."""
+        if not session_id:
+            return
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE chat_sessions
+                SET native_provider = '',
+                    provider_session_id = '',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE session_id = ?
+                """,
+                (session_id,),
+            )
 
     def update_session_provider_id(
         self,
@@ -807,24 +873,26 @@ class WorkbenchDB:
         provider_session_id: str,
         title: str = "",
     ) -> None:
-        """Persist native provider thread/session id immediately after a turn completes."""
+        """Persist native provider thread/session id and its owning native_provider."""
         if not session_id:
             return
         clean_title = (title or "").strip()[:120] or "短会话记录"
+        native_prov = provider if provider_session_id else ""
         with self.connect() as conn:
             conn.execute(
                 """
                 INSERT INTO chat_sessions(
-                    session_id, title, provider, model, provider_session_id, messages_json, updated_at
+                    session_id, title, provider, model, native_provider, provider_session_id, messages_json, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, '[]', CURRENT_TIMESTAMP)
+                VALUES (?, ?, ?, ?, ?, ?, '[]', CURRENT_TIMESTAMP)
                 ON CONFLICT(session_id) DO UPDATE SET
                     provider = excluded.provider,
                     model = CASE WHEN excluded.model != '' THEN excluded.model ELSE chat_sessions.model END,
+                    native_provider = excluded.native_provider,
                     provider_session_id = excluded.provider_session_id,
                     updated_at = CURRENT_TIMESTAMP
                 """,
-                (session_id, clean_title, provider, model, provider_session_id),
+                (session_id, clean_title, provider, model, native_prov, provider_session_id),
             )
 
     @staticmethod
@@ -836,6 +904,7 @@ class WorkbenchDB:
             "title": d["title"],
             "provider": d["provider"],
             "model": d["model"],
+            "native_provider": d.get("native_provider") or "",
             "provider_session_id": d.get("provider_session_id") or "",
             "message_count": len(msgs),
             "messages": msgs,
@@ -908,6 +977,7 @@ class WorkbenchDB:
                     SET title = ?,
                         provider = ?,
                         model = ?,
+                        native_provider = '',
                         provider_session_id = '',
                         messages_json = ?,
                         updated_at = CURRENT_TIMESTAMP
@@ -920,9 +990,9 @@ class WorkbenchDB:
                 conn.execute(
                     """
                     INSERT INTO chat_sessions(
-                        session_id, title, provider, model, provider_session_id, messages_json, updated_at
+                        session_id, title, provider, model, native_provider, provider_session_id, messages_json, updated_at
                     )
-                    VALUES (?, ?, ?, ?, '', ?, CURRENT_TIMESTAMP)
+                    VALUES (?, ?, ?, ?, '', '', ?, CURRENT_TIMESTAMP)
                     """,
                     (
                         session_id,

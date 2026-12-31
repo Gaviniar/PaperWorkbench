@@ -701,5 +701,13 @@ async def test_r4_6_cancel_truthfulness_pending_protection_single_proposal_and_s
     assert pm.db is not None and pm.db.list_marks(status="all") == []
     # Reanchor aborted immediately after session became stale without persisting stale boxes or touching Project B
     assert result == []
-    refreshed_a = session_a.db.get_mark(mark_a["id"])
-    assert refreshed_a is not None and refreshed_a["pdf_boxes"] == []
+    from app.db import DatabaseClosedError, WorkbenchDB
+
+    with pytest.raises(DatabaseClosedError):
+        session_a.db.get_mark(mark_a["id"])
+    inspect_db = WorkbenchDB(session_a.config.db_path)
+    try:
+        refreshed_a = inspect_db.get_mark(mark_a["id"])
+        assert refreshed_a is not None and refreshed_a["pdf_boxes"] == []
+    finally:
+        inspect_db.close()

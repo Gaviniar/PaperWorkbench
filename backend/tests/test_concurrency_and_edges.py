@@ -177,9 +177,15 @@ async def test_c2_project_switch_during_accept_compile_never_pollutes_project_b(
     assert pm.doc_revision == rev_b_before
     assert pm.db.list_turns() == turns_b_before
     assert proj_b_compiled is False
-    # Project A's turn safely rolled back from 'accepting' to 'pending_review' without writing disk
-    assert db_a.get_turn(tid_a)["status"] == "pending_review"  # type: ignore[index]
+    # Old Project A DB handle remains closed (no silent reopen); reopening Project A heals 'accepting' -> 'pending_review'
+    from app.db import DatabaseClosedError
+
+    with pytest.raises(DatabaseClosedError):
+        db_a.get_turn(tid_a)
     assert (proj_a / "sections/intro.tex").read_text(encoding="utf-8") == orig_intro_a
+    pm.open_project(proj_a)
+    assert pm.db is not None
+    assert pm.db.get_turn(tid_a)["status"] == "pending_review"  # type: ignore[index]
 
 
 # ---------------------------------------------------------------------------

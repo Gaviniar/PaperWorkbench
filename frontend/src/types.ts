@@ -1,5 +1,27 @@
 export type PrecisionLevel = 'exact' | 'block' | 'ambiguous'
 
+export type PermissionMode = 'workspace-auto' | 'strict-auto'
+export type PermissionDecision = 'allow_once' | 'allow_session' | 'reject'
+
+export interface PendingPermissionRequest {
+  request_id: string
+  turn_id: string
+  workspace_id?: string
+  provider: string
+  tool_name: string
+  kind: string
+  detail: string
+  file?: string
+  cwd?: string
+  command?: string
+  args?: string[]
+  target_paths?: string[]
+  reason?: string
+  expires_at?: number
+  sensitive_redacted?: boolean
+  options?: PermissionDecision[]
+}
+
 export const MASK_SENTINEL = '__PW_KEY_MASKED__'
 
 export interface CompileDiagnostic {
@@ -538,6 +560,7 @@ export interface ActiveTurnState {
   } | null
   has_running: boolean
   running_turn_id: string
+  pending_permissions?: PendingPermissionRequest[]
 }
 
 export interface ToolchainBinaryStatus {
@@ -632,6 +655,12 @@ export interface ChatMessageItem {
 
 export interface QueuedAgentMessage {
   id: string
+  workspaceId: string
+  sessionId: string
+  provider: string
+  model: string
+  effort: string
+  permissionMode: PermissionMode
   prompt: string
   mode: 'edit' | 'ask'
   contextChip: SelectionContext | null

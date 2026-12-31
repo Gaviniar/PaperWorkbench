@@ -14,7 +14,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from app.config import (
     DEFAULT_DEMO_DIR,
@@ -71,6 +71,10 @@ def _scan_dir_signatures(root_dir: Path, extensions: Set[str]) -> FileSigTuple:
     return tuple(out)
 
 
+class WorkspaceSwitchedError(RuntimeError):
+    """Raised when an in-flight async operation outlives the active WorkspaceSession."""
+
+
 @dataclass(frozen=True)
 class WorkspaceSession:
     """Immutable per-open workspace snapshot bound across async awaits to prevent cross-project bleed."""
@@ -80,6 +84,8 @@ class WorkspaceSession:
     config: ProjectConfig
     db: WorkbenchDB
     write_lock: asyncio.Lock
+    synctex: Optional[SynctexIndex] = None
+    translator: Optional[IncrementalTranslator] = None
 
 
 def atomic_write_text(target_path: Path, content: str) -> None:
@@ -133,11 +139,11 @@ class ProjectManager:
         self.last_compile: Optional[CompileResult] = None
         self._last_compile_files: Optional[Set[str]] = None
         self._last_internal_write_ts: float = 0.0
-        self._source_files_cache: Optional[Tuple[FileSigTuple, List[str]]] = None
-        self._tex_candidates_cache: Optional[Tuple[FileSigTuple, List[Dict[str, Any]]]] = None
-        self._parse_cache_sig: Optional[Tuple[str, FileSigTuple]] = None
-        self._bib_cache: Optional[Tuple[FileSigTuple, List[Dict[str, Any]]]] = None
-        self._figures_cache: Optional[Tuple[Tuple[str, FileSigTuple], List[Dict[str, Any]]]] = None
+        self._source_files_cache: Optional[Tuple[str, FileSigTuple, List[str]]] = None
+        self._tex_candidates_cache: Optional[Tuple[str, FileSigTuple, List[Dict[str, Any]]]] = None
+        self._parse_cache_sig: Optional[Tuple[str, str, FileSigTuple]] = None
+        self._bib_cache: Optional[Tuple[str, FileSigTuple, List[Dict[str, Any]]]] = None
+        self._figures_cache: Optional[Tuple[Tuple[str, str, FileSigTuple], List[Dict[str, Any]]]] = None
 
     def invalidate_file_caches(self) -> None:
         self._source_files_cache = None
@@ -220,15 +226,17 @@ class ProjectManager:
         try:
             candidate.db = WorkbenchDB(cfg.db_path)
             candidate._heal_interrupted_project_state(cfg, candidate.db)
+            candidate.synctex = SynctexIndex(cfg.root_dir)
+            candidate.translator = IncrementalTranslator(candidate.db, cfg.translation, candidate.settings_store)
             candidate.session = WorkspaceSession(
                 workspace_id=uuid.uuid4().hex,
                 epoch=candidate.project_epoch,
                 config=cfg,
                 db=candidate.db,
                 write_lock=candidate.get_write_lock(cfg.root_dir),
+                synctex=candidate.synctex,
+                translator=candidate.translator,
             )
-            candidate.synctex = SynctexIndex(cfg.root_dir)
-            candidate.translator = IncrementalTranslator(candidate.db, cfg.translation, candidate.settings_store)
             candidate.pdf_version = 1 if cfg.pdf_path.exists() else 0
             candidate.doc_revision += 1
             candidate.active_selection = None
@@ -256,7 +264,7 @@ class ProjectManager:
         2) Recover any remaining intermediate accepting/verifying/rejecting turns;
         3) Remove orphaned cand_* candidate directories.
         """
-        from app.services.staging import cleanup_stale_candidates, validate_staging_dir
+        from app.services.staging import cleanup_stale_candidates, safe_discard_staging, validate_staging_dir
 
         cleanup_stale_candidates(cfg.staging_root)
 
@@ -277,6 +285,14 @@ class ProjectManager:
                 db.update_turn(tid, status="expired")
                 db.transition_turn_marks(tid, "open")
 
+        # Step 3: Heal any stale 'running' turns orphaned by an earlier crash or forced project switch
+        for row in db.list_stale_running_turns():
+            tid = row["turn_id"]
+            if row.get("staging_dir"):
+                safe_discard_staging(cfg.staging_root, tid, row.get("staging_dir"))
+            db.update_turn(tid, status="cancelled", build_status="cancelled")
+            db.transition_turn_marks(tid, "open")
+
     def ensure_open(self) -> ProjectConfig:
         if self.config is None:
             self.open_project(DEFAULT_DEMO_DIR)
@@ -287,50 +303,81 @@ class ProjectManager:
         return _scan_dir_signatures(root_dir, TEXT_EXTENSIONS)
 
     def refresh_structure(self) -> None:
-        cfg = self.ensure_open()
-        sig = (cfg.main_tex, self._compute_text_signature(cfg.root_dir))
+        session = self.current_session()
+        cfg = session.config
+        sig = (session.workspace_id, cfg.main_tex, self._compute_text_signature(cfg.root_dir))
         if self._parse_cache_sig == sig:
             return
         self.blocks, self.macros = parse_project(cfg.root_dir, cfg.main_tex)
         self._parse_cache_sig = sig
 
-    async def refresh_structure_async(self) -> None:
-        """Refresh parsed LaTeX structure off the FastAPI event loop when managed files changed."""
-        session = self.current_session()
-        cfg = session.config
-        sig = (cfg.main_tex, await asyncio.to_thread(self._compute_text_signature, cfg.root_dir))
-        if not self.is_session_current(session) or self._parse_cache_sig == sig:
-            return
+    async def refresh_structure_async(
+        self,
+        session: Optional[WorkspaceSession] = None,
+    ) -> Tuple[List[ParsedBlock], Dict[str, str], FileSigTuple]:
+        """Refresh parsed LaTeX structure off the FastAPI event loop, bound strictly to one session."""
+        sess = session or self.current_session()
+        if not self.is_session_current(sess):
+            raise WorkspaceSwitchedError("Workspace switched before structure refresh.")
+        cfg = sess.config
+        text_sig = await asyncio.to_thread(self._compute_text_signature, cfg.root_dir)
+        if not self.is_session_current(sess):
+            raise WorkspaceSwitchedError("Workspace switched during file signature scan.")
+        sig = (sess.workspace_id, cfg.main_tex, text_sig)
+        if self._parse_cache_sig == sig:
+            return list(self.blocks), dict(self.macros), text_sig
         blocks, macros = await asyncio.to_thread(parse_project, cfg.root_dir, cfg.main_tex)
-        if not self.is_session_current(session):
-            return
+        if not self.is_session_current(sess):
+            raise WorkspaceSwitchedError("Workspace switched during LaTeX parse.")
         self.blocks = blocks
         self.macros = macros
         self._parse_cache_sig = sig
+        return list(blocks), dict(macros), text_sig
 
-    def list_source_files(self, _text_sig: Optional[FileSigTuple] = None) -> List[str]:
-        cfg = self.ensure_open()
+    def list_source_files(
+        self,
+        _text_sig: Optional[FileSigTuple] = None,
+        session: Optional[WorkspaceSession] = None,
+    ) -> List[str]:
+        sess = session or self.current_session()
+        cfg = sess.config
         sig = _text_sig if _text_sig is not None else self._compute_text_signature(cfg.root_dir)
-        if self._source_files_cache is not None and self._source_files_cache[0] == sig:
-            return list(self._source_files_cache[1])
+        if (
+            self._source_files_cache is not None
+            and self._source_files_cache[0] == sess.workspace_id
+            and self._source_files_cache[1] == sig
+        ):
+            return list(self._source_files_cache[2])
         files = [rel for rel, _, _ in sig]
-        self._source_files_cache = (sig, files)
+        if self.is_session_current(sess):
+            self._source_files_cache = (sess.workspace_id, sig, files)
         return list(files)
 
-    def list_bib_entries(self, _text_sig: Optional[FileSigTuple] = None) -> List[Dict[str, Any]]:
-        cfg = self.ensure_open()
+    def list_bib_entries(
+        self,
+        _text_sig: Optional[FileSigTuple] = None,
+        session: Optional[WorkspaceSession] = None,
+    ) -> List[Dict[str, Any]]:
+        sess = session or self.current_session()
+        cfg = sess.config
         text_sig = _text_sig if _text_sig is not None else self._compute_text_signature(cfg.root_dir)
         bib_sig = tuple(item for item in text_sig if item[0].lower().endswith(".bib"))
-        if self._bib_cache is not None and self._bib_cache[0] == bib_sig:
-            return [dict(item) for item in self._bib_cache[1]]
+        if (
+            self._bib_cache is not None
+            and self._bib_cache[0] == sess.workspace_id
+            and self._bib_cache[1] == bib_sig
+        ):
+            return [dict(item) for item in self._bib_cache[2]]
         entries = parse_project_bib_entries(cfg.root_dir)
-        self._bib_cache = (bib_sig, entries)
+        if self.is_session_current(sess):
+            self._bib_cache = (sess.workspace_id, bib_sig, entries)
         return [dict(item) for item in entries]
 
-    def list_figure_assets(self) -> List[Dict[str, Any]]:
-        cfg = self.ensure_open()
+    def list_figure_assets(self, session: Optional[WorkspaceSession] = None) -> List[Dict[str, Any]]:
+        sess = session or self.current_session()
+        cfg = sess.config
         fig_sig = _scan_dir_signatures(cfg.root_dir, FIGURE_EXTENSIONS)
-        cache_key = (cfg.main_tex, fig_sig)
+        cache_key = (sess.workspace_id, cfg.main_tex, fig_sig)
         if self._figures_cache is not None and self._figures_cache[0] == cache_key:
             return [dict(item) for item in self._figures_cache[1]]
         main_stem = Path(cfg.main_tex).stem
@@ -350,7 +397,8 @@ class ProjectManager:
                     "url": f"/api/files/asset?file={rel}",
                 }
             )
-        self._figures_cache = (cache_key, figures)
+        if self.is_session_current(sess):
+            self._figures_cache = (cache_key, figures)
         return [dict(item) for item in figures]
 
     def safe_resolve_file(self, rel_file: str) -> Path:
@@ -390,8 +438,8 @@ class ProjectManager:
     def clear_selection(self) -> None:
         self.active_selection = None
 
-    def read_summary(self) -> str:
-        cfg = self.ensure_open()
+    def read_summary(self, session: Optional[WorkspaceSession] = None) -> str:
+        cfg = session.config if session is not None else self.ensure_open()
         if cfg.summary_path.exists():
             return cfg.summary_path.read_text(encoding="utf-8")
         return ""
@@ -402,13 +450,22 @@ class ProjectManager:
             self.read_summary()
         atomic_write_text(cfg.summary_path, content)
 
-    def list_tex_candidates(self, _text_sig: Optional[FileSigTuple] = None) -> List[Dict[str, Any]]:
+    def list_tex_candidates(
+        self,
+        _text_sig: Optional[FileSigTuple] = None,
+        session: Optional[WorkspaceSession] = None,
+    ) -> List[Dict[str, Any]]:
         """List all .tex files in project, ranking ones containing \\documentclass first."""
-        cfg = self.ensure_open()
+        sess = session or self.current_session()
+        cfg = sess.config
         text_sig = _text_sig if _text_sig is not None else self._compute_text_signature(cfg.root_dir)
         tex_sig = tuple(item for item in text_sig if item[0].lower().endswith(".tex"))
-        if self._tex_candidates_cache is not None and self._tex_candidates_cache[0] == tex_sig:
-            return [dict(item) for item in self._tex_candidates_cache[1]]
+        if (
+            self._tex_candidates_cache is not None
+            and self._tex_candidates_cache[0] == sess.workspace_id
+            and self._tex_candidates_cache[1] == tex_sig
+        ):
+            return [dict(item) for item in self._tex_candidates_cache[2]]
         items: List[Dict[str, Any]] = []
         for rel, _, _ in tex_sig:
             p = cfg.root_dir / rel
@@ -420,7 +477,8 @@ class ProjectManager:
                 pass
             items.append({"file": rel, "has_documentclass": has_docclass})
         items.sort(key=lambda x: (not x["has_documentclass"], x["file"]))
-        self._tex_candidates_cache = (tex_sig, items)
+        if self.is_session_current(sess):
+            self._tex_candidates_cache = (sess.workspace_id, tex_sig, items)
         return [dict(item) for item in items]
 
     def update_project_settings(
@@ -593,15 +651,22 @@ class ProjectManager:
         except Exception:
             return False
 
-    def get_root_pdf_path(self) -> Path:
-        cfg = self.ensure_open()
+    def get_root_pdf_path(self, session: Optional[WorkspaceSession] = None) -> Path:
+        cfg = session.config if session is not None else self.ensure_open()
         root_pdf = cfg.root_dir / f"{Path(cfg.main_tex).stem}.pdf"
         return root_pdf if root_pdf.exists() else cfg.pdf_path
 
-    def get_block_views(self) -> List[DocumentBlockView]:
-        self.ensure_open()
-        assert self.translator is not None
-        return self.translator.build_block_views(self.blocks, synctex=self.synctex)
+    def get_block_views(
+        self,
+        session: Optional[WorkspaceSession] = None,
+        blocks: Optional[Sequence[ParsedBlock]] = None,
+    ) -> List[DocumentBlockView]:
+        sess = session or self.current_session()
+        translator = sess.translator or self.translator
+        synctex = sess.synctex or self.synctex
+        assert translator is not None
+        block_list = list(blocks) if blocks is not None else list(self.blocks)
+        return translator.build_block_views(block_list, synctex=synctex)
 
     def find_blocks_matching_term(self, source_term: str) -> List[str]:
         self.ensure_open()
@@ -612,13 +677,23 @@ class ProjectManager:
             if blk.translatable and match_glossary_terms(blk.skeleton_text, dummy_gloss)
         ]
 
-    def get_info(self, _text_sig: Optional[FileSigTuple] = None) -> ProjectInfoResponse:
-        cfg = self.ensure_open()
-        assert self.db is not None and self.translator is not None
+    def get_info(
+        self,
+        _text_sig: Optional[FileSigTuple] = None,
+        session: Optional[WorkspaceSession] = None,
+        macros: Optional[Dict[str, str]] = None,
+    ) -> ProjectInfoResponse:
+        sess = session or self.current_session()
+        if not self.is_session_current(sess):
+            raise WorkspaceSwitchedError("Workspace switched before get_info completed.")
+        cfg = sess.config
+        db = sess.db
+        translator = sess.translator or self.translator
+        assert translator is not None
         gs = self.settings_store.settings
         text_sig = _text_sig if _text_sig is not None else self._compute_text_signature(cfg.root_dir)
         return ProjectInfoResponse(
-            workspace_id=self.current_session().workspace_id,
+            workspace_id=sess.workspace_id,
             recovery_reports=[p.name for p in (cfg.workbench_dir / "recovery").glob("*.json")],
             root_dir=str(cfg.root_dir),
             main_tex=cfg.main_tex,
@@ -626,14 +701,14 @@ class ProjectManager:
             shell_escape=cfg.shell_escape,
             trusted_workspace=self.is_workspace_trusted(cfg.root_dir),
             page_limit=cfg.page_limit,
-            files=self.list_source_files(_text_sig=text_sig),
-            tex_candidates=self.list_tex_candidates(_text_sig=text_sig),
+            files=self.list_source_files(_text_sig=text_sig, session=sess),
+            tex_candidates=self.list_tex_candidates(_text_sig=text_sig, session=sess),
             pdf_ready=cfg.pdf_path.exists(),
             pdf_version=self.pdf_version,
-            root_pdf_path=str(self.get_root_pdf_path()),
+            root_pdf_path=str(self.get_root_pdf_path(session=sess)),
             doc_revision=self.doc_revision,
-            macros=self.macros,
-            translation_configured=self.translator.is_configured(),
+            macros=dict(macros) if macros is not None else dict(self.macros),
+            translation_configured=translator.is_configured(),
             translation_model=gs.translation.model,
             binaries={
                 "latexmk": gs.latex.latexmk_bin,
@@ -642,5 +717,5 @@ class ProjectManager:
                 "agy": gs.providers.agy_bin,
                 "agy_app_data_dir": gs.providers.agy_app_data_dir,
             },
-            stats=self.db.translation_stats(),
+            stats=db.translation_stats(),
         )

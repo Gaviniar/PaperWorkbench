@@ -1,0 +1,972 @@
+"""Unified permission policy, credential redaction, session approval cache, and wait-budget accounting.
+
+Centralizes permission evaluation and interactive approval lifecycle shared across ACP (`agy acp`)
+and Codex (`codex app-server`) adapters so both providers enforce identical workspace/staging
+boundaries, never silently escalate single-use approvals to permanent grants, never truncate
+approval payloads, and accurately exclude overlapping user-wait durations from turn execution budgets.
+"""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+import shlex
+import time
+import uuid
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Sequence, Tuple
+
+from app.services.process_utils import (
+    STALE_STAGING_PATH_REASON,
+    is_allowed_skill_read_path,
+    is_allowed_workbench_read_path,
+    is_path_touching_unisolated_orig_root,
+    is_stale_staging_path,
+    normalize_agent_path,
+)
+
+PermissionCapability = Literal["read", "edit", "execute", "network", "other"]
+PermissionDisposition = Literal["allow", "ask", "hard_deny"]
+PermissionDecision = Literal["allow_once", "allow_session", "reject"]
+EventCallback = Callable[[str, Dict[str, Any]], Awaitable[None]]
+
+# ---------------------------------------------------------------------------
+# Credential Redaction & Secret File Detection
+# ---------------------------------------------------------------------------
+
+_SECRET_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}"), r"\1[REDACTED]"),
+    (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{16,})"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "[REDACTED_TOKEN]"),
+    (
+        re.compile(
+            r"(?i)((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret|password|passwd|private[_-]?key)\s*[:=]\s*[\"']?)([^\s\"'&;]{6,})"
+        ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+        "[REDACTED_PRIVATE_KEY]",
+    ),
+)
+
+_SENSITIVE_FILE_NAME_TOKENS = (
+    "auth.json",
+    "oauth_creds",
+    "credentials",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "netrc",
+    "npmrc",
+    "pypirc",
+    "passwd",
+)
+_SENSITIVE_FILE_SUFFIXES = (".key", ".pem", ".p12", ".pfx", ".jks", ".kdbx")
+_MANUSCRIPT_EXTENSIONS = {".tex", ".bib", ".sty", ".cls", ".bst", ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".eps"}
+
+
+def redact_sensitive_text(text: str) -> Tuple[str, bool]:
+    """Mask API keys, bearer tokens, passwords, and private keys before logging or showing in UI."""
+    if not text:
+        return "", False
+    redacted = text
+    changed = False
+    for pattern, repl in _SECRET_PATTERNS:
+        next_val, count = pattern.subn(repl, redacted)
+        if count > 0:
+            redacted = next_val
+            changed = True
+    return redacted, changed
+
+
+def is_sensitive_secret_path(raw_path: str, home_dir: Optional[Path] = None) -> bool:
+    """Return True for credential/key/auth files that must never be silently approved."""
+    cleaned = normalize_agent_path(raw_path)
+    if not cleaned:
+        return False
+    p = Path(cleaned)
+    fname = p.name.lower()
+    suffix = p.suffix.lower()
+    if fname == ".env" or fname.startswith(".env.") or suffix in _SENSITIVE_FILE_SUFFIXES:
+        return True
+    if suffix not in _MANUSCRIPT_EXTENSIONS:
+        if any(tok in fname for tok in _SENSITIVE_FILE_NAME_TOKENS):
+            return True
+        if "secret" in fname and suffix in ("", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".env", ".txt"):
+            return True
+    # Any non-skill file inside ~/.codex, ~/.gemini, ~/.agents containing auth/token/db
+    home = (home_dir or Path.home()).resolve()
+    try:
+        resolved = p.resolve() if p.is_absolute() else None
+    except OSError:
+        resolved = None
+    if resolved is not None:
+        for dotdir in (".codex", ".gemini", ".agents", ".ssh", ".aws", ".gnupg"):
+            root = (home / dotdir).resolve()
+            if resolved == root or root in resolved.parents:
+                if dotdir in (".ssh", ".aws", ".gnupg"):
+                    return True
+                if not is_allowed_skill_read_path(str(resolved), home_dir=home):
+                    if (
+                        suffix in (".db", ".sqlite", ".sqlite3", ".ldb", ".json")
+                        or any(t in fname for t in ("auth", "token", "cred", "cookie", "oauth", "session"))
+                    ):
+                        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Path & Safe Read-Only Command Verification
+# ---------------------------------------------------------------------------
+
+_PARENT_ESCAPE_RE = re.compile(r"(?:^|[\\/])\.\.(?:[\\/]|$)")
+_SAFE_READONLY_CMDS = {"ls", "dir", "cat", "type", "head", "tail", "wc", "rg", "grep", "find", "pwd"}
+_DANGEROUS_CMD_TOKENS = (
+    "curl",
+    "wget",
+    "invoke-webrequest",
+    "irm ",
+    "iwr ",
+    "ssh",
+    "scp",
+    "git ",
+    "rm ",
+    "del ",
+    "rmdir",
+    "sudo",
+    "chmod",
+    "chown",
+    "powershell",
+    "pwsh",
+    "cmd.exe",
+    "bash",
+    "sh ",
+    "python",
+    "node",
+    "perl",
+    "latexmk",
+    "pdflatex",
+    "xelatex",
+    "lualatex",
+    "sed ",
+    "awk ",
+    "tee ",
+    "mv ",
+    "cp ",
+)
+
+
+def is_path_inside_cwd(raw_path: str, cwd: Path) -> bool:
+    """Verify raw_path stays strictly inside cwd after normalizing URI & leading-slash Windows paths."""
+    cleaned = normalize_agent_path(raw_path)
+    if not cleaned:
+        return True
+    cwd_res = cwd.resolve()
+    try:
+        p = Path(cleaned)
+        resolved = p.resolve() if p.is_absolute() else (cwd_res / p).resolve()
+    except OSError:
+        return False
+    return resolved == cwd_res or cwd_res in resolved.parents
+
+
+def canonicalize_target_paths(raw_paths: Sequence[str], cwd: Path) -> Tuple[str, ...]:
+    """Canonicalize and deduplicate all candidate paths without truncation."""
+    cwd_res = cwd.resolve()
+    seen: Dict[str, None] = {}
+    for raw in raw_paths:
+        cleaned = normalize_agent_path(raw)
+        if not cleaned:
+            continue
+        try:
+            p = Path(cleaned)
+            resolved = p.resolve() if p.is_absolute() else (cwd_res / p).resolve()
+            norm = resolved.as_posix()
+        except OSError:
+            norm = cleaned.replace("\\", "/")
+        seen[norm] = None
+    return tuple(sorted(seen.keys()))
+
+
+def parse_command_tokens(raw_cmd: Any) -> Tuple[str, Tuple[str, ...]]:
+    """Return (full_command_string, parsed_argv_tuple) without truncation."""
+    if isinstance(raw_cmd, (list, tuple)):
+        tokens = tuple(str(x) for x in raw_cmd if str(x).strip())
+        return " ".join(tokens), tokens
+    cmd_str = str(raw_cmd or "").strip()
+    if not cmd_str:
+        return "", ()
+    try:
+        tokens = tuple(shlex.split(cmd_str, posix=False))
+    except ValueError:
+        tokens = ()
+    return cmd_str, tokens
+
+
+def verify_safe_readonly_command(
+    raw_cmd: Any,
+    *,
+    cwd: Path,
+    orig_root_dir: Optional[Path] = None,
+    home_dir: Optional[Path] = None,
+) -> Tuple[bool, str]:
+    """Verify a shell command is strictly a safe, non-chaining read-only command within allowed roots."""
+    cmd_str, cmd_tokens = parse_command_tokens(raw_cmd)
+    if not cmd_str:
+        return False, "blocked_empty_command"
+    if not cmd_tokens:
+        return False, "blocked_unparseable_command"
+    cmd_lower = cmd_str.lower()
+    if any(op in cmd_str for op in ("&&", "||", ";", "|", "`", "$(", ">", "<", "\n", "\r")):
+        return False, "blocked_shell_metacharacters"
+    if _PARENT_ESCAPE_RE.search(cmd_str):
+        return False, "blocked_parent_traversal_command"
+    if any(tok in cmd_lower for tok in _DANGEROUS_CMD_TOKENS):
+        return False, "blocked_external_or_dangerous_command"
+    base_cmd = Path(cmd_tokens[0].strip("\"'")).name.lower()
+    if base_cmd not in _SAFE_READONLY_CMDS:
+        return False, f"blocked_disallowed_command:{base_cmd}"
+    for arg in cmd_tokens[1:]:
+        clean_arg = arg.strip("\"'")
+        if not clean_arg or clean_arg.startswith("-"):
+            continue
+        if is_stale_staging_path(clean_arg, cwd, orig_root_dir):
+            return False, STALE_STAGING_PATH_REASON
+        if is_sensitive_secret_path(clean_arg, home_dir=home_dir):
+            return False, f"blocked_sensitive_path:{clean_arg}"
+        allowed = (
+            is_path_inside_cwd(clean_arg, cwd)
+            or is_allowed_skill_read_path(clean_arg, home_dir=home_dir)
+            or is_allowed_workbench_read_path(clean_arg, orig_root_dir)
+        )
+        if not allowed:
+            return False, f"blocked_command_escaping_arg:{clean_arg}"
+    return True, "approved_safe_readonly_cmd_in_staging"
+
+
+# ---------------------------------------------------------------------------
+# ACP Option Inspection (Strict Anti-Escalation — P1-1)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class AcpPermissionOptionInfo:
+    allow_once_id: Optional[str]
+    allow_always_id: Optional[str]
+    reject_id: Optional[str]
+    supported_decisions: Tuple[PermissionDecision, ...]
+    only_permanent_allow: bool
+
+
+def inspect_acp_permission_options(options: Sequence[Dict[str, Any]]) -> AcpPermissionOptionInfo:
+    """Strictly separate scoped single-use allow options from permanent allow_always grants.
+
+    - If a scoped non-permanent allow option (`allow_once` or non-always `allow`) exists,
+      the workbench can safely offer `allow_once`, workbench-managed `allow_session`, and `reject`
+      (both `allow_once` and `allow_session` reply using `allow_once_id` — NEVER `allow_always`).
+    - If ONLY `allow_always` exists (no `allow_once`), `only_permanent_allow` is True and
+      `supported_decisions` contains ONLY `("reject",)` to prevent silent escalation.
+    """
+    allow_once_id: Optional[str] = None
+    scoped_allow_id: Optional[str] = None
+    allow_always_id: Optional[str] = None
+    reject_once_id: Optional[str] = None
+    reject_any_id: Optional[str] = None
+
+    for opt in options or ():
+        if not isinstance(opt, dict):
+            continue
+        oid = opt.get("optionId")
+        if not isinstance(oid, str) or not oid.strip():
+            continue
+        kind = str(opt.get("kind") or "").strip().lower()
+        if kind == "allow_once" or ("allow" in kind and "once" in kind):
+            if allow_once_id is None:
+                allow_once_id = oid
+        elif "allow" in kind and "always" not in kind:
+            if scoped_allow_id is None:
+                scoped_allow_id = oid
+        elif "allow" in kind and "always" in kind:
+            if allow_always_id is None:
+                allow_always_id = oid
+        elif kind == "reject_once" or ("reject" in kind and "once" in kind):
+            if reject_once_id is None:
+                reject_once_id = oid
+        elif "reject" in kind or "deny" in kind:
+            if reject_any_id is None:
+                reject_any_id = oid
+
+    effective_allow_once = allow_once_id or scoped_allow_id
+    effective_reject = reject_once_id or reject_any_id
+    only_permanent = effective_allow_once is None and allow_always_id is not None
+
+    if effective_allow_once is not None:
+        supported: Tuple[PermissionDecision, ...] = ("allow_once", "allow_session", "reject")
+    else:
+        supported = ("reject",)
+
+    return AcpPermissionOptionInfo(
+        allow_once_id=effective_allow_once,
+        allow_always_id=allow_always_id,
+        reject_id=effective_reject,
+        supported_decisions=supported,
+        only_permanent_allow=only_permanent,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Normalized Permission Request, Policy Evaluation & Exact Session Cache Key
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class NormalizedPermissionRequest:
+    workspace_id: str
+    session_id: str
+    turn_id: str
+    provider: str
+    permission_mode: str
+    read_only: bool
+    capability: PermissionCapability
+    tool_name: str
+    cwd: Path
+    raw_paths: Tuple[str, ...] = ()
+    target_paths: Tuple[str, ...] = ()
+    command: str = ""
+    command_argv: Tuple[str, ...] = ()
+    raw_params_fingerprint: str = ""
+    pathless_safe_search: bool = False
+    has_unsafe_pathless_input: bool = False
+    supported_decisions: Tuple[PermissionDecision, ...] = ("allow_once", "allow_session", "reject")
+    only_permanent_allow: bool = False
+    display_detail: str = ""
+    display_file: str = ""
+
+
+@dataclass(frozen=True)
+class PermissionEvaluation:
+    disposition: PermissionDisposition
+    reason: str
+    code: str
+
+
+def fingerprint_raw_params(raw_params: Any) -> str:
+    """Stable SHA-256 fingerprint over complete un-truncated raw request parameters."""
+    try:
+        serialized = json.dumps(raw_params, sort_keys=True, ensure_ascii=False, default=str)
+    except Exception:
+        serialized = repr(raw_params)
+    return hashlib.sha256(serialized.encode("utf-8", errors="replace")).hexdigest()
+
+
+def evaluate_permission(
+    req: NormalizedPermissionRequest,
+    *,
+    orig_root_dir: Optional[Path] = None,
+    home_dir: Optional[Path] = None,
+) -> PermissionEvaluation:
+    """Unified policy engine shared across ACP and Codex adapters.
+
+    Invariants:
+    1. Historical `staging/<other_turn>/...` paths are ALWAYS `hard_deny` with self-correction hint.
+    2. Credential/secret files (`auth.json`, `.env`, private keys) are ALWAYS `hard_deny`.
+    3. `read_only=True` (Ask / `/check` running on real project root) hard-denies ALL mutations,
+       ALL non-safe-readonly commands, ALL network/unknown ops — NEVER enters interactive approval!
+    4. `read_only=False` (Edit in `staging_dir`) hard-denies ALL non-readonly ops touching
+       unisolated `orig_root_dir` outside `staging_dir` — NEVER overridable via user prompt!
+    5. When ACP only provides permanent `allow_always` without scoped `allow_once`, NEVER escalates.
+    """
+    cwd = req.cwd.resolve()
+    paths_to_check = req.raw_paths
+
+    def _allowed_readonly_path(raw_p: str) -> bool:
+        return (
+            is_path_inside_cwd(raw_p, cwd)
+            or is_allowed_skill_read_path(raw_p, home_dir=home_dir)
+            or is_allowed_workbench_read_path(raw_p, orig_root_dir)
+        )
+
+    def _maybe_ask(reason: str, code: str) -> PermissionEvaluation:
+        if req.only_permanent_allow or ("allow_once" not in req.supported_decisions):
+            return PermissionEvaluation(
+                disposition="hard_deny",
+                reason="blocked: provider only offers permanent allow_always without scoped allow_once",
+                code="permanent_only_denied",
+            )
+        if req.permission_mode == "workspace-auto":
+            return PermissionEvaluation(disposition="ask", reason=reason, code=code)
+        return PermissionEvaluation(disposition="hard_deny", reason=reason, code=code)
+
+    # 1. Stale historical staging paths (from an earlier turn) -> immediate self-correction hard_deny
+    for raw_p in paths_to_check:
+        if is_stale_staging_path(raw_p, cwd, orig_root_dir):
+            return PermissionEvaluation(
+                disposition="hard_deny",
+                reason=STALE_STAGING_PATH_REASON,
+                code="stale_staging_path",
+            )
+
+    # 2. Sensitive credential/key files -> hard_deny (never silently auto-allow or escalate)
+    for raw_p in paths_to_check:
+        if is_sensitive_secret_path(raw_p, home_dir=home_dir):
+            return PermissionEvaluation(
+                disposition="hard_deny",
+                reason=f"blocked sensitive credential path: {normalize_agent_path(raw_p)}",
+                code="sensitive_secret_path",
+            )
+
+    # 3. Read-only mode (Ask / /check on real root_dir): strict real-source immutability (P1-3)
+    if req.read_only:
+        if req.capability == "read":
+            if paths_to_check:
+                outside = [p for p in paths_to_check if not _allowed_readonly_path(p)]
+                if not outside:
+                    if req.only_permanent_allow or ("allow_once" not in req.supported_decisions):
+                        return PermissionEvaluation(
+                            disposition="hard_deny",
+                            reason="declined permanent allow_always permission",
+                            code="permanent_only_denied",
+                        )
+                    return PermissionEvaluation(
+                        disposition="allow",
+                        reason="allow_once readonly within workspace/skills",
+                        code="allowed_readonly",
+                    )
+                return _maybe_ask(
+                    f"blocked read-only path outside workspace: {outside[0]}",
+                    "external_read",
+                )
+            if req.pathless_safe_search and not req.has_unsafe_pathless_input:
+                if req.only_permanent_allow or ("allow_once" not in req.supported_decisions):
+                    return PermissionEvaluation(
+                        disposition="hard_deny",
+                        reason="declined permanent allow_always permission",
+                        code="permanent_only_denied",
+                    )
+                return PermissionEvaluation(
+                    disposition="allow",
+                    reason="allow_once readonly pathless search",
+                    code="allowed_readonly_search",
+                )
+            return PermissionEvaluation(
+                disposition="hard_deny",
+                reason=f"read-only mode rejects pathless/unverified operation ({req.tool_name})",
+                code="blocked_read_only",
+            )
+
+        if req.capability == "execute":
+            # ONLY strictly verified safe read-only commands inside allowed roots are permitted in Ask / /check;
+            # ALL other shell commands are HARD-DENIED (never prompt to run arbitrary shell in real root_dir!)
+            if req.command:
+                ok_cmd, cmd_reason = verify_safe_readonly_command(
+                    req.command_argv if req.command_argv else req.command,
+                    cwd=cwd,
+                    orig_root_dir=orig_root_dir,
+                    home_dir=home_dir,
+                )
+                if ok_cmd and all(_allowed_readonly_path(p) for p in paths_to_check):
+                    if req.only_permanent_allow or ("allow_once" not in req.supported_decisions):
+                        return PermissionEvaluation(
+                            disposition="hard_deny",
+                            reason="declined permanent allow_always permission",
+                            code="permanent_only_denied",
+                        )
+                    return PermissionEvaluation(disposition="allow", reason=cmd_reason, code="allowed_readonly_cmd")
+                return PermissionEvaluation(
+                    disposition="hard_deny",
+                    reason=f"read-only mode rejects execution permission ({cmd_reason})",
+                    code="blocked_read_only_exec",
+                )
+            return PermissionEvaluation(
+                disposition="hard_deny",
+                reason="read-only mode rejects execution permission",
+                code="blocked_read_only_exec",
+            )
+
+        # edit / network / other are ALWAYS hard-denied in read-only mode
+        return PermissionEvaluation(
+            disposition="hard_deny",
+            reason="read-only mode rejects modification/execution permission",
+            code="blocked_read_only",
+        )
+
+    # 4. Edit mode (running in isolated staging_dir)
+    # 4a. Hard redline: ANY non-readonly operation touching unisolated orig_root_dir outside staging_dir
+    if req.capability != "read":
+        for raw_p in paths_to_check:
+            if is_path_touching_unisolated_orig_root(raw_p, cwd, orig_root_dir):
+                return PermissionEvaluation(
+                    disposition="hard_deny",
+                    reason=f"hard_redline_orig_root:{raw_p}",
+                    code="hard_redline_orig_root",
+                )
+        # Also inspect command arguments for touching unisolated orig_root_dir
+        if req.capability == "execute" and req.command_argv:
+            for tok in req.command_argv[1:]:
+                clean_arg = tok.strip("\"'")
+                if not clean_arg or clean_arg.startswith("-"):
+                    continue
+                if is_stale_staging_path(clean_arg, cwd, orig_root_dir):
+                    return PermissionEvaluation(
+                        disposition="hard_deny",
+                        reason=STALE_STAGING_PATH_REASON,
+                        code="stale_staging_path",
+                    )
+                if is_sensitive_secret_path(clean_arg, home_dir=home_dir):
+                    return PermissionEvaluation(
+                        disposition="hard_deny",
+                        reason=f"blocked sensitive credential path: {clean_arg}",
+                        code="sensitive_secret_path",
+                    )
+                if is_path_touching_unisolated_orig_root(clean_arg, cwd, orig_root_dir):
+                    return PermissionEvaluation(
+                        disposition="hard_deny",
+                        reason=f"hard_redline_orig_root:{clean_arg}",
+                        code="hard_redline_orig_root",
+                    )
+
+    # 4b. Read operations in Edit mode
+    if req.capability == "read":
+        if paths_to_check:
+            outside = [p for p in paths_to_check if not _allowed_readonly_path(p)]
+            if not outside:
+                if req.only_permanent_allow or ("allow_once" not in req.supported_decisions):
+                    return PermissionEvaluation(
+                        disposition="hard_deny",
+                        reason="declined permanent allow_always permission",
+                        code="permanent_only_denied",
+                    )
+                return PermissionEvaluation(
+                    disposition="allow",
+                    reason="allow_once within staging",
+                    code="allowed_in_staging",
+                )
+            return _maybe_ask(
+                f"blocked path escaping staging workspace: {outside[0]}",
+                "external_read",
+            )
+        if req.pathless_safe_search and not req.has_unsafe_pathless_input:
+            if req.only_permanent_allow or ("allow_once" not in req.supported_decisions):
+                return PermissionEvaluation(
+                    disposition="hard_deny",
+                    reason="declined permanent allow_always permission",
+                    code="permanent_only_denied",
+                )
+            return PermissionEvaluation(
+                disposition="allow",
+                reason="allow_once within staging",
+                code="allowed_in_staging_search",
+            )
+        return _maybe_ask(
+            f"blocked pathless non-read permission ({req.tool_name or 'unknown'})",
+            "pathless_unverified",
+        )
+
+    # 4c. Execute / shell commands in Edit mode
+    if req.capability == "execute":
+        if req.provider == "codex" and req.command:
+            ok_cmd, cmd_reason = verify_safe_readonly_command(
+                req.command_argv if req.command_argv else req.command,
+                cwd=cwd,
+                orig_root_dir=orig_root_dir,
+                home_dir=home_dir,
+            )
+            if ok_cmd and all(_allowed_readonly_path(p) for p in paths_to_check):
+                return PermissionEvaluation(disposition="allow", reason=cmd_reason, code="allowed_safe_readonly_cmd")
+            return _maybe_ask(cmd_reason, "command_approval")
+        return _maybe_ask(
+            f"blocked shell/command/network permission ({req.tool_name or 'command'})",
+            "command_approval",
+        )
+
+    # 4d. Network operations
+    if req.capability == "network":
+        return _maybe_ask(
+            f"blocked shell/command/network permission ({req.tool_name or 'network'})",
+            "network_approval",
+        )
+
+    # 4e. File edit / mutation in Edit mode
+    if req.capability == "edit":
+        if not paths_to_check:
+            return PermissionEvaluation(
+                disposition="hard_deny",
+                reason=f"blocked pathless non-read permission ({req.tool_name or 'edit'})",
+                code="blocked_pathless_approval",
+            )
+        outside = [p for p in paths_to_check if not is_path_inside_cwd(p, cwd)]
+        if outside:
+            return _maybe_ask(
+                f"blocked path escaping staging workspace: {outside[0]}",
+                "external_edit",
+            )
+        if req.only_permanent_allow or ("allow_once" not in req.supported_decisions):
+            return PermissionEvaluation(
+                disposition="hard_deny",
+                reason="declined permanent allow_always permission",
+                code="permanent_only_denied",
+            )
+        return PermissionEvaluation(
+            disposition="allow",
+            reason="allow_once within staging",
+            code="allowed_in_staging",
+        )
+
+    # 4f. Other / unknown capability -> conservative handling
+    if paths_to_check and all(is_path_inside_cwd(p, cwd) for p in paths_to_check):
+        # Unknown non-read capability with explicit in-staging paths: allow only if safe pathed kind or ask
+        return _maybe_ask(
+            f"blocked unverified permission ({req.tool_name or 'unknown'})",
+            "unknown_approval",
+        )
+    return _maybe_ask(
+        f"blocked pathless non-read permission ({req.tool_name or 'unknown'})",
+        "pathless_unverified",
+    )
+
+
+def make_session_approval_key(req: NormalizedPermissionRequest) -> str:
+    """Compute a complete, collision-resistant session approval cache key (P1-2).
+
+    Includes workspace_id, session_id, provider, permission_mode, read_only, capability,
+    normalized raw tool_name, canonical cwd, complete canonical target_paths, complete command & argv,
+    and full raw parameter fingerprint for non-trivial ops. NEVER truncates strings or keys only on parent dir.
+    """
+    payload: Dict[str, Any] = {
+        "v": 2,
+        "workspace_id": req.workspace_id,
+        "session_id": req.session_id,
+        "provider": req.provider.strip().lower(),
+        "permission_mode": req.permission_mode,
+        "read_only": bool(req.read_only),
+        "capability": req.capability,
+        "tool_name": req.tool_name.strip().lower(),
+        "cwd": req.cwd.resolve().as_posix().lower(),
+        "target_paths": [p.lower() for p in req.target_paths],
+    }
+    if req.capability == "execute":
+        payload["command"] = req.command
+        payload["command_argv"] = list(req.command_argv)
+    elif req.capability in ("network", "other"):
+        payload["command"] = req.command
+        payload["raw_fp"] = req.raw_params_fingerprint
+    elif not req.target_paths:
+        payload["raw_fp"] = req.raw_params_fingerprint
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Concurrent Approval Wait-Budget Accounting (P2-5)
+# ---------------------------------------------------------------------------
+
+class ExecutionBudgetTracker:
+    """Accurately separates active execution time, idle gap, and overlapping approval wait time.
+
+    Multiple concurrent approval requests overlap in wall-clock time; this tracker counts only
+    the union of paused intervals (via ref-count) so paused time is NEVER double-deducted.
+    """
+
+    def __init__(self, started_at: Optional[float] = None) -> None:
+        now = time.monotonic() if started_at is None else started_at
+        self.started_at: float = now
+        self.last_activity: float = now
+        self._active_waits: int = 0
+        self._wait_started_at: Optional[float] = None
+        self._total_paused_sec: float = 0.0
+
+    @property
+    def is_waiting(self) -> bool:
+        return self._active_waits > 0
+
+    def touch_activity(self, now: Optional[float] = None) -> None:
+        self.last_activity = time.monotonic() if now is None else now
+
+    def enter_wait(self, now: Optional[float] = None) -> None:
+        t = time.monotonic() if now is None else now
+        if self._active_waits == 0:
+            self._wait_started_at = t
+        self._active_waits += 1
+
+    def exit_wait(self, now: Optional[float] = None) -> None:
+        t = time.monotonic() if now is None else now
+        if self._active_waits <= 0:
+            self._active_waits = 0
+            self._wait_started_at = None
+            return
+        self._active_waits -= 1
+        if self._active_waits == 0:
+            if self._wait_started_at is not None:
+                self._total_paused_sec += max(0.0, t - self._wait_started_at)
+                self._wait_started_at = None
+            self.last_activity = t
+
+    def total_paused_sec(self, now: Optional[float] = None) -> float:
+        t = time.monotonic() if now is None else now
+        extra = 0.0
+        if self._active_waits > 0 and self._wait_started_at is not None:
+            extra = max(0.0, t - self._wait_started_at)
+        return self._total_paused_sec + extra
+
+    def active_elapsed_sec(self, now: Optional[float] = None) -> float:
+        t = time.monotonic() if now is None else now
+        return max(0.0, (t - self.started_at) - self.total_paused_sec(t))
+
+    def idle_elapsed_sec(self, now: Optional[float] = None) -> float:
+        if self._active_waits > 0:
+            return 0.0
+        t = time.monotonic() if now is None else now
+        return max(0.0, t - self.last_activity)
+
+
+# ---------------------------------------------------------------------------
+# Unified Pending Permission Lifecycle & Session Grant Store
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _PendingPermissionEntry:
+    request_id: str
+    workspace_id: str
+    turn_id: str
+    session_id: str
+    approval_key: str
+    supported_decisions: Tuple[PermissionDecision, ...]
+    future: asyncio.Future[str]
+    display_payload: Dict[str, Any]
+    created_at_mono: float
+    expires_at_mono: float
+
+
+class PermissionManager:
+    """Owns pending approval futures, session-scoped grants, TTL expiration, and clean teardown."""
+
+    default_approval_timeout_sec: float = 300.0
+
+    def __init__(self, approval_timeout_sec: Optional[float] = None) -> None:
+        self.approval_timeout_sec = (
+            float(approval_timeout_sec)
+            if approval_timeout_sec is not None
+            else self.default_approval_timeout_sec
+        )
+        self._pending: Dict[str, _PendingPermissionEntry] = {}
+        # session_id -> set[approval_key]
+        self._session_grants: Dict[str, set[str]] = {}
+
+    def build_display_payload(
+        self,
+        *,
+        request_id: str,
+        req: NormalizedPermissionRequest,
+        reason: str,
+        expires_at_iso: str,
+    ) -> Dict[str, Any]:
+        raw_detail = req.display_detail or req.command or (", ".join(req.target_paths) if req.target_paths else req.tool_name)
+        redacted_detail, detail_redacted = redact_sensitive_text(raw_detail)
+        redacted_cmd, cmd_redacted = redact_sensitive_text(req.command)
+        redacted_args: List[str] = []
+        args_redacted = False
+        for arg in req.command_argv:
+            ra, ch = redact_sensitive_text(arg)
+            redacted_args.append(ra)
+            args_redacted = args_redacted or ch
+        redacted_reason, reason_redacted = redact_sensitive_text(reason)
+        return {
+            "request_id": request_id,
+            "workspace_id": req.workspace_id,
+            "turn_id": req.turn_id,
+            "provider": req.provider,
+            "tool_name": req.tool_name,
+            "kind": req.capability,
+            "cwd": req.cwd.resolve().as_posix(),
+            "command": redacted_cmd,
+            "args": redacted_args,
+            "target_paths": list(req.target_paths),
+            "detail": redacted_detail,
+            "file": req.display_file or (req.target_paths[0] if req.target_paths else ""),
+            "reason": redacted_reason,
+            "options": list(req.supported_decisions),
+            "expires_at": expires_at_iso,
+            "sensitive_redacted": bool(detail_redacted or cmd_redacted or args_redacted or reason_redacted),
+        }
+
+    def list_pending(
+        self,
+        *,
+        turn_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for entry in list(self._pending.values()):
+            if entry.future.done():
+                continue
+            if workspace_id and entry.workspace_id and entry.workspace_id != workspace_id:
+                continue
+            if turn_id and entry.turn_id != turn_id and entry.turn_id != f"{turn_id}_fix":
+                continue
+            out.append(dict(entry.display_payload))
+        return out
+
+    def clear_session(self, session_id: Optional[str] = None, workspace_id: Optional[str] = None) -> None:
+        if session_id is None and workspace_id is None:
+            self._session_grants.clear()
+            for req_id, entry in list(self._pending.items()):
+                self._pending.pop(req_id, None)
+                if not entry.future.done():
+                    entry.future.set_result("reject")
+            return
+        if session_id is not None:
+            self._session_grants.pop(session_id, None)
+        for req_id, entry in list(self._pending.items()):
+            match_sess = session_id is not None and entry.session_id == session_id
+            match_ws = workspace_id is not None and entry.workspace_id == workspace_id
+            if match_sess or match_ws:
+                self._pending.pop(req_id, None)
+                if not entry.future.done():
+                    entry.future.set_result("reject")
+
+    def cancel_turn(self, turn_id: str) -> List[str]:
+        """Reject all unresolved permission prompts belonging to turn_id (or its _fix child turn)."""
+        cancelled_ids: List[str] = []
+        if not turn_id:
+            return cancelled_ids
+        for req_id, entry in list(self._pending.items()):
+            if entry.turn_id == turn_id or entry.turn_id == f"{turn_id}_fix":
+                self._pending.pop(req_id, None)
+                cancelled_ids.append(req_id)
+                if not entry.future.done():
+                    entry.future.set_result("reject")
+        return cancelled_ids
+
+    async def request_approval(
+        self,
+        req: NormalizedPermissionRequest,
+        reason: str,
+        safe_emit: EventCallback,
+        *,
+        timeout_sec: Optional[float] = None,
+    ) -> str:
+        """Check session grant cache; otherwise emit permission_requested and wait up to independent TTL."""
+        if "allow_once" not in req.supported_decisions:
+            return "reject"
+
+        approval_key = make_session_approval_key(req)
+        if req.session_id and approval_key in self._session_grants.get(req.session_id, set()):
+            return "allow_session"
+
+        request_id = f"perm_{uuid.uuid4().hex[:10]}"
+        fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        ttl = max(0.05, float(timeout_sec if timeout_sec is not None else self.approval_timeout_sec))
+        now_mono = time.monotonic()
+        expires_at_iso = (datetime.now(timezone.utc) + timedelta(seconds=ttl)).isoformat()
+
+        display_payload = self.build_display_payload(
+            request_id=request_id,
+            req=req,
+            reason=reason,
+            expires_at_iso=expires_at_iso,
+        )
+        entry = _PendingPermissionEntry(
+            request_id=request_id,
+            workspace_id=req.workspace_id,
+            turn_id=req.turn_id,
+            session_id=req.session_id,
+            approval_key=approval_key,
+            supported_decisions=req.supported_decisions,
+            future=fut,
+            display_payload=display_payload,
+            created_at_mono=now_mono,
+            expires_at_mono=now_mono + ttl,
+        )
+        self._pending[request_id] = entry
+        await safe_emit("permission_requested", dict(display_payload))
+        try:
+            return await asyncio.wait_for(fut, timeout=ttl)
+        except asyncio.TimeoutError:
+            self._pending.pop(request_id, None)
+            if not fut.done():
+                fut.set_result("reject")
+            await safe_emit(
+                "permission_resolved",
+                {
+                    "request_id": request_id,
+                    "turn_id": req.turn_id,
+                    "decision": "expired",
+                },
+            )
+            return "reject"
+        except asyncio.CancelledError:
+            self._pending.pop(request_id, None)
+            if not fut.done():
+                fut.set_result("reject")
+            raise
+        finally:
+            self._pending.pop(request_id, None)
+
+    async def resolve(
+        self,
+        *,
+        request_id: str,
+        decision: PermissionDecision,
+        turn_id: str = "",
+        workspace_id: str = "",
+        project_root: str = "",
+        emit: EventCallback,
+    ) -> Dict[str, Any]:
+        entry = self._pending.get(request_id)
+        if entry is None or entry.future.done():
+            self._pending.pop(request_id, None)
+            return {
+                "ok": False,
+                "resolved": False,
+                "request_id": request_id,
+                "error": "该权限请求已处理或已过期。",
+            }
+        if turn_id and turn_id != entry.turn_id:
+            return {
+                "ok": False,
+                "resolved": False,
+                "request_id": request_id,
+                "error": f"权限请求所属轮次不匹配（期望 {entry.turn_id}）。",
+            }
+        if workspace_id and entry.workspace_id and workspace_id != entry.workspace_id:
+            return {
+                "ok": False,
+                "resolved": False,
+                "request_id": request_id,
+                "error": "工程已切换，该权限请求已失效。",
+            }
+        if decision not in entry.supported_decisions:
+            return {
+                "ok": False,
+                "resolved": False,
+                "request_id": request_id,
+                "error": f"底层协议不支持该授权选项：{decision}",
+            }
+
+        self._pending.pop(request_id, None)
+        if decision == "allow_session" and entry.session_id:
+            self._session_grants.setdefault(entry.session_id, set()).add(entry.approval_key)
+        if not entry.future.done():
+            entry.future.set_result(decision)
+
+        await emit(
+            "permission_resolved",
+            {
+                "request_id": request_id,
+                "turn_id": entry.turn_id,
+                "decision": decision,
+                "project_root": project_root,
+                "workspace_id": workspace_id or entry.workspace_id,
+            },
+        )
+        return {
+            "ok": True,
+            "resolved": True,
+            "request_id": request_id,
+            "turn_id": entry.turn_id,
+            "decision": decision,
+        }

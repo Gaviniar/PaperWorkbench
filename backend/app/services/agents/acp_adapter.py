@@ -22,12 +22,33 @@ from app.models.schemas import (
 )
 from app.services.agents.base import (
     EventCallback,
+    PermissionRequestCallback,
     ProviderAdapter,
     ProviderTurnResult,
     classify_tool_kind,
+    clean_tool_display,
     extract_relative_tool_file,
 )
-from app.services.process_utils import build_clean_env, decode_process_output, resolve_command
+from app.services.permissions import (
+    ExecutionBudgetTracker,
+    NormalizedPermissionRequest,
+    PermissionCapability,
+    canonicalize_target_paths,
+    evaluate_permission,
+    fingerprint_raw_params,
+    inspect_acp_permission_options,
+    is_path_inside_cwd,
+    parse_command_tokens,
+    redact_sensitive_text,
+)
+from app.services.process_utils import (
+    STALE_STAGING_PATH_REASON,
+    build_clean_env,
+    decode_process_output,
+    iter_stream_lines,
+    normalize_agent_path,
+    resolve_command,
+)
 
 
 def _reset_seconds(value: Any) -> Optional[int]:
@@ -371,13 +392,87 @@ def _extract_candidate_paths(tool_call: Dict[str, Any]) -> List[str]:
     return paths
 
 
+def _extract_acp_model_config_id(sess_res: Dict[str, Any]) -> Optional[str]:
+    """Return ACP session configOption ID for model selection when advertised (T3 Code Antigravity alignment)."""
+    config_options = sess_res.get("configOptions") or []
+    if not isinstance(config_options, list):
+        return None
+    for cfg in config_options:
+        if not isinstance(cfg, dict):
+            continue
+        cid = str(cfg.get("id") or cfg.get("configId") or "").strip()
+        cat = str(cfg.get("category") or "").strip().lower()
+        if cid and (cat == "model" or cid.lower() == "model"):
+            return cid
+    return None
+
+
+def _extract_acp_usage_snapshot(payload: Dict[str, Any]) -> Optional[Tuple[int, int, int]]:
+    """Extract (input_tokens, output_tokens, context_window) from ACP usage_update or _meta.antigravity.turnUsage.
+
+    Follows T3 Code Antigravity 1.5+ accounting: ``inputTokens`` excludes ``cachedReadTokens``,
+    while ``outputTokens`` already includes thought tokens.
+    """
+    if not isinstance(payload, dict):
+        return None
+
+    def _int_val(obj: Dict[str, Any], *keys: str) -> int:
+        for k in keys:
+            raw = obj.get(k)
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                v = int(raw)
+                if v > 0:
+                    return v
+            except (TypeError, ValueError):
+                continue
+        return 0
+
+    meta = payload.get("_meta") if isinstance(payload.get("_meta"), dict) else {}
+    ag_meta = meta.get("antigravity") if isinstance(meta.get("antigravity"), dict) else {}
+    usage_sources: List[Dict[str, Any]] = []
+    for cand in (
+        ag_meta.get("turnUsage"),
+        ag_meta.get("usage"),
+        meta.get("turnUsage"),
+        meta.get("usage"),
+        payload.get("turnUsage"),
+        payload.get("usage"),
+        payload,
+    ):
+        if isinstance(cand, dict):
+            usage_sources.append(cand)
+
+    in_tokens = 0
+    cached_read = 0
+    out_tokens = 0
+    used_tokens = 0
+    ctx_window = 0
+
+    for src in usage_sources:
+        if not in_tokens:
+            in_tokens = _int_val(src, "inputTokens", "input_tokens", "promptTokens", "prompt_tokens")
+        if not cached_read:
+            cached_read = _int_val(src, "cachedReadTokens", "cached_read_tokens", "cachedInputTokens", "cached_input_tokens")
+        if not out_tokens:
+            out_tokens = _int_val(src, "outputTokens", "output_tokens", "completionTokens", "completion_tokens")
+        if not used_tokens:
+            used_tokens = _int_val(src, "used", "usedTokens", "used_tokens", "totalTokens", "total_tokens")
+        if not ctx_window:
+            ctx_window = _int_val(src, "size", "maxTokens", "max_tokens", "contextWindow", "context_window")
+
+    effective_in = in_tokens + cached_read if in_tokens else used_tokens
+    if used_tokens and effective_in < used_tokens and not out_tokens:
+        effective_in = used_tokens
+    if not effective_in and not out_tokens and not ctx_window:
+        return None
+    return effective_in, out_tokens, ctx_window
+
+
 def _is_path_inside_cwd(raw_path: str, cwd: Path) -> bool:
-    """Verify raw_path stays strictly inside cwd (staging_dir)."""
-    cleaned = raw_path.strip()
-    if cleaned.startswith("file://"):
-        cleaned = cleaned[7:]
-        if re.match(r"^/[A-Za-z]:", cleaned):
-            cleaned = cleaned[1:]
+    """Verify raw_path stays strictly inside cwd (staging_dir) after normalizing URI & leading-slash Windows paths."""
+    cleaned = normalize_agent_path(raw_path)
     if not cleaned:
         return True
     cwd_res = cwd.resolve()
@@ -412,8 +507,81 @@ _DANGEROUS_ACP_KEYWORDS = (
     "remove",
     "rm ",
 )
+_MUTATING_ACP_KEYWORDS = (
+    "write",
+    "edit",
+    "patch",
+    "modify",
+    "create",
+    "delete",
+    "remove",
+    "move",
+    "rename",
+    "replace",
+    "apply",
+    "save",
+    "rm ",
+)
 _SAFE_PATHLESS_ACP_KINDS = {"read", "search", "list", "grep", "inspect", "view"}
+_SAFE_READONLY_TITLE_VERBS = (
+    "read",
+    "view",
+    "open",
+    "cat",
+    "list",
+    "ls",
+    "find",
+    "glob",
+    "grep",
+    "search",
+    "inspect",
+    "file",
+)
 _SAFE_PATHED_ACP_KINDS = {"read", "write", "edit", "patch", "modify", "create", "search", "list", "grep", "file"}
+
+
+def _has_command_or_network_field(tool_call: Dict[str, Any]) -> bool:
+    raw_input = tool_call.get("rawInput")
+    return bool(tool_call.get("command")) or (
+        isinstance(raw_input, dict)
+        and any(
+            (k.lower() in ("command", "commandline", "command_line", "cmd", "script", "shell", "url"))
+            or (
+                k.lower() == "uri"
+                and isinstance(v, str)
+                and v.strip().lower().startswith(("http://", "https://", "ws://", "wss://"))
+            )
+            for k, v in raw_input.items()
+        )
+    )
+
+
+def _strip_agy_run_prefix(title: str) -> str:
+    return re.sub(r"^(?:running|run)\s+", "", (title or "").strip().lower()).strip()
+
+
+def _is_acp_pure_readonly_request(tool_call: Dict[str, Any]) -> bool:
+    """True ONLY for pure read/search/list/grep/inspect/view operations with zero mutation/exec/network signals."""
+    if not isinstance(tool_call, dict):
+        return False
+    if _has_command_or_network_field(tool_call):
+        return False
+    tc_kind = str(tool_call.get("kind") or "").strip().lower()
+    tc_title_clean = _strip_agy_run_prefix(str(tool_call.get("title") or ""))
+    for tok in (*_DANGEROUS_ACP_KEYWORDS, *_MUTATING_ACP_KEYWORDS):
+        if tok in tc_kind:
+            return False
+        if tok != "run" and tok in tc_title_clean:
+            return False
+    if tc_kind in _SAFE_PATHLESS_ACP_KINDS:
+        return True
+    if tc_kind in ("", "other") and tc_title_clean:
+        first_tok = re.split(r"[\s:/_.-]+", tc_title_clean, maxsplit=1)[0]
+        if first_tok in _SAFE_READONLY_TITLE_VERBS and not any(
+            tok in tc_title_clean for tok in _MUTATING_ACP_KEYWORDS
+        ):
+            return True
+    return False
 
 
 def _has_unsafe_pathless_input(obj: Any, key_hint: str = "", skip_content: bool = False) -> bool:
@@ -448,112 +616,184 @@ def _has_unsafe_pathless_input(obj: Any, key_hint: str = "", skip_content: bool 
     return False
 
 
+def _extract_acp_command_str(tool_call: Dict[str, Any]) -> str:
+    raw_in = tool_call.get("rawInput")
+    if isinstance(raw_in, dict):
+        for ck in ("CommandLine", "command_line", "commandLine", "command", "cmd", "script"):
+            val = raw_in.get(ck)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+            if isinstance(val, list):
+                joined = " ".join(str(x) for x in val if str(x).strip()).strip()
+                if joined:
+                    return joined
+    cmd = tool_call.get("command")
+    if isinstance(cmd, str) and cmd.strip():
+        return cmd.strip()
+    if isinstance(cmd, list):
+        return " ".join(str(x) for x in cmd if str(x).strip()).strip()
+    return ""
+
+
+def _classify_acp_capability(tool_call: Dict[str, Any]) -> PermissionCapability:
+    tc_kind = str(tool_call.get("kind") or "").strip().lower()
+    tc_title_clean = _strip_agy_run_prefix(str(tool_call.get("title") or ""))
+    raw_input = tool_call.get("rawInput")
+    cmd_str = _extract_acp_command_str(tool_call)
+
+    is_net = (
+        any(tok in tc_kind for tok in ("network", "fetch", "http", "https", "web", "browser"))
+        or any(tok in tc_title_clean for tok in ("http://", "https://", "curl", "wget", "fetch", "web", "browser"))
+        or (
+            isinstance(raw_input, dict)
+            and any(
+                k.lower() == "url"
+                or (
+                    k.lower() == "uri"
+                    and isinstance(v, str)
+                    and v.strip().lower().startswith(("http://", "https://", "ws://", "wss://"))
+                )
+                for k, v in raw_input.items()
+            )
+        )
+    )
+    if is_net:
+        return "network"
+
+    is_exec = (
+        bool(cmd_str)
+        or any(tok in tc_kind for tok in ("shell", "terminal", "bash", "powershell", "pwsh", "cmd", "exec", "execute", "command"))
+        or any(tok in tc_title_clean for tok in ("shell", "terminal", "bash", "powershell", "pwsh", "cmd", "exec"))
+    )
+    if is_exec:
+        return "execute"
+
+    if _is_acp_pure_readonly_request(tool_call):
+        return "read"
+
+    if any(tok in tc_kind for tok in (*_MUTATING_ACP_KEYWORDS, "file")) or any(
+        tok in tc_title_clean for tok in _MUTATING_ACP_KEYWORDS
+    ):
+        return "edit"
+
+    return "other"
+
+
+def _normalize_acp_permission_request(
+    params: Dict[str, Any],
+    *,
+    cwd: Path,
+    read_only: bool,
+    workspace_id: str = "",
+    session_id: str = "",
+    turn_id: str = "",
+    provider: str = "agy",
+    permission_mode: str = "strict-auto",
+) -> Tuple[NormalizedPermissionRequest, Any]:
+    options = params.get("options", []) or []
+    tool_call = params.get("toolCall", {}) or {}
+    opt_info = inspect_acp_permission_options(options)
+    capability = _classify_acp_capability(tool_call)
+    tc_kind = str(tool_call.get("kind") or "").strip().lower()
+    raw_title = str(tool_call.get("title") or tc_kind or "permission")
+    raw_tool_name = str(tool_call.get("name") or tool_call.get("toolName") or tc_kind or raw_title).strip()
+    cand_paths = tuple(_extract_candidate_paths(tool_call))
+    target_paths = canonicalize_target_paths(cand_paths, cwd)
+    cmd_str, cmd_argv = parse_command_tokens(_extract_acp_command_str(tool_call))
+    raw_input = tool_call.get("rawInput")
+    rel_file = extract_relative_tool_file(cand_paths, cwd)
+
+    if cmd_str:
+        full_detail = cmd_str
+    elif target_paths:
+        full_detail = "\n".join(target_paths)
+    elif raw_input is not None:
+        try:
+            full_detail = json.dumps(raw_input, ensure_ascii=False, indent=2)
+        except Exception:
+            full_detail = str(raw_input)
+    else:
+        full_detail = raw_title
+
+    req = NormalizedPermissionRequest(
+        workspace_id=workspace_id,
+        session_id=session_id,
+        turn_id=turn_id,
+        provider=provider,
+        permission_mode=permission_mode,
+        read_only=read_only,
+        capability=capability,
+        tool_name=raw_tool_name,
+        cwd=cwd.resolve(),
+        raw_paths=cand_paths,
+        target_paths=target_paths,
+        command=cmd_str,
+        command_argv=cmd_argv,
+        raw_params_fingerprint=fingerprint_raw_params(
+            {"kind": tc_kind, "title": raw_title, "locations": tool_call.get("locations"), "rawInput": raw_input}
+        ),
+        pathless_safe_search=(tc_kind in _SAFE_PATHLESS_ACP_KINDS),
+        has_unsafe_pathless_input=_has_unsafe_pathless_input(raw_input),
+        supported_decisions=opt_info.supported_decisions,
+        only_permanent_allow=opt_info.only_permanent_allow,
+        display_detail=full_detail,
+        display_file=rel_file or (target_paths[0] if target_paths else ""),
+    )
+    return req, opt_info
+
+
 def select_acp_permission_decision(
     params: Dict[str, Any],
     *,
     cwd: Path,
     read_only: bool,
+    orig_root_dir: Optional[Path] = None,
+    home_dir: Optional[Path] = None,
 ) -> Tuple[str, Optional[str], str]:
-    """Choose a hardened ACP permission response: (outcome_type, option_id, reason).
-
-    - read_only=True: strictly rejects all write/shell/edit permission requests.
-    - read_only=False:
-      * Rejects any toolCall touching paths outside cwd (staging_dir).
-      * Rejects shell/terminal/command/network or arbitrary pathless permission requests.
-      * Strictly prefers `allow_once` over permanent `allow_always`.
-    """
-    options = params.get("options", []) or []
-    tool_call = params.get("toolCall", {}) or {}
-
-    def _pick_reject() -> Tuple[str, Optional[str]]:
-        for opt in options:
-            kind = str(opt.get("kind", "")).lower()
-            if kind == "reject_once" or ("reject" in kind and "once" in kind):
-                return "selected", opt.get("optionId")
-        for opt in options:
-            kind = str(opt.get("kind", "")).lower()
-            if "reject" in kind or "deny" in kind:
-                return "selected", opt.get("optionId")
-        return "cancelled", None
-
-    if read_only:
-        outcome, opt_id = _pick_reject()
-        return outcome, opt_id, "read-only mode rejects modification/execution permission"
-
-    tc_kind = str(tool_call.get("kind") or "").strip().lower()
-    tc_title = str(tool_call.get("title") or "").strip().lower()
-    raw_input = tool_call.get("rawInput")
-    raw_input_str = json.dumps(raw_input, ensure_ascii=False).lower() if raw_input is not None else ""
-    has_command_field = bool(tool_call.get("command")) or (
-        isinstance(raw_input, dict)
-        and any(
-            (k.lower() in ("command", "cmd", "script", "shell", "url"))
-            or (
-                k.lower() == "uri"
-                and isinstance(v, str)
-                and v.strip().lower().startswith(("http://", "https://", "ws://", "wss://"))
-            )
-            for k, v in raw_input.items()
-        )
+    """Choose a hardened non-interactive ACP permission response: (outcome_type, option_id, reason)."""
+    norm_req, opt_info = _normalize_acp_permission_request(
+        params,
+        cwd=cwd,
+        read_only=read_only,
+        permission_mode="strict-auto",
     )
-
-    # Reject shell / terminal / execution / network tool requests even if no path was extracted
-    if has_command_field or any(tok in tc_kind for tok in _DANGEROUS_ACP_KEYWORDS) or any(
-        tok in tc_title for tok in ("shell", "terminal", "bash", "powershell", "cmd", "curl", "wget", "http://", "https://", "exec")
-    ):
-        outcome, opt_id = _pick_reject()
-        return outcome, opt_id, f"blocked shell/command/network permission ({tc_kind or tc_title or 'command'})"
-
-    cand_paths = _extract_candidate_paths(tool_call)
-    if cand_paths:
-        for cand in cand_paths:
-            if not _is_path_inside_cwd(cand, cwd):
-                outcome, opt_id = _pick_reject()
-                return outcome, opt_id, f"blocked path escaping staging workspace: {cand}"
-    else:
-        # Pathless request: NEVER blindly allow; permit ONLY explicitly safe in-staging read/search kinds
-        # and inspect only non-search-content fields for traversal/network targets.
-        if tc_kind not in _SAFE_PATHLESS_ACP_KINDS or _has_unsafe_pathless_input(raw_input):
-            outcome, opt_id = _pick_reject()
-            return outcome, opt_id, f"blocked pathless non-read permission ({tc_kind or tc_title or 'unknown'})"
-
-    # Strictly prefer `allow_once` (never auto-select permanent `allow_always`)
-    for opt in options:
-        kind = str(opt.get("kind", "")).lower()
-        if kind == "allow_once" or ("allow" in kind and "once" in kind):
-            return "selected", opt.get("optionId"), "allow_once within staging"
-    for opt in options:
-        kind = str(opt.get("kind", "")).lower()
-        if "allow" in kind and "always" not in kind:
-            return "selected", opt.get("optionId"), "scoped allow within staging"
-
-    # Refuse permanent allow_always if no scoped allow option exists
-    outcome, opt_id = _pick_reject()
-    return outcome, opt_id, "declined permanent allow_always permission"
+    ev = evaluate_permission(norm_req, orig_root_dir=orig_root_dir, home_dir=home_dir)
+    if ev.disposition == "allow" and opt_info.allow_once_id:
+        return "selected", opt_info.allow_once_id, ev.reason
+    if opt_info.reject_id:
+        return "selected", opt_info.reject_id, ev.reason
+    return "cancelled", None, ev.reason
 
 
 @dataclass
 class _WarmAcpSession:
     proc: asyncio.subprocess.Process
-    cwd: Path
+    process_cwd: Path
+    rpc_cwd: Path
     acp_session_id: str
     reader_task: asyncio.Task[Any]
     stderr_task: asyncio.Task[Any]
     pending: Dict[int, asyncio.Future[Dict[str, Any]]] = field(default_factory=dict)
     stderr_lines: List[str] = field(default_factory=list)
     req_seq: int = 0
+    initialized: bool = False
+    model_config_id: Optional[str] = None
     effort_config_id: Optional[str] = None
     effort_value_map: Dict[str, str] = field(default_factory=dict)
     busy: bool = False
+    last_used_at: float = field(default_factory=time.monotonic)
+    write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Per-turn dynamically attached handlers
     on_update: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None
     on_permission: Optional[Callable[[int, Dict[str, Any]], Awaitable[None]]] = None
     on_activity: Optional[Callable[[], None]] = None
+    on_eof: Optional[Callable[[Exception], None]] = None
 
     async def send_json(self, obj: Dict[str, Any]) -> None:
         assert self.proc.stdin is not None
-        self.proc.stdin.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
-        await self.proc.stdin.drain()
+        async with self.write_lock:
+            self.proc.stdin.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+            await self.proc.stdin.drain()
 
     async def request(self, method: str, params: Dict[str, Any], timeout: Optional[float] = 30.0) -> Dict[str, Any]:
         self.req_seq += 1
@@ -576,6 +816,7 @@ class _WarmAcpSession:
         self.on_update = None
         self.on_permission = None
         self.on_activity = None
+        self.on_eof = None
         if self.proc.returncode is None:
             try:
                 self.proc.terminate()
@@ -599,6 +840,8 @@ class AcpAdapter(ProviderAdapter):
     supports_native_resume: bool = True
     idle_timeout_sec: float = 120.0
     total_timeout_sec: float = 1200.0
+    warm_idle_ttl_sec: float = 900.0
+    max_warm_sessions: int = 4
 
     def __init__(
         self,
@@ -620,6 +863,7 @@ class AcpAdapter(ProviderAdapter):
         self._active_sessions: Dict[str, str] = {}
         self._active_steers: Dict[str, Callable[[str, Sequence[Path]], Awaitable[bool]]] = {}
         self._warm_sessions: Dict[str, _WarmAcpSession] = {}
+        self._model_config_id: Optional[str] = None
         self._effort_config_id: Optional[str] = None
         self._effort_value_map: Dict[str, str] = {}
         self._cached_info: Optional[ProviderInfo] = None
@@ -634,13 +878,34 @@ class AcpAdapter(ProviderAdapter):
             Path(d).mkdir(parents=True, exist_ok=True)
         return d
 
-    async def _spawn_acp_process(self, cwd: Path) -> _WarmAcpSession:
+    async def _evict_stale_warm_sessions(self) -> None:
+        now = time.monotonic()
+        stale_keys = [
+            sid
+            for sid, ws in list(self._warm_sessions.items())
+            if not ws.busy and (ws.proc.returncode is not None or (now - ws.last_used_at) > self.warm_idle_ttl_sec)
+        ]
+        for sid in stale_keys:
+            ws = self._warm_sessions.pop(sid, None)
+            if ws is not None:
+                await ws.close()
+        idle_items = sorted(
+            [(sid, ws) for sid, ws in self._warm_sessions.items() if not ws.busy],
+            key=lambda item: item[1].last_used_at,
+        )
+        while len(idle_items) > self.max_warm_sessions:
+            sid, ws = idle_items.pop(0)
+            self._warm_sessions.pop(sid, None)
+            await ws.close()
+
+    async def _spawn_acp_process(self, process_cwd: Path) -> _WarmAcpSession:
         custom_dir = self._custom_app_data_dir()
         acp_args = ["acp", "--app-data-dir", custom_dir] if custom_dir else ["acp"]
         argv = resolve_command(self._binary_getter(), acp_args)
+        os_cwd = process_cwd.resolve()
         proc = await asyncio.create_subprocess_exec(
             *argv,
-            cwd=str(cwd),
+            cwd=str(os_cwd),
             env=build_clean_env(),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -649,81 +914,128 @@ class AcpAdapter(ProviderAdapter):
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
 
         holder: List[Optional[_WarmAcpSession]] = [None]
+        perm_tasks: set[asyncio.Task[Any]] = set()
 
         async def _drain_stderr() -> None:
             assert proc.stderr is not None
-            while True:
-                line = await proc.stderr.readline()
-                if not line:
-                    break
-                t = decode_process_output(line).strip()
+            try:
+                async for line in iter_stream_lines(proc.stderr):
+                    t = decode_process_output(line).strip()
+                    ws = holder[0]
+                    if t and ws is not None:
+                        ws.stderr_lines.append(t)
+                        if len(ws.stderr_lines) > 40:
+                            ws.stderr_lines = ws.stderr_lines[-40:]
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
                 ws = holder[0]
-                if t and ws is not None:
-                    ws.stderr_lines.append(t)
-                    if len(ws.stderr_lines) > 40:
-                        ws.stderr_lines = ws.stderr_lines[-40:]
+                if ws is not None:
+                    ws.stderr_lines.append(f"[stderr reader error] {exc}")
 
         async def _read_stdout() -> None:
             assert proc.stdout is not None
-            while True:
-                raw = await proc.stdout.readline()
-                if not raw:
-                    break
-                ws = holder[0]
-                if ws is not None and ws.on_activity is not None:
-                    ws.on_activity()
-                line = decode_process_output(raw).strip()
-                if not line:
-                    continue
-                try:
-                    msg = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if ws is None:
-                    continue
+            reader_exc: Optional[BaseException] = None
+            try:
+                async for raw in iter_stream_lines(proc.stdout):
+                    ws = holder[0]
+                    if ws is not None and ws.on_activity is not None:
+                        ws.on_activity()
+                    line = decode_process_output(raw).strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if ws is None:
+                        continue
 
-                if "id" in msg and "method" not in msg:
-                    rid = msg["id"]
-                    fut = ws.pending.pop(rid, None)
-                    if fut and not fut.done():
-                        if "error" in msg and msg["error"]:
-                            fut.set_exception(RuntimeError(str(msg["error"])))
+                    if "id" in msg and "method" not in msg:
+                        rid = msg["id"]
+                        fut = ws.pending.pop(rid, None)
+                        if fut and not fut.done():
+                            if "error" in msg and msg["error"]:
+                                fut.set_exception(RuntimeError(str(msg["error"])))
+                            else:
+                                fut.set_result(msg.get("result", {}))
+                        continue
+
+                    if "id" in msg and "method" in msg:
+                        method = msg["method"]
+                        rid = msg["id"]
+                        params = msg.get("params", {}) or {}
+                        if method == "session/request_permission" and ws.on_permission is not None:
+                            handler = ws.on_permission
+
+                            async def _run_perm(
+                                _h: Callable[[int, Dict[str, Any]], Awaitable[None]] = handler,
+                                _rid: int = rid,
+                                _params: Dict[str, Any] = params,
+                            ) -> None:
+                                try:
+                                    await _h(_rid, _params)
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception:
+                                    try:
+                                        await ws.send_json(
+                                            {
+                                                "jsonrpc": "2.0",
+                                                "id": _rid,
+                                                "result": {"outcome": {"outcome": "cancelled"}},
+                                            }
+                                        )
+                                    except Exception:
+                                        pass
+
+                            t = asyncio.create_task(_run_perm())
+                            perm_tasks.add(t)
+                            t.add_done_callback(perm_tasks.discard)
                         else:
-                            fut.set_result(msg.get("result", {}))
-                    continue
+                            await ws.send_json(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": rid,
+                                    "error": {"code": -32601, "message": f"Unsupported client method: {method}"},
+                                }
+                            )
+                        continue
 
-                if "id" in msg and "method" in msg:
-                    method = msg["method"]
-                    rid = msg["id"]
+                    method = msg.get("method", "")
                     params = msg.get("params", {}) or {}
-                    if method == "session/request_permission" and ws.on_permission is not None:
-                        await ws.on_permission(rid, params)
-                    else:
-                        await ws.send_json(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": rid,
-                                "error": {"code": -32601, "message": f"Unsupported client method: {method}"},
-                            }
-                        )
-                    continue
-
-                method = msg.get("method", "")
-                params = msg.get("params", {}) or {}
-                if method == "session/update" and ws.on_update is not None:
-                    await ws.on_update(params)
-
-            ws = holder[0]
-            if ws is not None:
-                for fut in list(ws.pending.values()):
-                    if not fut.done():
-                        fut.set_exception(RuntimeError(f"{self.binary} acp exited prematurely"))
+                    if method == "session/update" and ws.on_update is not None:
+                        await ws.on_update(params)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                reader_exc = exc
+            finally:
+                for t in list(perm_tasks):
+                    if not t.done():
+                        t.cancel()
+                perm_tasks.clear()
+                ws = holder[0]
+                if ws is not None:
+                    err_msg = (
+                        f"{self.binary} acp stdout stream error: {reader_exc}"
+                        if reader_exc is not None
+                        else f"{self.binary} acp exited prematurely"
+                    )
+                    err = RuntimeError(err_msg)
+                    for fut in list(ws.pending.values()):
+                        if not fut.done():
+                            fut.set_exception(err)
+                    ws.pending.clear()
+                    if ws.on_eof is not None:
+                        ws.on_eof(err)
 
         reader_task = asyncio.create_task(_read_stdout())
         stderr_task = asyncio.create_task(_drain_stderr())
         warm = _WarmAcpSession(
             proc=proc,
-            cwd=cwd.resolve(),
+            process_cwd=os_cwd,
+            rpc_cwd=os_cwd,
             acp_session_id="",
             reader_task=reader_task,
             stderr_task=stderr_task,
@@ -740,12 +1052,18 @@ class AcpAdapter(ProviderAdapter):
                 "initialize",
                 {
                     "protocolVersion": 1,
-                    "clientCapabilities": {},
-                    "clientInfo": {"name": "paper-workbench", "version": "0.0.4"},
+                    "clientCapabilities": {
+                        "fs": {"readTextFile": False, "writeTextFile": False},
+                        "terminal": False,
+                    },
+                    "clientInfo": {"name": "paper-workbench", "title": "Paper Workbench", "version": "0.0.4"},
                 },
                 timeout=10.0,
             )
             sess_res = await warm.request("session/new", {"cwd": str(Path.cwd()), "mcpServers": []}, timeout=12.0)
+            m_cfg_id = _extract_acp_model_config_id(sess_res)
+            if m_cfg_id:
+                self._model_config_id = m_cfg_id
             return _parse_acp_models_and_config(sess_res)
         except Exception:
             return [], None, {}
@@ -958,11 +1276,19 @@ class AcpAdapter(ProviderAdapter):
         fallback_prompt: Optional[str] = None,
         read_only: bool = False,
         image_paths: Optional[Sequence[Path]] = None,
+        process_cwd: Optional[Path] = None,
+        orig_root_dir: Optional[Path] = None,
+        workspace_id: str = "",
+        permission_mode: str = "workspace-auto",
+        request_permission: Optional[PermissionRequestCallback] = None,
         emit: EventCallback,
     ) -> ProviderTurnResult:
+        await self._evict_stale_warm_sessions()
         cwd_res = cwd.resolve()
+        os_cwd = (process_cwd or cwd_res).resolve()
         warm: Optional[_WarmAcpSession] = None
         reused_warm_proc = False
+        reused_same_session = False
         native_resumed = False
 
         if session_id:
@@ -971,93 +1297,152 @@ class AcpAdapter(ProviderAdapter):
                 existing is not None
                 and not existing.busy
                 and existing.proc.returncode is None
-                and existing.cwd == cwd_res
-                and existing.acp_session_id
+                and existing.process_cwd == os_cwd
             ):
                 warm = existing
                 reused_warm_proc = True
-                native_resumed = True
             elif existing is not None:
                 self._warm_sessions.pop(session_id, None)
                 await existing.close()
 
         if warm is None:
-            warm = await self._spawn_acp_process(cwd_res)
+            warm = await self._spawn_acp_process(os_cwd)
 
         warm.busy = True
         self._active_procs[turn_id] = warm.proc
 
         final_chunks: List[str] = []
-        last_activity = time.monotonic()
-        turn_started = last_activity
+        budget = ExecutionBudgetTracker()
         last_tool_status = ""
         steer_queue: asyncio.Queue[Tuple[str, List[Path]]] = asyncio.Queue()
         tool_meta: Dict[str, Tuple[float, str, str, str]] = {}
         tool_seq = 0
+        reported_in_tokens = 0
+        reported_out_tokens = 0
+        reported_context_window = 0
 
         def _touch_activity() -> None:
-            nonlocal last_activity
-            last_activity = time.monotonic()
+            budget.touch_activity()
+
+        async def _maybe_emit_usage(payload: Dict[str, Any]) -> None:
+            nonlocal reported_in_tokens, reported_out_tokens, reported_context_window
+            snap = _extract_acp_usage_snapshot(payload)
+            if snap is None:
+                return
+            in_t, out_t, ctx_w = snap
+            if in_t:
+                reported_in_tokens = max(reported_in_tokens, in_t)
+            if out_t:
+                reported_out_tokens = max(reported_out_tokens, out_t)
+            if ctx_w:
+                reported_context_window = max(reported_context_window, ctx_w)
+            if reported_in_tokens or reported_out_tokens:
+                await emit(
+                    "usage_updated",
+                    {
+                        "provider_id": self.provider_id,
+                        "input_tokens": reported_in_tokens,
+                        "output_tokens": reported_out_tokens,
+                        "context_window": reported_context_window,
+                    },
+                )
 
         async def _handle_permission(rid: int, params: Dict[str, Any]) -> None:
             nonlocal last_tool_status
             _touch_activity()
-            options = params.get("options", []) or []
-            outcome_type, chosen, reason = select_acp_permission_decision(
+            norm_req, opt_info = _normalize_acp_permission_request(
                 params,
                 cwd=cwd_res,
                 read_only=read_only,
+                workspace_id=workspace_id,
+                session_id=session_id or "",
+                turn_id=turn_id,
+                provider=self.provider_id,
+                permission_mode=permission_mode,
             )
+            ev = evaluate_permission(norm_req, orig_root_dir=orig_root_dir)
             tc = params.get("toolCall") or {}
-            title = str(tc.get("title") or tc.get("kind") or "permission")
+            raw_title = str(tc.get("title") or tc.get("kind") or "permission")
             call_id = str(tc.get("toolCallId") or tc.get("id") or f"acp_perm_{rid}")
-            rel_file = extract_relative_tool_file(_extract_candidate_paths(tc), cwd_res)
-            chosen_kind = ""
-            for opt in options:
-                if opt.get("optionId") == chosen:
-                    chosen_kind = str(opt.get("kind") or "").lower()
-                    break
-            is_declined = (
-                outcome_type != "selected"
-                or not chosen
-                or "reject" in chosen_kind
-                or "deny" in chosen_kind
-            )
-            last_tool_status = f"permission:{title} -> {'declined' if is_declined else 'allowed'} ({reason})"
-            await emit(
-                "tool_call",
-                {
-                    "call_id": call_id,
-                    "name": title,
-                    "kind": "permission",
-                    "detail": f"{title} ({reason})",
-                    "file": rel_file,
-                },
-            )
-            await emit(
-                "tool_result",
-                {
-                    "call_id": call_id,
-                    "name": title,
-                    "kind": "permission",
-                    "status": "declined" if is_declined else "done",
-                    "detail": reason,
-                    "file": rel_file,
-                    "duration_ms": 0,
-                },
-            )
-            if outcome_type == "selected" and chosen:
-                await warm.send_json(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": rid,
-                        "result": {"outcome": {"outcome": "selected", "optionId": chosen}},
-                    }
-                )
+            rel_file = extract_relative_tool_file(norm_req.raw_paths, cwd_res)
+            title, _ = clean_tool_display(raw_title, "", rel_file, cwd_res)
+
+            is_stale_staging = ev.code == "stale_staging_path"
+            reason = ev.reason
+            outcome_type = "cancelled"
+            chosen: Optional[str] = None
+            is_declined = True
+            user_interacted = False
+
+            if ev.disposition == "allow" and opt_info.allow_once_id:
+                outcome_type = "selected"
+                chosen = opt_info.allow_once_id
+                is_declined = False
+            elif ev.disposition == "ask" and request_permission is not None and opt_info.allow_once_id:
+                user_interacted = True
+                budget.enter_wait()
+                try:
+                    decision = await request_permission(norm_req, reason)
+                finally:
+                    budget.exit_wait()
+
+                # Strict P1-1 anti-escalation: NEVER fall back to allow_always!
+                if decision in ("allow_once", "allow_session") and opt_info.allow_once_id:
+                    outcome_type = "selected"
+                    chosen = opt_info.allow_once_id
+                    is_declined = False
+                    reason = f"approved by user ({decision})"
+                else:
+                    outcome_type = "selected" if opt_info.reject_id else "cancelled"
+                    chosen = opt_info.reject_id
+                    is_declined = True
+                    reason = "rejected by user"
             else:
-                await warm.send_json(
-                    {"jsonrpc": "2.0", "id": rid, "result": {"outcome": {"outcome": "cancelled"}}}
+                outcome_type = "selected" if opt_info.reject_id else "cancelled"
+                chosen = opt_info.reject_id
+                is_declined = True
+
+            safe_reason, _ = redact_sensitive_text(reason)
+            last_tool_status = f"permission:{title} -> {'declined' if is_declined else 'allowed'} ({safe_reason})"
+
+            # Avoid duplicate permission rows when an already-tracked toolCall is auto-allowed
+            should_emit_perm_row = is_declined or user_interacted or (call_id not in tool_meta)
+            if should_emit_perm_row:
+                perm_call_id = f"{call_id}:perm" if (call_id in tool_meta and is_declined) else call_id
+                await emit(
+                    "tool_call",
+                    {
+                        "call_id": perm_call_id,
+                        "name": title,
+                        "kind": "permission",
+                        "detail": safe_reason if (is_declined or user_interacted) else f"{title} ({safe_reason})",
+                        "file": rel_file,
+                    },
                 )
+                await emit(
+                    "tool_result",
+                    {
+                        "call_id": perm_call_id,
+                        "name": title,
+                        "kind": "permission",
+                        "status": "declined" if is_declined else "done",
+                        "detail": safe_reason,
+                        "file": rel_file,
+                        "duration_ms": 0,
+                    },
+                )
+            if outcome_type == "selected" and chosen:
+                resp_result: Dict[str, Any] = {
+                    "outcome": {"outcome": "selected", "optionId": chosen},
+                }
+                if is_stale_staging:
+                    resp_result["_meta"] = {"reason": reason}
+                await warm.send_json({"jsonrpc": "2.0", "id": rid, "result": resp_result})
+            else:
+                resp_result = {"outcome": {"outcome": "cancelled"}}
+                if is_stale_staging:
+                    resp_result["_meta"] = {"reason": reason}
+                await warm.send_json({"jsonrpc": "2.0", "id": rid, "result": resp_result})
 
         async def _handle_update(params: Dict[str, Any]) -> None:
             nonlocal last_tool_status, tool_seq
@@ -1066,6 +1451,13 @@ class AcpAdapter(ProviderAdapter):
             utype = update.get("sessionUpdate") or update.get("type") or ""
             content = update.get("content", {}) or {}
             text = content.get("text", "") if isinstance(content, dict) else ""
+
+            if utype == "usage_update":
+                await _maybe_emit_usage(update)
+                return
+
+            if isinstance(update.get("_meta"), dict):
+                await _maybe_emit_usage(update)
 
             if utype in ("agent_message_chunk", "agent_message"):
                 if text:
@@ -1079,12 +1471,13 @@ class AcpAdapter(ProviderAdapter):
                 call_id = str(
                     update.get("toolCallId") or update.get("callId") or update.get("id") or f"acp_tc_{tool_seq}"
                 )
-                tname = str(update.get("title") or update.get("kind") or "tool")
-                tdetail = str(update.get("title") or "")[:160]
+                raw_name = str(update.get("title") or update.get("kind") or "tool")
+                raw_detail = str(update.get("title") or "")[:160]
                 rel_file = extract_relative_tool_file(_extract_candidate_paths(update), cwd_res)
-                kind = classify_tool_kind(tname, tdetail, str(update.get("kind") or ""))
+                tname, tdetail = clean_tool_display(raw_name, raw_detail, rel_file, cwd_res)
+                kind = classify_tool_kind(tname, raw_detail, str(update.get("kind") or ""))
                 tool_meta[call_id] = (time.monotonic(), tname, kind, rel_file)
-                last_tool_status = f"{tname}: {tdetail}"
+                last_tool_status = f"{tname}: {tdetail or rel_file}"
                 await emit(
                     "tool_call",
                     {
@@ -1110,11 +1503,12 @@ class AcpAdapter(ProviderAdapter):
                     "cancelled",
                 )
                 meta = tool_meta.pop(call_id, None) if (call_id and is_terminal) else tool_meta.get(call_id)
-                tname = str(update.get("title") or (meta[1] if meta else "tool"))
+                raw_name = str(update.get("title") or (meta[1] if meta else "tool"))
                 rel_file = extract_relative_tool_file(_extract_candidate_paths(update), cwd_res) or (
                     meta[3] if meta else ""
                 )
-                kind = classify_tool_kind(tname, str(update.get("title") or ""), str(update.get("kind") or (meta[2] if meta else "")))
+                tname, tdetail = clean_tool_display(raw_name, str(update.get("title") or ""), rel_file, cwd_res)
+                kind = classify_tool_kind(tname, raw_name, str(update.get("kind") or (meta[2] if meta else "")))
                 duration_ms = int(round((time.monotonic() - meta[0]) * 1000)) if (meta and is_terminal) else None
                 last_tool_status = f"{tname} [{tstatus}]"
                 payload_out: Dict[str, Any] = {
@@ -1124,8 +1518,8 @@ class AcpAdapter(ProviderAdapter):
                     "status": tstatus,
                     "file": rel_file,
                 }
-                if update.get("title"):
-                    payload_out["detail"] = str(update.get("title"))[:160]
+                if tdetail:
+                    payload_out["detail"] = tdetail
                 if duration_ms is not None:
                     payload_out["duration_ms"] = max(0, duration_ms)
                 await emit("tool_result", payload_out)
@@ -1139,19 +1533,24 @@ class AcpAdapter(ProviderAdapter):
             total_lim = max(idle_lim, float(self.total_timeout_sec))
             step = min(1.0, max(0.05, idle_lim / 4.0))
             while not fut.done():
-                now = time.monotonic()
-                if now - turn_started >= total_lim:
+                if budget.is_waiting:
+                    try:
+                        return await asyncio.wait_for(asyncio.shield(fut), timeout=step)
+                    except asyncio.TimeoutError:
+                        continue
+                active_elapsed = budget.active_elapsed_sec()
+                if active_elapsed >= total_lim:
                     fut.cancel()
                     raise asyncio.TimeoutError(
-                        f"Antigravity (agy acp) 单轮总执行时长超过上限（{total_lim:.0f} 秒）"
+                        f"Antigravity (agy acp) 单轮有效执行时长超过上限（{total_lim:.0f} 秒）"
                     )
-                idle_elapsed = now - last_activity
+                idle_elapsed = budget.idle_elapsed_sec()
                 if idle_elapsed >= idle_lim:
                     fut.cancel()
                     raise asyncio.TimeoutError(
                         f"Antigravity (agy acp) 空闲超时（连续 {idle_elapsed:.1f} 秒未收到任何流式事件，上限 {idle_lim:.0f} 秒）"
                     )
-                wait_slice = min(step, max(0.02, idle_lim - idle_elapsed), max(0.02, total_lim - (now - turn_started)))
+                wait_slice = min(step, max(0.02, idle_lim - idle_elapsed), max(0.02, total_lim - active_elapsed))
                 try:
                     return await asyncio.wait_for(asyncio.shield(fut), timeout=wait_slice)
                 except asyncio.TimeoutError:
@@ -1160,23 +1559,41 @@ class AcpAdapter(ProviderAdapter):
 
         keep_warm_after_turn = False
         try:
-            if not reused_warm_proc:
+            if not warm.initialized:
                 await warm.request(
                     "initialize",
                     {
                         "protocolVersion": 1,
-                        "clientCapabilities": {},
-                        "clientInfo": {"name": "paper-workbench", "version": "0.0.4"},
+                        "clientCapabilities": {
+                            "fs": {"readTextFile": False, "writeTextFile": False},
+                            "terminal": False,
+                        },
+                        "clientInfo": {"name": "paper-workbench", "title": "Paper Workbench", "version": "0.0.4"},
                     },
                     timeout=20.0,
                 )
+                warm.initialized = True
 
+            if reused_warm_proc and warm.acp_session_id and warm.rpc_cwd == cwd_res:
+                reused_same_session = True
+                native_resumed = True
+            else:
                 sess_res: Optional[Dict[str, Any]] = None
-                if provider_session_id:
+                resume_target = warm.acp_session_id or provider_session_id or ""
+                if reused_warm_proc and warm.acp_session_id and warm.rpc_cwd != cwd_res:
+                    try:
+                        await warm.request(
+                            "session/close",
+                            {"sessionId": warm.acp_session_id},
+                            timeout=5.0,
+                        )
+                    except Exception:
+                        pass
+                if resume_target:
                     try:
                         sess_res = await warm.request(
                             "session/resume",
-                            {"sessionId": provider_session_id, "cwd": str(cwd_res), "mcpServers": []},
+                            {"sessionId": resume_target, "cwd": str(cwd_res), "mcpServers": []},
                             timeout=20.0,
                         )
                         native_resumed = True
@@ -1192,7 +1609,12 @@ class AcpAdapter(ProviderAdapter):
                     )
                     native_resumed = False
 
-                warm.acp_session_id = str(sess_res.get("sessionId") or provider_session_id or "")
+                warm.acp_session_id = str(sess_res.get("sessionId") or resume_target or "")
+                warm.rpc_cwd = cwd_res
+                m_cfg_id = _extract_acp_model_config_id(sess_res)
+                if m_cfg_id:
+                    warm.model_config_id = m_cfg_id
+                    self._model_config_id = m_cfg_id
                 _, eff_cfg_id, eff_map = _parse_acp_models_and_config(sess_res)
                 if eff_cfg_id:
                     warm.effort_config_id = eff_cfg_id
@@ -1204,14 +1626,31 @@ class AcpAdapter(ProviderAdapter):
             self._active_sessions[turn_id] = acp_session_id
 
             if model:
-                try:
-                    await warm.request(
-                        "session/set_model",
-                        {"sessionId": acp_session_id, "modelId": model},
-                        timeout=10.0,
-                    )
-                except Exception:
-                    pass
+                model_cfg_id = warm.model_config_id
+                set_via_config = False
+                if model_cfg_id:
+                    try:
+                        await warm.request(
+                            "session/set_config_option",
+                            {
+                                "sessionId": acp_session_id,
+                                "configId": model_cfg_id,
+                                "value": model,
+                            },
+                            timeout=10.0,
+                        )
+                        set_via_config = True
+                    except Exception:
+                        set_via_config = False
+                if not set_via_config:
+                    try:
+                        await warm.request(
+                            "session/set_model",
+                            {"sessionId": acp_session_id, "modelId": model},
+                            timeout=10.0,
+                        )
+                    except Exception:
+                        pass
 
             eff_cfg_id = warm.effort_config_id or self._effort_config_id
             eff_map = warm.effort_value_map or self._effort_value_map
@@ -1264,6 +1703,7 @@ class AcpAdapter(ProviderAdapter):
                 try:
                     prompt_res = await _await_with_watchdog(fut)
                     stop_reason = str(prompt_res.get("stopReason", "end_turn"))
+                    await _maybe_emit_usage(prompt_res)
                 except Exception:
                     if not steer_queue.empty() and warm.proc.returncode is None:
                         stop_reason = "steered"
@@ -1288,15 +1728,22 @@ class AcpAdapter(ProviderAdapter):
                 current_blocks = _build_acp_prompt_blocks("\n\n".join(steered_texts), steered_imgs)
 
             self._cached_quota_ts = 0.0
-            # Keep warm process alive ONLY for read-only / non-staging sessions so temporary staging_dirs
-            # are never file-locked on Windows during accept/reject/supersede cleanup.
-            keep_warm_after_turn = bool(read_only and session_id and warm.proc.returncode is None)
+            # Keep warm process alive across BOTH ask AND edit turns whenever the OS process cwd
+            # is not the ephemeral staging_dir (e.g., process_cwd=.paper-workbench), preventing Windows locks.
+            keep_warm_after_turn = bool(
+                session_id
+                and warm.proc.returncode is None
+                and (read_only or (process_cwd is not None and os_cwd != cwd_res))
+            )
+            warm.last_used_at = time.monotonic()
             return ProviderTurnResult(
                 ok=True,
                 final_message="".join(final_chunks).strip(),
                 session_id=acp_session_id,
                 stop_reason=stop_reason,
-                session_resumed=native_resumed,
+                input_tokens=reported_in_tokens,
+                output_tokens=reported_out_tokens,
+                session_resumed=native_resumed or reused_same_session,
             )
         except asyncio.CancelledError:
             raise
@@ -1310,6 +1757,7 @@ class AcpAdapter(ProviderAdapter):
             warm.on_activity = None
             warm.on_permission = None
             warm.on_update = None
+            warm.on_eof = None
             warm.busy = False
             if keep_warm_after_turn and session_id:
                 self._warm_sessions[session_id] = warm

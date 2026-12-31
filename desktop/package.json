@@ -1,6 +1,6 @@
 {
   "name": "paper-workbench-desktop",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "private": true,
   "description": "Electron desktop client for Paper Workbench (frameless window + managed local FastAPI lifecycle)",
   "author": "Paper Workbench Contributors",

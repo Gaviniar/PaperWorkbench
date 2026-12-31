@@ -17,6 +17,7 @@
 | 更新 | 测试版本比较、下载域名、摘要、目标变化、Git 快进、脏目录与失败重试。 |
 | 性能与缓存 | 验证内存级反向 SyncTeX（划词与区域框选 0 子进程及非标准缩放并行回退）、资源指纹缓存命中与小依赖变更失效、ProjectManager 文件签名缓存、聚合快照接口与分项接口一致性及 SQLite 长连接复用释放。 |
 | Agent 操控引擎与 MCP | 验证沙箱路径白名单与无路径只读检索放行、Mock Codex/ACP 温会话复用与回退、实时引导（Steer）与待发队列、并发工具 `call_id` 精确配对与耗时、停止/超时保留局部 Diff、部分写回后叠加改稿保留 `partially_accepted` 撤销链、消息编辑重发与重试回退待审 Diff、多模态图片附件魔数校验与透传、`PAPER_WORKBENCH_HOME` 测试隔离及 `run_server.py --mcp` + `runtime.json` 端口自动发现。 |
+| 权限审批、并发隔离与多模态边界 | 验证统一权限策略（ACP 禁止静默升级 `allow_always`、精确全量会话缓存键、Codex/ACP 只读模式硬拒绝命令与写操作、无截断审批载荷与凭据脱敏、并发重叠等待预算扣除与 TTL/取消/EOF 清理）、聚合快照会话绑定与关闭态 `DatabaseClosedError` 防重开、队列冻结配置与跨工程/会话取消、`steer` 批注全路径回收、跨 Provider `native_provider` 隔离、编辑重发/重试 fail-closed 重置，以及自定义 OpenAI-Compatible 视觉多模态透传与远程路径隐私脱敏。 |
 | 发布 | 核对 VERSION、两个 npm 锁文件、Python 版本声明，干净构建并运行桌面桥、凭据保护、示例目录及退出检查。提取安装包核对文件清单及 GitHub 附件摘要。 |
 
 GitHub Actions 运行无需本地 TeX 发行版的快速检查。正式发布仍需执行包含 TeX 和 Chrome 的完整矩阵及 Windows 打包。模拟服务不验证真实账户、翻译质量、计费或配额。独立桌面冒烟测试不执行真实安装及卸载。

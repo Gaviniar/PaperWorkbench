@@ -13,6 +13,7 @@ import type {
   HighlightBox,
   MarkItem,
   MarkSource,
+  PermissionDecision,
   PrecisionLevel,
   ProjectFigureAsset,
   ProjectInfo,
@@ -325,6 +326,22 @@ export const api = {
       turn_id: string
       error?: string
     }>('/api/turns/steer', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  replyTurnPermission: (payload: {
+    request_id: string
+    turn_id?: string
+    decision: PermissionDecision
+  }) =>
+    req<{
+      ok: boolean
+      resolved: boolean
+      request_id: string
+      turn_id?: string
+      decision?: PermissionDecision
+      error?: string
+    }>('/api/turns/permission', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

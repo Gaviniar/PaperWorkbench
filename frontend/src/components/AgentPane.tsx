@@ -44,6 +44,9 @@ import type {
   CheckFinding,
   DocumentBlockView,
   MarkItem,
+  PendingPermissionRequest,
+  PermissionDecision,
+  PermissionMode,
   PrecisionLevel,
   ProviderInfo,
   ProviderQuota,
@@ -65,6 +68,8 @@ interface AgentPaneProps {
   selectedModel: string
   effort: string
   mode: 'edit' | 'ask'
+  permissionMode?: PermissionMode
+  pendingPermissions?: PendingPermissionRequest[]
   running: boolean
   messages: ChatMessageItem[]
   queuedMessages?: QueuedAgentMessage[]
@@ -85,6 +90,12 @@ interface AgentPaneProps {
   onChangeModel: (model: string) => void
   onChangeEffort: (effort: string) => void
   onChangeMode: (mode: 'edit' | 'ask') => void
+  onChangePermissionMode?: (mode: PermissionMode) => void
+  onReplyPermission?: (
+    requestId: string,
+    decision: PermissionDecision,
+    turnId?: string,
+  ) => Promise<void>
   onClearContext: () => void
   onNewSession: () => void
   onSend: (prompt: string, markIds: number[], attachments?: ChatAttachment[]) => boolean
@@ -127,6 +138,21 @@ const EMPTY_STRING_ARRAY: string[] = []
 const EMPTY_BLOCKS_ARRAY: DocumentBlockView[] = []
 const EMPTY_BIB_ARRAY: BibEntry[] = []
 const EMPTY_QUEUED_ARRAY: QueuedAgentMessage[] = []
+const EMPTY_PERMISSIONS_ARRAY: PendingPermissionRequest[] = []
+const PERMISSION_MODE_OPTIONS = [
+  {
+    value: 'workspace-auto',
+    label: '智能审批',
+    description: '工作区与技能文档自动放行，越界操作弹窗询问（真实源码写保护始终开启）',
+    dotClass: 'bg-emerald-500',
+  },
+  {
+    value: 'strict-auto',
+    label: '严格沙盒',
+    description: '无弹窗静默运行，越界或外部命令直接拒绝拦截',
+    dotClass: 'bg-amber-500',
+  },
+]
 const MAX_COMPOSER_ATTACHMENTS = 4
 const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
 const ALLOWED_IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/webp'])
@@ -245,8 +271,59 @@ function ThinkingBlock({
   )
 }
 
+function isRedundantToolDetail(tl: ToolActivityItem): boolean {
+  const detail = (tl.detail || '').trim()
+  if (!detail) return true
+  if (tl.status === 'declined' || isErrorToolStatus(tl.status)) return false
+  const normDetail = detail.replace(/\\/g, '/').replace(/\?$/, '').trim().toLowerCase()
+  const normName = (tl.name || '').replace(/\?$/, '').trim().toLowerCase()
+  if (normDetail === normName) return true
+  if (tl.file) {
+    const rel = tl.file.replace(/\\/g, '/').trim().toLowerCase()
+    const base = rel.split('/').pop() || rel
+    if (
+      normDetail === rel ||
+      normDetail === base ||
+      normDetail === `${normName} ${rel}` ||
+      normDetail === `${normName}: ${rel}` ||
+      normDetail === `${normName} ${base}` ||
+      normDetail === `${normName}: ${base}` ||
+      normDetail.endsWith(`/${rel}`) ||
+      normDetail.endsWith(`/${base}`)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function dedupeToolItems(tools: ToolActivityItem[]): ToolActivityItem[] {
+  const result: ToolActivityItem[] = []
+  const byCallId = new Map<string, number>()
+  for (const item of tools) {
+    if (item.call_id) {
+      const idx = byCallId.get(item.call_id)
+      if (idx !== undefined) {
+        const prev = result[idx]
+        result[idx] = {
+          ...prev,
+          ...item,
+          file: item.file || prev.file,
+          detail: item.detail || prev.detail,
+          duration_ms: item.duration_ms ?? prev.duration_ms,
+          startedAt: prev.startedAt ?? item.startedAt,
+        }
+        continue
+      }
+      byCallId.set(item.call_id, result.length)
+    }
+    result.push(item)
+  }
+  return result
+}
+
 function ToolTimeline({
-  tools,
+  tools: rawTools,
   streaming,
   onJumpToLocation,
 }: {
@@ -254,6 +331,7 @@ function ToolTimeline({
   streaming: boolean
   onJumpToLocation?: (file: string, line: number) => void
 }) {
+  const tools = useMemo(() => dedupeToolItems(rawTools), [rawTools])
   const hasDeclinedOrError = tools.some(
     (tl) => tl.status === 'declined' || isErrorToolStatus(tl.status),
   )
@@ -270,6 +348,7 @@ function ToolTimeline({
     const isError = isErrorToolStatus(tl.status)
     const isRunning = !isTerminalToolStatus(tl.status)
     const durLabel = formatToolDuration(tl.duration_ms)
+    const showDetail = !isRedundantToolDetail(tl)
 
     return (
       <div
@@ -321,7 +400,7 @@ function ToolTimeline({
               </span>
             )}
           </div>
-          {tl.detail && (
+          {showDetail && tl.detail && (
             <div
               className={`text-xs leading-4 ${
                 isDeclined || isError
@@ -811,6 +890,225 @@ const ChatMessageRow = memo(function ChatMessageRow({
   )
 })
 
+function PermissionApprovalStack({
+  requests,
+  onReply,
+}: {
+  requests: PendingPermissionRequest[]
+  onReply?: (requestId: string, decision: PermissionDecision, turnId?: string) => Promise<void>
+}) {
+  const [busyIds, setBusyIds] = useState<Record<string, boolean>>({})
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({})
+  const [copiedId, setCopiedId] = useState<string | null>(null)
+  if (!requests.length) return null
+
+  const kindLabel = (kind: string) => {
+    const low = (kind || '').toLowerCase()
+    if (low === 'execute' || low === 'command') return '命令执行审批'
+    if (low === 'read' || low === 'file-read') return '文件读取审批'
+    if (low === 'edit' || low === 'write' || low === 'file-change') return '文件修改审批'
+    return '权限操作审批'
+  }
+
+  const handleClick = async (req: PendingPermissionRequest, decision: PermissionDecision) => {
+    if (!onReply || busyIds[req.request_id]) return
+    setBusyIds((prev) => ({ ...prev, [req.request_id]: true }))
+    try {
+      await onReply(req.request_id, decision, req.turn_id)
+    } finally {
+      setBusyIds((prev) => {
+        const next = { ...prev }
+        delete next[req.request_id]
+        return next
+      })
+    }
+  }
+
+  const handleCopyDetail = async (reqId: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopiedId(reqId)
+      window.setTimeout(() => {
+        setCopiedId((cur) => (cur === reqId ? null : cur))
+      }, 1500)
+    } catch {
+      // ignore clipboard errors
+    }
+  }
+
+  return (
+    <div className="space-y-2">
+      {requests.map((req) => {
+        const busy = Boolean(busyIds[req.request_id])
+        const allowedOptions = new Set<PermissionDecision>(
+          req.options && req.options.length > 0 ? req.options : ['reject'],
+        )
+        const targetPaths =
+          req.target_paths && req.target_paths.length > 0
+            ? req.target_paths
+            : req.file
+              ? [req.file]
+              : []
+        const fullDetailText = req.command || req.detail || ''
+        const showDetailBlock =
+          Boolean(fullDetailText) &&
+          (Boolean(req.command) || targetPaths.length !== 1 || fullDetailText !== targetPaths[0])
+        const isLongDetail =
+          fullDetailText.length > 220 || fullDetailText.split('\n').length > 4
+        const isExpanded = Boolean(expandedIds[req.request_id])
+
+        return (
+          <div
+            key={req.request_id}
+            data-testid="permission-approval-card"
+            role="group"
+            aria-label={kindLabel(req.kind)}
+            className="rounded-xl border border-amber-500/45 bg-[var(--pw-bg-elevated)] shadow-md p-3 space-y-2 text-xs"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                <ShieldAlert className="w-4 h-4 shrink-0 text-amber-500" />
+                <span className="font-semibold text-[13px] text-[var(--pw-text-primary)] truncate">
+                  {kindLabel(req.kind)}
+                </span>
+                <span className="px-1.5 py-0.5 rounded bg-[var(--pw-bg-subtle)] border border-[var(--pw-border)] font-mono text-[11px] text-[var(--pw-text-muted)] shrink-0">
+                  {req.tool_name}
+                </span>
+                {req.sensitive_redacted && (
+                  <span
+                    data-testid="permission-redacted-badge"
+                    className="px-1.5 py-0.5 rounded bg-amber-500/12 border border-amber-500/35 text-[10.5px] font-medium text-amber-700 dark:text-amber-300 shrink-0"
+                  >
+                    敏感信息已脱敏
+                  </span>
+                )}
+              </div>
+              {req.provider && (
+                <span className="font-mono text-[11px] text-[var(--pw-text-muted)] shrink-0">
+                  {req.provider}
+                </span>
+              )}
+            </div>
+
+            <div className="rounded-lg border border-[var(--pw-border)] bg-[var(--pw-bg-surface)] px-2.5 py-2 space-y-1.5">
+              {req.cwd && (
+                <div
+                  data-testid="permission-cwd"
+                  className="font-mono text-[11px] text-[var(--pw-text-muted)] break-all"
+                >
+                  工作目录: <span className="text-[var(--pw-text-secondary)]">{req.cwd}</span>
+                </div>
+              )}
+
+              {targetPaths.length > 0 && (
+                <div
+                  data-testid="permission-target-paths"
+                  className="space-y-0.5 max-h-24 overflow-y-auto"
+                >
+                  {targetPaths.map((tp, idx) => (
+                    <div
+                      key={`${tp}_${idx}`}
+                      className="inline-flex items-start gap-1 font-mono text-[11.5px] text-[var(--pw-text-primary)] break-all w-full"
+                    >
+                      <FileCode2 className="w-3.5 h-3.5 shrink-0 text-[var(--pw-text-muted)] mt-0.5" />
+                      <span>{tp}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {showDetailBlock && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--pw-text-muted)]">
+                    <span>{req.command ? '完整命令' : '完整详情'}</span>
+                    <div className="flex items-center gap-1.5">
+                      {isLongDetail && (
+                        <button
+                          type="button"
+                          data-testid="permission-expand-toggle"
+                          onClick={() =>
+                            setExpandedIds((prev) => ({
+                              ...prev,
+                              [req.request_id]: !prev[req.request_id],
+                            }))
+                          }
+                          className="px-1.5 py-0.5 rounded hover:bg-[var(--pw-bg-hover)] text-[var(--pw-text-secondary)]"
+                        >
+                          {isExpanded ? '收起' : '展开全部'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        data-testid="permission-copy-btn"
+                        onClick={() => void handleCopyDetail(req.request_id, fullDetailText)}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--pw-bg-hover)] text-[var(--pw-text-secondary)]"
+                      >
+                        {copiedId === req.request_id ? (
+                          <Check className="w-3 h-3 text-emerald-500" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                        <span>{copiedId === req.request_id ? '已复制' : '复制'}</span>
+                      </button>
+                    </div>
+                  </div>
+                  <pre
+                    data-testid="permission-full-detail"
+                    className={`font-mono text-[11.5px] text-[var(--pw-text-secondary)] whitespace-pre-wrap break-all leading-relaxed overflow-y-auto m-0 ${
+                      isExpanded ? 'max-h-[420px]' : 'max-h-36'
+                    }`}
+                  >
+                    {fullDetailText}
+                  </pre>
+                </div>
+              )}
+            </div>
+
+            {req.reason && (
+              <p className="text-[11.5px] text-[var(--pw-text-muted)] leading-4 break-words">
+                触发原因：{req.reason}
+              </p>
+            )}
+
+            <div className="flex items-center justify-end gap-1.5 flex-wrap pt-0.5">
+              {allowedOptions.has('reject') && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleClick(req, 'reject')}
+                  className="px-2.5 py-1 rounded-lg border border-[var(--pw-border-strong)] bg-[var(--pw-bg-surface)] hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400 text-[var(--pw-text-secondary)] font-medium disabled:opacity-40 transition-colors"
+                >
+                  拒绝
+                </button>
+              )}
+              {allowedOptions.has('allow_session') && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleClick(req, 'allow_session')}
+                  className="px-2.5 py-1 rounded-lg border border-[var(--pw-border-strong)] bg-[var(--pw-bg-subtle)] hover:bg-[var(--pw-bg-hover)] text-[var(--pw-text-primary)] font-medium disabled:opacity-40 transition-colors"
+                >
+                  本会话允许
+                </button>
+              )}
+              {allowedOptions.has('allow_once') && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleClick(req, 'allow_once')}
+                  className="px-3 py-1 rounded-lg bg-[var(--pw-accent)] text-[var(--pw-accent-fg)] font-medium hover:opacity-90 disabled:opacity-40 transition-opacity"
+                >
+                  允许一次
+                </button>
+              )}
+            </div>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
 interface AgentComposerProps {
   providers: ProviderInfo[]
   currentProvider?: ProviderInfo
@@ -819,6 +1117,7 @@ interface AgentComposerProps {
   effort: string
   effortOptions: { value: string; label: string; description: string }[]
   mode: 'edit' | 'ask'
+  permissionMode: PermissionMode
   running: boolean
   queuedMessages: QueuedAgentMessage[]
   contextChip: SelectionContext | null
@@ -836,6 +1135,7 @@ interface AgentComposerProps {
   onChangeModel: (model: string) => void
   onChangeEffort: (effort: string) => void
   onChangeMode: (mode: 'edit' | 'ask') => void
+  onChangePermissionMode?: (mode: PermissionMode) => void
   onClearContext: () => void
   onNewSession: () => void
   onSend: (prompt: string, markIds: number[], attachments?: ChatAttachment[]) => boolean
@@ -860,6 +1160,7 @@ const AgentComposer = memo(function AgentComposer({
   effort,
   effortOptions,
   mode,
+  permissionMode,
   running,
   queuedMessages,
   contextChip,
@@ -877,6 +1178,7 @@ const AgentComposer = memo(function AgentComposer({
   onChangeModel,
   onChangeEffort,
   onChangeMode,
+  onChangePermissionMode,
   onClearContext,
   onNewSession,
   onSend,
@@ -1684,6 +1986,16 @@ const AgentComposer = memo(function AgentComposer({
               maxLabelWidth="max-w-[84px]"
               title="模型推理强度（随当前模型动态适配）"
             />
+            {onChangePermissionMode && (
+              <SelectMenu
+                value={permissionMode}
+                options={PERMISSION_MODE_OPTIONS}
+                onChange={(val) => onChangePermissionMode(val as PermissionMode)}
+                side="top"
+                maxLabelWidth="max-w-[78px]"
+                title="切换权限审批策略（智能审批 / 严格沙盒）"
+              />
+            )}
           </div>
 
           <div className="flex items-center gap-1.5 ml-auto">
@@ -2042,6 +2354,8 @@ export const AgentPane = memo(function AgentPane({
   selectedModel,
   effort,
   mode,
+  permissionMode = 'workspace-auto',
+  pendingPermissions = EMPTY_PERMISSIONS_ARRAY,
   running,
   messages,
   queuedMessages = EMPTY_QUEUED_ARRAY,
@@ -2062,6 +2376,8 @@ export const AgentPane = memo(function AgentPane({
   onChangeModel,
   onChangeEffort,
   onChangeMode,
+  onChangePermissionMode,
+  onReplyPermission,
   onClearContext,
   onNewSession,
   onSend,
@@ -2281,8 +2597,13 @@ export const AgentPane = memo(function AgentPane({
         ))}
       </div>
 
-      {/* Collapsible Batch Marks Queue + Isolated Composer & Telemetry Bar */}
+      {/* Collapsible Batch Marks Queue + Interactive Permission Approval Card + Isolated Composer */}
       <div className="shrink-0 p-3 pt-1 space-y-2 relative">
+        <PermissionApprovalStack
+          requests={pendingPermissions}
+          onReply={onReplyPermission}
+        />
+
         <MarksQueue
           marks={marks}
           activeMarkId={activeMarkId}
@@ -2301,6 +2622,7 @@ export const AgentPane = memo(function AgentPane({
           effort={effort}
           effortOptions={effortOptions}
           mode={mode}
+          permissionMode={permissionMode}
           running={running}
           queuedMessages={queuedMessages}
           contextChip={contextChip}
@@ -2318,6 +2640,7 @@ export const AgentPane = memo(function AgentPane({
           onChangeModel={onChangeModel}
           onChangeEffort={onChangeEffort}
           onChangeMode={onChangeMode}
+          onChangePermissionMode={onChangePermissionMode}
           onClearContext={onClearContext}
           onNewSession={onNewSession}
           onSend={onSend}

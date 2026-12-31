@@ -22,7 +22,7 @@ jobs:
       - run: python scripts/check_versions.py
       - run: node --check desktop/main.js
       - run: node --check desktop/preload.js
-      - run: python -c "from scripts.regression import backend,ROOT; assert all(backend(ROOT / name) for name in ['test_reading_release.py', 'test_updater.py', 'test_performance_optimizations.py', 'test_agent_control_engine.py', 'test_phase2_controls.py'])"
+      - run: python -c "from scripts.regression import backend,ROOT; assert all(backend(ROOT / name) for name in ['test_reading_release.py', 'test_updater.py', 'test_performance_optimizations.py', 'test_agent_control_engine.py', 'test_phase2_controls.py', 'test_architecture_remediation.py'])"
       - run: npm ci
         working-directory: frontend
       - run: npm test

@@ -1,13 +1,15 @@
-"""OpenAI-compatible API revision provider with live /v1/models discovery and session token accounting."""
+"""OpenAI-compatible API revision provider with live /v1/models discovery, multimodal vision support,
+privacy path stripping, and session token accounting."""
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
 import httpx
 
@@ -18,6 +20,7 @@ from app.models.schemas import (
     ReasoningEffortOption,
 )
 from app.services.agents.base import EventCallback, ProviderAdapter, ProviderTurnResult
+from app.services.attachments import MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_TURN, detect_image_magic
 from app.services.project import atomic_write_text
 from app.services.settings_store import SettingsStore
 
@@ -37,6 +40,142 @@ Rules:
 - If MODE = ASK, set "edits": [] and put the answer in "summary".
 - For MODE = EDIT, produce minimal, verbatim search/replace edits preserving \\label, \\cite, and custom macros.
 - Output JSON ONLY without extra prose outside the JSON block."""
+
+_TEXT_ONLY_MODEL_RE = re.compile(
+    r"(?:^|[/:-])(?:deepseek-(?:chat|reasoner|coder|v\d|r\d)|qwen[\d.]*-coder|o1-mini|o3-mini|codestral|starcoder|text-embedding)(?:$|[/:-])",
+    re.IGNORECASE,
+)
+_VISION_MODEL_RE = re.compile(
+    r"(?:^|[/:-])(?:gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|gpt-4-turbo|gpt-4-vision|o1|o3|o4-mini|"
+    r"claude-3|claude-4|claude-(?:sonnet|opus|haiku)|gemini-|qwen[\d.]*-?vl|qvq|glm-4v|"
+    r"pixtral|llava|internvl|minicpm-v|step-1v|kimi-vl|vision|vl)(?:$|[/._:-]|\d)",
+    re.IGNORECASE,
+)
+_MAX_TOTAL_REMOTE_IMAGES = MAX_ATTACHMENTS_PER_TURN + 4
+
+
+def model_supports_vision(model_id: str, model_meta: Optional[Dict[str, Any]] = None) -> bool:
+    """Conservatively classify whether an OpenAI-compatible model supports image_url multimodal blocks."""
+    if isinstance(model_meta, dict):
+        caps = model_meta.get("capabilities")
+        if isinstance(caps, dict) and isinstance(caps.get("vision"), bool):
+            return bool(caps["vision"])
+        arch = model_meta.get("architecture")
+        if isinstance(arch, dict):
+            modalities = arch.get("input_modalities") or arch.get("modality") or ""
+            if isinstance(modalities, list) and any(str(m).lower() == "image" for m in modalities):
+                return True
+            if isinstance(modalities, str) and "image" in modalities.lower():
+                return True
+        if isinstance(model_meta.get("vision"), bool):
+            return bool(model_meta["vision"])
+
+    mid = (model_id or "").strip().lower()
+    if not mid:
+        return False
+    if _TEXT_ONLY_MODEL_RE.search(mid):
+        return False
+    if _VISION_MODEL_RE.search(mid):
+        return True
+    return False
+
+
+def _sanitize_remote_text(
+    text: str,
+    *,
+    cwd: Path,
+    orig_root_dir: Optional[Path] = None,
+) -> str:
+    """Strip local absolute paths, usernames, and staging directories before sending text to remote HTTP APIs."""
+    if not text:
+        return ""
+    cleaned = text
+    roots: List[Tuple[Path, str]] = []
+    if cwd is not None:
+        roots.append((cwd.resolve(), ""))
+    if orig_root_dir is not None:
+        orig_res = orig_root_dir.resolve()
+        roots.append((orig_res / ".paper-workbench" / "attachments", "attachments"))
+        roots.append((orig_res / ".paper-workbench" / "mark_thumbs", "mark_thumbs"))
+        roots.append((orig_res / ".paper-workbench", ".paper-workbench"))
+        roots.append((orig_res, ""))
+    # Longest prefixes first so staging/subpaths strip before orig_root_dir
+    roots.sort(key=lambda pair: len(str(pair[0])), reverse=True)
+    for root_path, replacement in roots:
+        for variant in (str(root_path), root_path.as_posix()):
+            if not variant:
+                continue
+            for sep in ("\\", "/"):
+                pref = variant.rstrip("\\/") + sep
+                cleaned = re.sub(
+                    re.escape(pref),
+                    f"{replacement}/" if replacement else "",
+                    cleaned,
+                    flags=re.IGNORECASE,
+                )
+            cleaned = re.sub(
+                re.escape(variant),
+                replacement or "<workspace>",
+                cleaned,
+                flags=re.IGNORECASE,
+            )
+
+    home = Path.home().resolve()
+    for variant in (str(home), home.as_posix()):
+        if variant and len(variant) > 3:
+            cleaned = re.sub(re.escape(variant), "~", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def _encode_validated_remote_images(
+    image_paths: Sequence[Path],
+    *,
+    cwd: Path,
+    orig_root_dir: Optional[Path] = None,
+    max_images: int = _MAX_TOTAL_REMOTE_IMAGES,
+) -> List[Dict[str, Any]]:
+    """Validate path boundaries, magic bytes, and size limits, then build OpenAI image_url blocks."""
+    allowed_dirs: List[Path] = []
+    for base in (orig_root_dir, cwd):
+        if base is None:
+            continue
+        wb = (base.resolve() / ".paper-workbench").resolve()
+        allowed_dirs.append((wb / "attachments").resolve())
+        allowed_dirs.append((wb / "mark_thumbs").resolve())
+
+    blocks: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw_p in image_paths:
+        if len(blocks) >= max_images:
+            break
+        try:
+            p = Path(raw_p).resolve()
+        except OSError:
+            continue
+        key = str(p).lower()
+        if key in seen or not p.exists() or not p.is_file():
+            continue
+        if allowed_dirs and not any(ad in p.parents for ad in allowed_dirs):
+            continue
+        try:
+            raw_bytes = p.read_bytes()
+        except OSError:
+            continue
+        if not raw_bytes or len(raw_bytes) > MAX_ATTACHMENT_BYTES:
+            continue
+        try:
+            mime, _ext = detect_image_magic(raw_bytes)
+        except ValueError:
+            continue
+        seen.add(key)
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        blocks.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime};base64,{b64}"},
+            }
+        )
+    return blocks
 
 
 def _extract_json_object(text: str) -> Dict[str, Any]:
@@ -71,8 +210,9 @@ class OpenAICompatibleAdapter(ProviderAdapter):
     def __init__(self, settings_store: SettingsStore) -> None:
         self._store = settings_store
         self._cancelled: set[str] = set()
-        self._active_steers: Dict[str, Callable[[str, Sequence[Path]], Awaitable[bool]]] = {}
+        self._active_steers: Dict[str, Callable[..., Awaitable[bool]]] = {}
         self._cached_models: List[ProviderModelOption] = []
+        self._cached_model_meta: Dict[str, Dict[str, Any]] = {}
         self._cached_models_ts: float = 0.0
         self.session_input_tokens: int = 0
         self.session_output_tokens: int = 0
@@ -98,9 +238,11 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             ReasoningEffortOption(effort="high", label="深度 (High)"),
         ]
         out: List[ProviderModelOption] = []
+        meta_map: Dict[str, Dict[str, Any]] = {}
         for item in data[:40]:
             if isinstance(item, dict) and item.get("id"):
                 mid = str(item["id"])
+                meta_map[mid] = item
                 out.append(
                     ProviderModelOption(
                         id=mid,
@@ -111,6 +253,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                         context_window=128000,
                     )
                 )
+        self._cached_model_meta = meta_map
         return out
 
     async def probe(self, force_refresh: bool = False) -> ProviderInfo:
@@ -188,11 +331,38 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         turn_id: str,
         prompt: str,
         image_paths: Sequence[Path] = (),
+        *,
+        explicit_image_paths: Optional[Sequence[Path]] = None,
+        mark_thumb_paths: Optional[Sequence[Path]] = None,
     ) -> bool:
         fn = self._active_steers.get(turn_id)
         if fn is None:
             return False
-        return await fn(prompt, image_paths)
+        return await fn(
+            prompt,
+            image_paths,
+            explicit_image_paths=explicit_image_paths,
+            mark_thumb_paths=mark_thumb_paths,
+        )
+
+    @staticmethod
+    def _split_legacy_images(
+        image_paths: Optional[Sequence[Path]],
+        explicit_image_paths: Optional[Sequence[Path]],
+        mark_thumb_paths: Optional[Sequence[Path]],
+    ) -> Tuple[List[Path], List[Path]]:
+        if explicit_image_paths is not None or mark_thumb_paths is not None:
+            return list(explicit_image_paths or ()), list(mark_thumb_paths or ())
+        explicit: List[Path] = []
+        thumbs: List[Path] = []
+        for raw_p in image_paths or ():
+            p = Path(raw_p)
+            parts_low = [part.lower() for part in p.parts]
+            if "mark_thumbs" in parts_low:
+                thumbs.append(p)
+            else:
+                explicit.append(p)
+        return explicit, thumbs
 
     async def run_turn(
         self,
@@ -205,6 +375,9 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         session_id: Optional[str] = None,
         read_only: bool = False,
         image_paths: Optional[Sequence[Path]] = None,
+        explicit_image_paths: Optional[Sequence[Path]] = None,
+        mark_thumb_paths: Optional[Sequence[Path]] = None,
+        orig_root_dir: Optional[Path] = None,
         emit: EventCallback,
     ) -> ProviderTurnResult:
         self._cancelled.discard(turn_id)
@@ -217,6 +390,46 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             )
 
         chosen_model = model or default_model
+        supports_vision = model_supports_vision(chosen_model, self._cached_model_meta.get(chosen_model))
+        explicit_imgs, thumb_imgs = self._split_legacy_images(
+            image_paths, explicit_image_paths, mark_thumb_paths
+        )
+
+        if explicit_imgs and not supports_vision:
+            return ProviderTurnResult(
+                ok=False,
+                error=(
+                    f"当前自定义模型 `{chosen_model}` 不支持视觉输入，无法处理附带的图片附件；"
+                    "请切换支持视觉的多模态模型（如 gpt-4o / claude-sonnet / gemini）或移除图片附件后重试。"
+                ),
+                stop_reason="error",
+            )
+
+        encoded_image_blocks: List[Dict[str, Any]] = []
+        if explicit_imgs or thumb_imgs:
+            if supports_vision:
+                encoded_image_blocks = _encode_validated_remote_images(
+                    [*explicit_imgs, *thumb_imgs],
+                    cwd=cwd,
+                    orig_root_dir=orig_root_dir,
+                )
+                if explicit_imgs and not encoded_image_blocks:
+                    return ProviderTurnResult(
+                        ok=False,
+                        error="附带的图片附件校验失败（文件不存在、超过 8 MiB、越界或非合法 PNG/JPEG/WebP 格式），已中止发送。",
+                        stop_reason="error",
+                    )
+            elif thumb_imgs:
+                await emit(
+                    "tool_result",
+                    {
+                        "name": "multimodal_notice",
+                        "kind": "other",
+                        "status": "done",
+                        "detail": f"当前纯文本模型 {chosen_model} 已自动省略 PDF 批注缩略图，将仅基于 LaTeX 源码上下文处理批注。",
+                    },
+                )
+
         url = f"{base_url}/chat/completions" if base_url.endswith("/v1") else f"{base_url}/v1/chat/completions"
 
         file_refs = sorted(set(re.findall(r"File:\s*`?([^\s`\n]+\.(?:tex|bib))`?", prompt)))
@@ -228,29 +441,75 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 if len(content) <= 24000:
                     attached_files.append(f"=== FULL FILE {rel} ===\n{content}")
 
-        full_user_prompt = prompt
+        full_user_prompt = _sanitize_remote_text(prompt, cwd=cwd, orig_root_dir=orig_root_dir)
         if attached_files:
             full_user_prompt += "\n\n[Staging File Snapshots]\n" + "\n\n".join(attached_files)
 
         await emit("tool_call", {"name": "openai_compat_call", "detail": f"请求 {chosen_model} 生成精准改稿补丁..."})
 
-        messages: List[Dict[str, str]] = [
+        user_content: Any = (
+            [{"type": "text", "text": full_user_prompt}, *encoded_image_blocks]
+            if encoded_image_blocks
+            else full_user_prompt
+        )
+        messages: List[Dict[str, Any]] = [
             {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user", "content": full_user_prompt},
+            {"role": "user", "content": user_content},
         ]
-        steer_queue: asyncio.Queue[str] = asyncio.Queue()
+        steer_queue: asyncio.Queue[Tuple[str, List[Dict[str, Any]]]] = asyncio.Queue()
         active_req_task: List[Optional[asyncio.Task[Any]]] = [None]
 
-        async def _do_steer(steer_prompt: str, _imgs: Sequence[Path]) -> bool:
+        async def _do_steer(
+            steer_prompt: str,
+            steer_imgs: Sequence[Path] = (),
+            *,
+            explicit_image_paths: Optional[Sequence[Path]] = None,
+            mark_thumb_paths: Optional[Sequence[Path]] = None,
+        ) -> bool:
             if turn_id in self._cancelled:
                 return False
-            await steer_queue.put(steer_prompt)
+            s_explicit, s_thumbs = self._split_legacy_images(
+                steer_imgs, explicit_image_paths, mark_thumb_paths
+            )
+            if s_explicit and not supports_vision:
+                raise ValueError(
+                    f"当前自定义模型 `{chosen_model}` 不支持视觉输入，无法在实时引导中附带图片附件。"
+                )
+            s_blocks: List[Dict[str, Any]] = []
+            if supports_vision and (s_explicit or s_thumbs):
+                s_blocks = _encode_validated_remote_images(
+                    [*s_explicit, *s_thumbs],
+                    cwd=cwd,
+                    orig_root_dir=orig_root_dir,
+                )
+                if s_explicit and not s_blocks:
+                    raise ValueError("实时引导附带的图片校验失败，已阻止发送。")
+            sanitized_steer = _sanitize_remote_text(steer_prompt, cwd=cwd, orig_root_dir=orig_root_dir)
+            await steer_queue.put((sanitized_steer, s_blocks))
             cur = active_req_task[0]
             if cur is not None and not cur.done():
                 cur.cancel()
             return True
 
         self._active_steers[turn_id] = _do_steer
+
+        def _drain_steer_message() -> Optional[Dict[str, Any]]:
+            steered_parts: List[str] = []
+            steered_img_blocks: List[Dict[str, Any]] = []
+            while not steer_queue.empty():
+                s_txt, s_imgs = steer_queue.get_nowait()
+                if s_txt.strip():
+                    steered_parts.append(s_txt.strip())
+                steered_img_blocks.extend(s_imgs)
+            if not steered_parts and not steered_img_blocks:
+                return None
+            text_body = "[Mid-turn Steer Guidance]\n" + ("\n\n".join(steered_parts) or "请结合附带截图调整修改。")
+            if steered_img_blocks:
+                return {
+                    "role": "user",
+                    "content": [{"type": "text", "text": text_body}, *steered_img_blocks[:_MAX_TOTAL_REMOTE_IMAGES]],
+                }
+            return {"role": "user", "content": text_body}
 
         in_tok = 0
         out_tok = 0
@@ -306,19 +565,9 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                     except asyncio.CancelledError:
                         if turn_id in self._cancelled or steer_queue.empty():
                             raise
-                        # Interrupted cleanly by steer(): drain guidance and re-request seamlessly
-                        steered_parts: List[str] = []
-                        while not steer_queue.empty():
-                            s_txt = steer_queue.get_nowait().strip()
-                            if s_txt:
-                                steered_parts.append(s_txt)
-                        if steered_parts:
-                            messages.append(
-                                {
-                                    "role": "user",
-                                    "content": "[Mid-turn Steer Guidance]\n" + "\n\n".join(steered_parts),
-                                }
-                            )
+                        steer_msg = _drain_steer_message()
+                        if steer_msg is not None:
+                            messages.append(steer_msg)
                             await emit("tool_call", {"name": "steer", "detail": "已注入实时引导，重新生成改稿补丁..."})
                         continue
                     finally:
@@ -366,19 +615,10 @@ class OpenAICompatibleAdapter(ProviderAdapter):
 
                     # Preserve completed step in conversation and continue with steered guidance
                     messages.append({"role": "assistant", "content": raw_reply})
-                    steered_parts = []
-                    while not steer_queue.empty():
-                        s_txt = steer_queue.get_nowait().strip()
-                        if s_txt:
-                            steered_parts.append(s_txt)
-                    if not steered_parts:
+                    steer_msg = _drain_steer_message()
+                    if steer_msg is None:
                         break
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": "[Mid-turn Steer Guidance]\n" + "\n\n".join(steered_parts),
-                        }
-                    )
+                    messages.append(steer_msg)
                     await emit("tool_call", {"name": "steer", "detail": "已注入实时引导，继续在当前轮次补充修改..."})
         except asyncio.CancelledError:
             raise

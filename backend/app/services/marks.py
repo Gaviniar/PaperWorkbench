@@ -7,6 +7,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from rapidfuzz import fuzz
 
+from app.config import WORKBENCH_DIR_NAME
+from app.db import DatabaseClosedError
 from app.services.project import ProjectManager, WorkspaceSession
 from app.services.synctex import forward_sync
 
@@ -115,12 +117,15 @@ async def reanchor_open_marks(
         return []
     cfg = sess.config
     db = sess.db
-    synctex = project.synctex
+    synctex = sess.synctex or project.synctex
     blocks_snapshot = list(project.blocks)
     doc_rev = project.doc_revision
     assert synctex is not None
 
-    open_marks = db.list_marks(status="open")
+    try:
+        open_marks = db.list_marks(status="open")
+    except DatabaseClosedError:
+        return []
     if not open_marks:
         return []
 
@@ -191,6 +196,22 @@ async def reanchor_open_marks(
     return updated_marks
 
 
+def _resolve_mark_thumbnail_path(root_dir: Path, raw_tp: str) -> Optional[Path]:
+    """Resolve a mark thumbnail path under .paper-workbench/ or project root safely."""
+    raw = str(raw_tp or "").strip()
+    if not raw:
+        return None
+    root_res = root_dir.resolve()
+    wb_res = (root_res / WORKBENCH_DIR_NAME).resolve()
+    p = Path(raw)
+    candidates = [p.resolve()] if p.is_absolute() else [(wb_res / p).resolve(), (root_res / p).resolve()]
+    for cand in candidates:
+        in_root = cand == root_res or root_res in cand.parents
+        if in_root and cand.exists() and cand.is_file():
+            return cand
+    return None
+
+
 def collect_mark_image_paths(
     marks: Sequence[Dict[str, Any]],
     root_dir: Path,
@@ -199,25 +220,21 @@ def collect_mark_image_paths(
     out: List[Tuple[int, Path]] = []
     seen: set[str] = set()
     for m in marks:
-        raw_tp = str(m.get("thumbnail_path") or "").strip()
-        if not raw_tp:
+        p = _resolve_mark_thumbnail_path(root_dir, str(m.get("thumbnail_path") or ""))
+        if p is None:
             continue
-        p = Path(raw_tp)
-        if not p.is_absolute():
-            p = (root_dir / p).resolve()
-        else:
-            p = p.resolve()
-        if p.exists() and p.is_file():
-            key = str(p).lower()
-            if key not in seen:
-                seen.add(key)
-                out.append((int(m.get("mark_no") or 0), p))
+        key = str(p).lower()
+        if key not in seen:
+            seen.add(key)
+            out.append((int(m.get("mark_no") or 0), p))
     return out
 
 
 def compose_batch_marks_checklist(
     marks: Sequence[Dict[str, Any]],
     root_dir: Path,
+    *,
+    include_local_paths: bool = True,
 ) -> str:
     """Group marks by file, sort by start_line, and emit a structured Checklist prompt."""
     if not marks:
@@ -248,15 +265,12 @@ def compose_batch_marks_checklist(
             if not anchor and file_lines:
                 anchor = "\n".join(file_lines[max(0, s_line - 1) : min(len(file_lines), e_line)])
             thumb_line = ""
-            raw_tp = str(m.get("thumbnail_path") or "").strip()
-            if raw_tp:
-                tp = Path(raw_tp)
-                if not tp.is_absolute():
-                    tp = (root_dir / tp).resolve()
-                else:
-                    tp = tp.resolve()
-                if tp.exists() and tp.is_file():
+            tp = _resolve_mark_thumbnail_path(root_dir, str(m.get("thumbnail_path") or ""))
+            if tp is not None:
+                if include_local_paths:
                     thumb_line = f"  - Visual Crop Screenshot: `{tp}`\n"
+                else:
+                    thumb_line = f"  - Visual Crop Screenshot: [attached image for Mark #{m['mark_no']}]\n"
             sections.append(
                 f"- [ ] **Mark #{m['mark_no']}** (Lines {s_line}-{e_line}, source: {m['source']}){stale_tag}\n"
                 f"  - Instruction: {m['instruction']}\n"

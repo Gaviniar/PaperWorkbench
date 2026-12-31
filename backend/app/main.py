@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from watchfiles import Change, awatch
 
 from app.config import DEFAULT_DEMO_DIR, WORKBENCH_DIR_NAME, get_bundle_root, get_writable_demo_dir
+from app.db import DatabaseClosedError
 from app.models.schemas import (
     ActiveSelectionState,
     AgentTurnRequest,
@@ -43,6 +44,7 @@ from app.models.schemas import (
     McpProposeEditRequest,
     McpProposeEditResponse,
     McpReadContextRequest,
+    PermissionReplyRequest,
     ProjectInfoResponse,
     ProjectOpenRequest,
     ProjectSettingsUpdate,
@@ -73,7 +75,13 @@ from app.services.marks import compose_batch_marks_checklist, enrich_marks_for_m
 from app.services.orchestrator import AgentOrchestrator, TurnStateError
 from app.services.paper_checker import run_static_paper_checks
 from app.services.process_utils import build_clean_env, decode_process_output, resolve_command
-from app.services.project import ProjectManager, WorkspaceSession, atomic_write_text, sha256_file
+from app.services.project import (
+    ProjectManager,
+    WorkspaceSession,
+    WorkspaceSwitchedError,
+    atomic_write_text,
+    sha256_file,
+)
 from app.services.settings_store import (
     ProjectsRegistry,
     SettingsStore,
@@ -195,7 +203,8 @@ async def _stop_file_watcher() -> None:
     _watcher_stop_event = None
 
 
-async def _run_file_watcher(root_dir: Path, stop_event: asyncio.Event) -> None:
+async def _run_file_watcher(session: WorkspaceSession, stop_event: asyncio.Event) -> None:
+    root_dir = session.config.root_dir.resolve()
     try:
         async for changes in awatch(
             root_dir,
@@ -203,9 +212,7 @@ async def _run_file_watcher(root_dir: Path, stop_event: asyncio.Event) -> None:
             stop_event=stop_event,
             watch_filter=_watch_filter,
         ):
-            if stop_event.is_set():
-                break
-            if project_manager.config is None or project_manager.config.root_dir.resolve() != root_dir.resolve():
+            if stop_event.is_set() or not project_manager.is_session_current(session):
                 break
             if project_manager.is_recent_internal_write(1.0):
                 continue
@@ -213,7 +220,7 @@ async def _run_file_watcher(root_dir: Path, stop_event: asyncio.Event) -> None:
             changed_rels: List[str] = []
             for _chg, raw_path in changes:
                 try:
-                    rel = Path(raw_path).resolve().relative_to(root_dir.resolve()).as_posix()
+                    rel = Path(raw_path).resolve().relative_to(root_dir).as_posix()
                 except ValueError:
                     continue
                 if rel not in changed_rels:
@@ -221,16 +228,32 @@ async def _run_file_watcher(root_dir: Path, stop_event: asyncio.Event) -> None:
 
             if not changed_rels:
                 continue
+            if not project_manager.is_session_current(session):
+                break
 
             rev = project_manager.bump_revision()
-            await project_manager.refresh_structure_async()
             try:
-                await reanchor_open_marks(project_manager)
+                await project_manager.refresh_structure_async(session=session)
+            except (WorkspaceSwitchedError, DatabaseClosedError):
+                break
+            if not project_manager.is_session_current(session):
+                break
+            try:
+                await reanchor_open_marks(project_manager, session=session)
+            except (WorkspaceSwitchedError, DatabaseClosedError):
+                break
             except Exception:
                 pass
+            if not project_manager.is_session_current(session):
+                break
             await ws_hub.broadcast(
                 "project_files_changed",
-                {"files": changed_rels, "doc_revision": rev},
+                {
+                    "files": changed_rels,
+                    "doc_revision": rev,
+                    "workspace_id": session.workspace_id,
+                    "project_root": str(session.config.root_dir),
+                },
             )
     except asyncio.CancelledError:
         pass
@@ -238,13 +261,16 @@ async def _run_file_watcher(root_dir: Path, stop_event: asyncio.Event) -> None:
         pass
 
 
-async def _restart_file_watcher(root_dir: Path) -> None:
+async def _restart_file_watcher(root_dir: Path, session: Optional[WorkspaceSession] = None) -> None:
     global _watcher_task, _watcher_stop_event
     await _stop_file_watcher()
     if not root_dir.exists() or not root_dir.is_dir():
         return
+    bound_session = session or project_manager.session
+    if bound_session is None:
+        return
     _watcher_stop_event = asyncio.Event()
-    _watcher_task = asyncio.create_task(_run_file_watcher(root_dir.resolve(), _watcher_stop_event))
+    _watcher_task = asyncio.create_task(_run_file_watcher(bound_session, _watcher_stop_event))
 
 
 @asynccontextmanager
@@ -283,6 +309,22 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Paper Workbench API", version=get_current_version(), lifespan=lifespan)
+
+
+@app.exception_handler(DatabaseClosedError)
+async def _handle_db_closed(_request: Request, _exc: DatabaseClosedError) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={"detail": "工程已切换，旧工作区数据库已关闭，请重新加载快照。"},
+    )
+
+
+@app.exception_handler(WorkspaceSwitchedError)
+async def _handle_workspace_switched(_request: Request, _exc: WorkspaceSwitchedError) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={"detail": "工程已切换，请重新加载当前工作区。"},
+    )
 
 app.add_middleware(
     CORSMiddleware,
@@ -440,19 +482,17 @@ async def get_project_info() -> ProjectInfoResponse:
     return project_manager.get_info()
 
 
-def _get_last_undoable_payload() -> Dict[str, Any]:
-    project_manager.ensure_open()
-    assert project_manager.db is not None
-    row = project_manager.db.get_last_undoable_turn()
+def _get_last_undoable_payload(session: Optional[WorkspaceSession] = None) -> Dict[str, Any]:
+    sess = session or project_manager.current_session()
+    row = sess.db.get_last_undoable_turn()
     if not row:
         return {"available": False, "turn": None}
     backups = json.loads(row.get("backup_files_json") or "{}")
-    session = project_manager.current_session()
     return {
         "available": True,
         "turn": {
-            "workspace_id": session.workspace_id,
-            "project_root": str(session.config.root_dir),
+            "workspace_id": sess.workspace_id,
+            "project_root": str(sess.config.root_dir),
             "accept_seq": row["accept_seq"],
             "turn_id": row["turn_id"],
             "provider": row["provider"],
@@ -466,26 +506,33 @@ def _get_last_undoable_payload() -> Dict[str, Any]:
 
 @app.get("/api/workspace/snapshot")
 async def get_workspace_snapshot() -> Dict[str, Any]:
-    """Single-round-trip aggregated workspace payload for initial boot and project refreshes."""
-    cfg = project_manager.ensure_open()
-    assert project_manager.db is not None
-    await project_manager.refresh_structure_async()
-    text_sig = await asyncio.to_thread(project_manager._compute_text_signature, cfg.root_dir)
-    info = project_manager.get_info(_text_sig=text_sig)
-    blocks = project_manager.get_block_views()
-    marks = [MarkItem(**r).model_dump() for r in project_manager.db.list_marks(status="active")]
+    """Single-round-trip aggregated workspace payload bound atomically to a single WorkspaceSession."""
+    session = project_manager.current_session()
     try:
-        summary = project_manager.read_summary()
-    except UnicodeDecodeError:
-        summary = ""
-    bib_entries = project_manager.list_bib_entries(_text_sig=text_sig)
-    figures = await asyncio.to_thread(project_manager.list_figure_assets)
-    sessions = project_manager.db.list_sessions()
-    last_undoable = _get_last_undoable_payload()
+        blocks, macros, text_sig = await project_manager.refresh_structure_async(session=session)
+        if not project_manager.is_session_current(session):
+            raise WorkspaceSwitchedError("Workspace switched during snapshot structure refresh.")
+        figures = await asyncio.to_thread(project_manager.list_figure_assets, session)
+        if not project_manager.is_session_current(session):
+            raise WorkspaceSwitchedError("Workspace switched during snapshot asset scan.")
+        info = project_manager.get_info(_text_sig=text_sig, session=session, macros=macros)
+        block_views = project_manager.get_block_views(session=session, blocks=blocks)
+        marks = [MarkItem(**r).model_dump() for r in session.db.list_marks(status="active")]
+        try:
+            summary = project_manager.read_summary(session=session)
+        except UnicodeDecodeError:
+            summary = ""
+        bib_entries = project_manager.list_bib_entries(_text_sig=text_sig, session=session)
+        sessions = session.db.list_sessions()
+        last_undoable = _get_last_undoable_payload(session=session)
+        if not project_manager.is_session_current(session):
+            raise WorkspaceSwitchedError("Workspace switched before snapshot serialization.")
+    except (WorkspaceSwitchedError, DatabaseClosedError) as exc:
+        raise HTTPException(status_code=409, detail="工程已切换，请重新加载当前工程快照。") from exc
     return {
-        "workspace_id": info.workspace_id,
+        "workspace_id": session.workspace_id,
         "project": info.model_dump(),
-        "blocks": [b.model_dump() for b in blocks],
+        "blocks": [b.model_dump() for b in block_views],
         "marks": marks,
         "summary": summary,
         "bib_entries": bib_entries,
@@ -505,6 +552,7 @@ async def open_project(req: ProjectOpenRequest) -> ProjectInfoResponse:
             except Exception:
                 pass
         await _cancel_active_project_tasks()
+        orchestrator.clear_session_permissions(None)
         await provider_registry.close_all_sessions()
         info = project_manager.open_project(
             Path(req.root_dir),
@@ -1027,16 +1075,21 @@ async def api_list_marks(
 
 @app.post("/api/marks", response_model=MarkItem)
 async def api_create_mark(req: MarkCreateRequest) -> MarkItem:
-    cfg = project_manager.ensure_open()
-    assert project_manager.db is not None and project_manager.synctex is not None
+    session = project_manager.current_session()
+    cfg = session.config
+    db = session.db
+    synctex = session.synctex or project_manager.synctex
+    assert synctex is not None
 
     raw_tex = req.raw_tex
     if not raw_tex:
         try:
-            lines = project_manager.read_source_file(req.file).splitlines()
-            s = max(1, req.start_line)
-            e = min(len(lines), max(s, req.end_line))
-            raw_tex = "\n".join(lines[s - 1 : e])
+            target = (cfg.root_dir / req.file).resolve()
+            if cfg.root_dir == target or cfg.root_dir in target.parents:
+                lines = target.read_text(encoding="utf-8").splitlines()
+                s = max(1, req.start_line)
+                e = min(len(lines), max(s, req.end_line))
+                raw_tex = "\n".join(lines[s - 1 : e])
         except Exception:
             raw_tex = ""
 
@@ -1046,13 +1099,18 @@ async def api_create_mark(req: MarkCreateRequest) -> MarkItem:
             root_dir=cfg.root_dir,
             build_dir=cfg.build_dir,
             pdf_path=cfg.pdf_path,
-            synctex_index=project_manager.synctex,
+            synctex_index=synctex,
             rel_file=req.file,
             line=req.start_line,
             synctex_bin=settings_store.settings.latex.synctex_bin or cfg.binaries.synctex,
         )
+        if not project_manager.is_session_current(session):
+            raise HTTPException(status_code=409, detail="工程已切换，批注未保存。")
         if fwd.found:
             pdf_boxes = [b.model_dump() for b in fwd.boxes[:4]]
+
+    if not project_manager.is_session_current(session):
+        raise HTTPException(status_code=409, detail="工程已切换，批注未保存。")
 
     block_id = req.block_id
     if not block_id:
@@ -1075,7 +1133,7 @@ async def api_create_mark(req: MarkCreateRequest) -> MarkItem:
         except Exception:
             thumbnail_rel = ""
 
-    created = project_manager.db.create_mark(
+    created = db.create_mark(
         source=req.source,
         file_path=req.file,
         start_line=req.start_line,
@@ -1294,8 +1352,11 @@ async def mcp_diagnostics(turn_id: Optional[str] = Query(default=None)) -> Dict[
 
 @app.get("/api/blocks", response_model=List[DocumentBlockView])
 async def get_blocks() -> List[DocumentBlockView]:
-    await project_manager.refresh_structure_async()
-    return project_manager.get_block_views()
+    session = project_manager.current_session()
+    blocks, _macros, _sig = await project_manager.refresh_structure_async(session=session)
+    if not project_manager.is_session_current(session):
+        raise HTTPException(status_code=409, detail="工程已切换，请重新加载段落列表。")
+    return project_manager.get_block_views(session=session, blocks=blocks)
 
 
 def _is_local_loopback_ollama() -> bool:
@@ -1476,6 +1537,11 @@ async def get_active_turn_state() -> Dict[str, Any]:
         "pending_turn": pending_payload,
         "has_running": is_running,
         "running_turn_id": running_tid,
+        "pending_permissions": (
+            orchestrator.list_pending_permissions(running_tid, workspace_id=session.workspace_id)
+            if is_running and running_tid
+            else []
+        ),
     }
 
 
@@ -1490,6 +1556,12 @@ async def cancel_active_turn(req: TurnCancelRequest | None = None) -> Dict[str, 
 async def steer_active_turn(req: TurnSteerRequest) -> Dict[str, Any]:
     """Inject live mid-turn guidance into the currently running Agent turn."""
     return await orchestrator.steer_active_turn(req, ws_hub.broadcast)
+
+
+@app.post("/api/turns/permission")
+async def reply_turn_permission(req: PermissionReplyRequest) -> Dict[str, Any]:
+    """Reply to an interactive Agent permission approval request."""
+    return await orchestrator.resolve_permission(req, ws_hub.broadcast)
 
 
 @app.get("/api/turns/last-undoable")
@@ -1581,6 +1653,7 @@ async def get_chat_session(session_id: str) -> Dict[str, Any]:
 async def delete_chat_session(session_id: str) -> Dict[str, Any]:
     project_manager.ensure_open()
     assert project_manager.db is not None
+    orchestrator.clear_session_permissions(session_id)
     await provider_registry.close_session(session_id)
     deleted = project_manager.db.delete_session(session_id)
     return {"ok": deleted}
@@ -1594,6 +1667,7 @@ async def reset_chat_session_provider(
     """Close warm provider session, clear provider_session_id, and optionally persist truncated branch messages."""
     project_manager.ensure_open()
     assert project_manager.db is not None
+    orchestrator.clear_session_permissions(session_id)
     await provider_registry.close_session(session_id)
     updated = project_manager.db.reset_session_provider(
         session_id,
@@ -1687,6 +1761,12 @@ async def ws_events(ws: WebSocket) -> None:
                 res = await orchestrator.steer_active_turn(req, ws_hub.broadcast)
                 if not res.get("ok"):
                     await ws_hub.send(ws, "error", {"message": res.get("error") or "实时引导失败"})
+
+            elif action == "agent_permission_reply":
+                req = PermissionReplyRequest(**msg.get("payload", {}))
+                res = await orchestrator.resolve_permission(req, ws_hub.broadcast)
+                if not res.get("ok"):
+                    await ws_hub.send(ws, "error", {"message": res.get("error") or "权限审批回复失败"})
 
             elif action == "agent_interrupt":
                 payload = msg.get("payload") or {}

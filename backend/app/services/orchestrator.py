@@ -13,19 +13,28 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from app.db import DatabaseClosedError
 from app.models.schemas import (
     AgentTurnRequest,
     CompileResult,
     FileDiffItem,
     McpProposeEditRequest,
     McpProposeEditResponse,
+    PermissionReplyRequest,
     TurnDiffResponse,
     TurnSteerRequest,
 )
-from app.services.agents.base import EventCallback, ProviderAdapter, ProviderRegistry, ProviderTurnResult
+from app.services.agents.base import (
+    EventCallback,
+    PermissionRequestCallback,
+    ProviderAdapter,
+    ProviderRegistry,
+    ProviderTurnResult,
+)
 from app.services.attachments import MAX_ATTACHMENTS_PER_TURN, resolve_attachment_path
 from app.services.marks import collect_mark_image_paths, compose_batch_marks_checklist, reanchor_open_marks
 from app.services.paper_checker import run_static_paper_checks
+from app.services.permissions import NormalizedPermissionRequest, PermissionManager
 from app.services.project import ProjectManager, WorkspaceSession, atomic_write_text, sha256_file
 from app.services import file_transaction as tx
 from app.services.staging import (
@@ -122,6 +131,8 @@ def _compose_agent_prompt(
     diagnostics_note: str = "",
     session_history: str = "",
     attached_images: Optional[Sequence[Tuple[int, Path]]] = None,
+    staging_dir: Optional[Path] = None,
+    is_remote_http: bool = False,
 ) -> str:
     reply_lang_instruction = {
         "zh": "Respond and summarize your changes in concise Simplified Chinese.",
@@ -145,6 +156,17 @@ def _compose_agent_prompt(
         lines.append(
             "- MODE = EDIT: Apply ALL requested revisions directly to the target .tex/.bib file(s) in this staging workspace, then summarize what you changed per item."
         )
+        if staging_dir is not None and not is_remote_http:
+            lines.append(
+                f"\n[Active Turn Workspace]\n"
+                f"Active staging directory for this turn: {staging_dir.resolve()}\n"
+                f"- Use relative paths (e.g. `main.tex`, `sections/intro.tex`) or paths inside the active staging directory above for ALL file reads and edits.\n"
+                f"- NEVER reuse historical `staging/turn_*` paths from previous turns."
+            )
+        elif is_remote_http:
+            lines.append(
+                "- Always reference project files strictly by relative paths (e.g. `main.tex`, `sections/intro.tex`)."
+            )
 
     if global_rules.strip():
         lines.append(f"\n[User Global Objective Rules]\n{global_rules.strip()[:2000]}")
@@ -164,11 +186,19 @@ def _compose_agent_prompt(
     if attached_images:
         img_lines = [
             "[Attached Visual Screenshots & User Attachments]",
-            "Inspect these attached local images to verify visual details, figures, tables, axes, or equations:",
+            "Inspect these attached images to verify visual details, figures, tables, axes, or equations:",
         ]
+        user_idx = 0
         for mark_no, img_path in attached_images:
-            prefix = f"Mark #{mark_no}" if mark_no > 0 else "User Attachment"
-            img_lines.append(f"- {prefix}: `{img_path}`")
+            if is_remote_http:
+                if mark_no > 0:
+                    img_lines.append(f"- Mark #{mark_no} screenshot (attached image)")
+                else:
+                    user_idx += 1
+                    img_lines.append(f"- User Attachment #{user_idx} (attached image)")
+            else:
+                prefix = f"Mark #{mark_no}" if mark_no > 0 else "User Attachment"
+                img_lines.append(f"- {prefix}: `{img_path}`")
         lines.append("\n" + "\n".join(img_lines))
 
     if req.context:
@@ -260,6 +290,72 @@ class AgentOrchestrator:
         self.project = project
         self.registry = registry
         self._active_turns: Dict[str, RunningTurnHandle] = {}
+        self.permissions = PermissionManager()
+
+    def list_pending_permissions(
+        self,
+        turn_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return active unresolved permission request payloads (optionally filtered by turn/workspace)."""
+        return self.permissions.list_pending(turn_id=turn_id, workspace_id=workspace_id)
+
+    def clear_session_permissions(
+        self,
+        session_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+    ) -> None:
+        """Clear session-scoped permission approvals and reject matching pending prompts."""
+        self.permissions.clear_session(session_id=session_id, workspace_id=workspace_id)
+
+    def _cancel_turn_permissions(self, turn_id: str) -> List[str]:
+        return self.permissions.cancel_turn(turn_id)
+
+    def _create_permission_handler(
+        self,
+        session_id: str,
+        turn_id: str,
+        safe_emit: EventCallback,
+    ) -> PermissionRequestCallback:
+        async def _request_permission(norm_req: NormalizedPermissionRequest, reason: str) -> str:
+            return await self.permissions.request_approval(norm_req, reason, safe_emit)
+
+        return _request_permission
+
+    async def resolve_permission(
+        self,
+        req: PermissionReplyRequest,
+        emit: EventCallback,
+    ) -> Dict[str, Any]:
+        """Resolve an interactive permission approval card and resume the suspended provider RPC."""
+        cfg = self.project.config
+        ws_id = self.project.current_session().workspace_id if cfg is not None else ""
+        return await self.permissions.resolve(
+            request_id=req.request_id,
+            decision=req.decision,
+            turn_id=req.turn_id,
+            workspace_id=ws_id,
+            project_root=str(cfg.root_dir) if cfg is not None else "",
+            emit=emit,
+        )
+
+    @staticmethod
+    async def _release_turn_marks(
+        db: Any,
+        turn_id: str,
+        emit: EventCallback,
+        reason: str,
+    ) -> int:
+        """Unified P2-8 mark lifecycle cleanup: release ALL in_review marks bound to turn_id (initial + steered)."""
+        try:
+            bound_ids = db.list_turn_mark_ids(turn_id, status="in_review")
+            if not bound_ids:
+                return 0
+            db.transition_turn_marks(turn_id, "open")
+        except DatabaseClosedError:
+            return 0
+        await emit("marks_updated", {"reason": reason, "turn_id": turn_id})
+        return len(bound_ids)
 
     @staticmethod
     def _project_key(root_dir: Path) -> str:
@@ -291,11 +387,14 @@ class AgentOrchestrator:
                 return await run()
             except (Exception, asyncio.CancelledError) as exc:
                 status = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
-                if session.db.cas_turn_status(turn_id, ("running",), status):
-                    row = session.db.get_turn(turn_id)
-                    session.db.transition_turn_marks(turn_id, "open")
-                    if row and row["staging_dir"]:
-                        safe_discard_staging(session.config.staging_root, turn_id, row["staging_dir"])
+                try:
+                    if session.db.cas_turn_status(turn_id, ("running",), status):
+                        row = session.db.get_turn(turn_id)
+                        session.db.transition_turn_marks(turn_id, "open")
+                        if row and row["staging_dir"]:
+                            safe_discard_staging(session.config.staging_root, turn_id, row["staging_dir"])
+                except DatabaseClosedError:
+                    pass
                 raise
 
         def release(_):
@@ -345,7 +444,10 @@ class AgentOrchestrator:
         async def _finalize_running_cancel(
             tid: str, target_db: Any, target_cfg: Any, *, was_running: bool = False
         ) -> Dict[str, Any]:
-            row = target_db.get_turn(tid)
+            try:
+                row = target_db.get_turn(tid)
+            except DatabaseClosedError:
+                return {"ok": True, "cancelled": True, "turn_id": tid}
             if row and row.get("status") not in ("running", "cancelled"):
                 # Case 1: Turn was already finished before cancel was requested -> preserve untouched
                 if not was_running:
@@ -433,9 +535,24 @@ class AgentOrchestrator:
             if handle.cancelling and not handle.task.done():
                 return {"ok": True, "cancelled": False, "cancelling": True, "turn_id": cancelled_turn_id}
             handle.cancelling = True
-            # 1. Signal underlying provider subprocess/RPC to interrupt
+            cancelled_perm_ids = self._cancel_turn_permissions(cancelled_turn_id)
+            if emit is not None:
+                for pid in cancelled_perm_ids:
+                    await emit(
+                        "permission_resolved",
+                        {
+                            "request_id": pid,
+                            "turn_id": cancelled_turn_id,
+                            "decision": "cancelled",
+                            "project_root": str(target_cfg.root_dir),
+                            "workspace_id": handle.session.workspace_id,
+                        },
+                    )
+            # 1. Signal underlying provider subprocess/RPC to interrupt both parent turn and any auto-repair child turn
             try:
-                await self.registry.get(handle.provider_id).interrupt(handle.turn_id)
+                adapter = self.registry.get(handle.provider_id)
+                await adapter.interrupt(handle.turn_id)
+                await adapter.interrupt(f"{handle.turn_id}_fix")
             except Exception:
                 pass
             # 2. Cancel the asyncio task and wait up to `timeout` for real termination
@@ -450,7 +567,9 @@ class AgentOrchestrator:
             #    attach async finalizer on true exit, and report cancelling=True (NEVER lie cancelled=True!)
             if not handle.task.done():
                 try:
-                    await self.registry.get(handle.provider_id).interrupt(handle.turn_id)
+                    adapter = self.registry.get(handle.provider_id)
+                    await adapter.interrupt(handle.turn_id)
+                    await adapter.interrupt(f"{handle.turn_id}_fix")
                 except Exception:
                     pass
 
@@ -541,15 +660,18 @@ class AgentOrchestrator:
         session_id: Optional[str],
         max_turns: int = 4,
         max_chars: int = 2500,
+        *,
+        db: Optional[Any] = None,
     ) -> str:
         """Extract up to recent 3-4 turns for same short session (capped at 2500 chars) from chat_sessions / agent_turns."""
-        if not session_id or self.project.db is None:
+        target_db = db if db is not None else self.project.db
+        if not session_id or target_db is None:
             return ""
 
         pairs: List[Tuple[str, str]] = []
 
         # 1. Prefer persisted chat_sessions messages when available
-        sess = self.project.db.get_session(session_id)
+        sess = target_db.get_session(session_id)
         if sess and isinstance(sess.get("messages"), list):
             msgs = sess["messages"]
             cur_user = ""
@@ -572,7 +694,7 @@ class AgentOrchestrator:
 
         # 2. Fallback / supplement from agent_turns for immediate multi-turn follow-ups before UI session flush
         if not pairs:
-            turn_rows = self.project.db.list_session_turns(session_id, limit=max_turns)
+            turn_rows = target_db.list_session_turns(session_id, limit=max_turns)
             for row in turn_rows:
                 u_txt = str(row.get("user_prompt") or "").strip()
                 a_txt = str(row.get("assistant_reply") or "").strip()
@@ -616,14 +738,18 @@ class AgentOrchestrator:
             return ""
         return header + "\n" + "\n\n".join(entries)
 
-    def _collect_turn_images(
+    def _collect_turn_images_split(
         self,
         req: AgentTurnRequest,
         batch_marks: Sequence[Dict[str, Any]],
         root_dir: Path,
-    ) -> List[Tuple[int, Path]]:
-        """Collect user-uploaded attachments plus cropped PNG screenshots from batch/overlapping marks."""
-        images: List[Tuple[int, Path]] = []
+        *,
+        db: Optional[Any] = None,
+    ) -> Tuple[List[Tuple[int, Path]], List[Tuple[int, Path]]]:
+        """Collect (explicit_user_attachments, auto_mark_thumbnails) separately so text-only remote APIs
+        can hard-reject explicit user attachments while gracefully omitting auto-generated PDF mark thumbs."""
+        explicit_images: List[Tuple[int, Path]] = []
+        thumb_images: List[Tuple[int, Path]] = []
         seen: set[str] = set()
 
         # 1. User-pasted/uploaded multimodal attachments (strictly inside .paper-workbench/attachments/, max 4)
@@ -636,18 +762,19 @@ class AgentOrchestrator:
             key = str(att_path).lower()
             if key not in seen:
                 seen.add(key)
-                images.append((0, att_path))
+                explicit_images.append((0, att_path))
 
         # 2. Cropped PNG screenshots from batch marks and overlapping active marks
         for mno, p in collect_mark_image_paths(batch_marks, root_dir):
             key = str(p).lower()
             if key not in seen:
                 seen.add(key)
-                images.append((mno, p))
+                thumb_images.append((mno, p))
 
-        if req.context and self.project.db is not None:
+        target_db = db if db is not None else self.project.db
+        if req.context and target_db is not None:
             ctx = req.context
-            for m in self.project.db.list_marks(status="active"):
+            for m in target_db.list_marks(status="active"):
                 if not m.get("thumbnail_path"):
                     continue
                 same_block = bool(ctx.block_id and m.get("block_id") == ctx.block_id)
@@ -661,8 +788,19 @@ class AgentOrchestrator:
                         key = str(p).lower()
                         if key not in seen:
                             seen.add(key)
-                            images.append((mno, p))
-        return images
+                            thumb_images.append((mno, p))
+        return explicit_images, thumb_images
+
+    def _collect_turn_images(
+        self,
+        req: AgentTurnRequest,
+        batch_marks: Sequence[Dict[str, Any]],
+        root_dir: Path,
+        *,
+        db: Optional[Any] = None,
+    ) -> List[Tuple[int, Path]]:
+        explicit_imgs, thumb_imgs = self._collect_turn_images_split(req, batch_marks, root_dir, db=db)
+        return [*explicit_imgs, *thumb_imgs]
 
     async def steer_active_turn(
         self,
@@ -694,12 +832,23 @@ class AgentOrchestrator:
         steer_prompt_parts: List[str] = []
         batch_marks = db.list_marks(mark_ids=req.mark_ids) if req.mark_ids else []
         newly_bound_ids: List[int] = []
+        try:
+            steer_adapter_proto = getattr(self.registry.get(handle.provider_id), "protocol", "")
+        except KeyError:
+            steer_adapter_proto = ""
+        steer_is_remote_http = steer_adapter_proto == "openai-compatible-http"
         if batch_marks:
             open_ids = [m["id"] for m in batch_marks if m.get("status") == "open"]
             if open_ids:
                 db.bind_marks_to_turn(open_ids, handle.turn_id, "in_review")
                 newly_bound_ids = open_ids
-            steer_prompt_parts.append(compose_batch_marks_checklist(batch_marks, cfg.root_dir))
+            steer_prompt_parts.append(
+                compose_batch_marks_checklist(
+                    batch_marks,
+                    cfg.root_dir,
+                    include_local_paths=not steer_is_remote_http,
+                )
+            )
 
         if req.context:
             ctx = req.context
@@ -725,12 +874,24 @@ class AgentOrchestrator:
             mark_ids=req.mark_ids,
             attachments=req.attachments,
         )
-        attached_images = self._collect_turn_images(dummy_req, batch_marks, cfg.root_dir)
-        image_paths = [p for _, p in attached_images]
+        explicit_imgs, thumb_imgs = self._collect_turn_images_split(dummy_req, batch_marks, cfg.root_dir, db=db)
+        explicit_paths = [p for _, p in explicit_imgs]
+        thumb_paths = [p for _, p in thumb_imgs]
+        image_paths = [*explicit_paths, *thumb_paths]
 
         adapter = self.registry.get(handle.provider_id)
         try:
-            steered = await adapter.steer(handle.turn_id, combined_prompt, image_paths)
+            sig = inspect.signature(adapter.steer)
+            if "explicit_image_paths" in sig.parameters:
+                steered = await adapter.steer(
+                    handle.turn_id,
+                    combined_prompt,
+                    image_paths,
+                    explicit_image_paths=explicit_paths,
+                    mark_thumb_paths=thumb_paths,
+                )
+            else:
+                steered = await adapter.steer(handle.turn_id, combined_prompt, image_paths)
         except Exception as exc:
             steered = False
             err_msg = str(exc) or type(exc).__name__
@@ -784,6 +945,13 @@ class AgentOrchestrator:
         fallback_prompt: Optional[str] = None,
         read_only: bool,
         image_paths: Sequence[Path],
+        explicit_image_paths: Sequence[Path] = (),
+        mark_thumb_paths: Sequence[Path] = (),
+        process_cwd: Optional[Path] = None,
+        orig_root_dir: Optional[Path] = None,
+        workspace_id: str = "",
+        permission_mode: str = "workspace-auto",
+        request_permission: Optional[PermissionRequestCallback] = None,
         emit: EventCallback,
     ) -> ProviderTurnResult:
         kwargs: Dict[str, Any] = {
@@ -800,10 +968,24 @@ class AgentOrchestrator:
         has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
         if "image_paths" in sig.parameters or has_varkw:
             kwargs["image_paths"] = list(image_paths)
+        if "explicit_image_paths" in sig.parameters or has_varkw:
+            kwargs["explicit_image_paths"] = list(explicit_image_paths)
+        if "mark_thumb_paths" in sig.parameters or has_varkw:
+            kwargs["mark_thumb_paths"] = list(mark_thumb_paths)
         if "provider_session_id" in sig.parameters or has_varkw:
             kwargs["provider_session_id"] = provider_session_id
         if "fallback_prompt" in sig.parameters or has_varkw:
             kwargs["fallback_prompt"] = fallback_prompt
+        if "process_cwd" in sig.parameters or has_varkw:
+            kwargs["process_cwd"] = process_cwd
+        if "orig_root_dir" in sig.parameters or has_varkw:
+            kwargs["orig_root_dir"] = orig_root_dir
+        if "workspace_id" in sig.parameters or has_varkw:
+            kwargs["workspace_id"] = workspace_id
+        if "permission_mode" in sig.parameters or has_varkw:
+            kwargs["permission_mode"] = permission_mode
+        if "request_permission" in sig.parameters or has_varkw:
+            kwargs["request_permission"] = request_permission
         return await adapter.run_turn(**kwargs)
 
     def _build_numbered_target_snippet(self, req: AgentTurnRequest) -> str:
@@ -881,11 +1063,29 @@ class AgentOrchestrator:
 
         turn_id = turn_id_override or f"turn_{uuid.uuid4().hex[:10]}"
         session_id = req.session_id or f"sess_{uuid.uuid4().hex[:8]}"
+        is_remote_http = getattr(adapter, "protocol", "") == "openai-compatible-http"
         batch_marks = start_db.list_marks(mark_ids=req.mark_ids) if req.mark_ids else []
-        marks_checklist = compose_batch_marks_checklist(batch_marks, start_cfg.root_dir) if batch_marks else ""
-        attached_images = self._collect_turn_images(req, batch_marks, start_cfg.root_dir)
-        image_path_list = [p for _, p in attached_images]
-        session_history = "" if req.new_session else self._build_session_history_context(req.session_id)
+        marks_checklist = (
+            compose_batch_marks_checklist(
+                batch_marks,
+                start_cfg.root_dir,
+                include_local_paths=not is_remote_http,
+            )
+            if batch_marks
+            else ""
+        )
+        explicit_images, mark_thumb_images = self._collect_turn_images_split(
+            req, batch_marks, start_cfg.root_dir, db=start_db
+        )
+        attached_images = [*explicit_images, *mark_thumb_images]
+        explicit_image_paths = [p for _, p in explicit_images]
+        mark_thumb_paths = [p for _, p in mark_thumb_images]
+        image_path_list = [*explicit_image_paths, *mark_thumb_paths]
+        session_history = (
+            ""
+            if req.new_session
+            else self._build_session_history_context(req.session_id, db=start_db)
+        )
         stripped_prompt = req.prompt.strip()
         is_check_cmd = bool(re.match(r"^/check(?:\s|$)", stripped_prompt, re.IGNORECASE))
         is_fix_cmd = bool(re.match(r"^/fix(?:\s|$)", stripped_prompt, re.IGNORECASE))
@@ -914,18 +1114,38 @@ class AgentOrchestrator:
         pre_edit_staging_tree_hash: str = ""
         newly_bound_mark_ids: List[int] = []
 
-        # Native warm-session resolution: if adapter supports native resume and this chat session
-        # already has a provider_session_id for the same provider, pass it and omit duplicate text history.
+        # Native warm-session resolution (P2-9):
+        # 1. If starting a new session, clear permissions and close any warm process for session_id.
+        # 2. If switching providers within the same ChatSession, close the old provider's warm process,
+        #    clear session permissions, and invalidate the old native binding so round-trip switches
+        #    never resume a stale thread missing intermediate turns.
+        start_cfg.workbench_dir.mkdir(parents=True, exist_ok=True)
         native_resume_supported = bool(getattr(adapter, "supports_native_resume", False))
         provider_session_id = ""
         if req.new_session:
             if req.session_id:
+                self.clear_session_permissions(req.session_id)
                 try:
-                    await adapter.close_session(req.session_id)
+                    await self.registry.close_session(req.session_id)
                 except Exception:
                     pass
-        elif native_resume_supported and req.session_id:
-            provider_session_id = start_db.get_session_provider_id(req.session_id, req.provider)
+        elif req.session_id:
+            prev_native_provider = start_db.get_session_native_provider(req.session_id)
+            if prev_native_provider and prev_native_provider != req.provider:
+                self.clear_session_permissions(req.session_id)
+                try:
+                    await self.registry.get(prev_native_provider).close_session(req.session_id)
+                except Exception:
+                    pass
+                start_db.clear_session_native_binding(req.session_id)
+            elif native_resume_supported:
+                provider_session_id = start_db.get_session_provider_id(req.session_id, req.provider)
+
+        perm_handler: Optional[PermissionRequestCallback] = (
+            self._create_permission_handler(session_id, turn_id, _safe_emit)
+            if req.permission_mode == "workspace-auto"
+            else None
+        )
 
         def _persist_native_session(res: ProviderTurnResult) -> None:
             if native_resume_supported and res.ok and res.session_id:
@@ -1034,26 +1254,34 @@ class AgentOrchestrator:
             }
 
         def _cleanup_aborted_turn(final_status: str = "cancelled") -> None:
-            if turn_created and not start_db.cas_turn_status(turn_id, ("running",), final_status):
-                return
+            cas_ok = False
+            if turn_created:
+                try:
+                    cas_ok = start_db.cas_turn_status(turn_id, ("running",), final_status)
+                except DatabaseClosedError:
+                    cas_ok = False
             snap_diffs: List[Dict[str, Any]] = []
             if staging_dir is not None and staging_dir.exists():
-                try:
-                    snap_diffs = [
-                        d.model_dump()
-                        for d in compute_staging_diffs(start_cfg.root_dir, staging_dir, baseline_hashes)
-                    ]
-                except Exception:
-                    snap_diffs = []
+                if cas_ok:
+                    try:
+                        snap_diffs = [
+                            d.model_dump()
+                            for d in compute_staging_diffs(start_cfg.root_dir, staging_dir, baseline_hashes)
+                        ]
+                    except Exception:
+                        snap_diffs = []
                 safe_discard_staging(start_cfg.staging_root, turn_id, staging_dir)
-            if turn_created:
-                start_db.update_turn(
-                    turn_id,
-                    status=final_status,
-                    build_status=final_status,
-                    diffs=snap_diffs,
-                )
-                start_db.transition_turn_marks(turn_id, "open")
+            if turn_created and cas_ok:
+                try:
+                    start_db.update_turn(
+                        turn_id,
+                        status=final_status,
+                        build_status=final_status,
+                        diffs=snap_diffs,
+                    )
+                    start_db.transition_turn_marks(turn_id, "open")
+                except DatabaseClosedError:
+                    pass
 
         try:
             # --- Special Flow: /check (Zero-token deterministic scan + Read-only Agent consistency audit) ---
@@ -1121,23 +1349,32 @@ class AgentOrchestrator:
                     prompt=check_prompt,
                     model=req.model,
                     effort=req.effort,
-                    session_id=None if req.new_session else session_id,
+                    session_id=session_id,
                     provider_session_id=provider_session_id or None,
                     fallback_prompt=check_prompt,
                     read_only=True,
                     image_paths=(),
+                    explicit_image_paths=(),
+                    mark_thumb_paths=(),
+                    process_cwd=start_cfg.workbench_dir,
+                    orig_root_dir=start_cfg.root_dir,
+                    workspace_id=session.workspace_id,
+                    permission_mode=req.permission_mode,
+                    request_permission=perm_handler,
                     emit=_safe_emit,
                 )
                 if _is_stale():
                     _cleanup_aborted_turn("cancelled")
                     return {"turn_id": turn_id, "status": "cancelled", "has_diff": False, "stale": True}
                 if not result.ok:
+                    await self._release_turn_marks(start_db, turn_id, _safe_emit, "reverted_check_failed")
                     start_db.update_turn(turn_id, status="failed", build_status="skipped")
                     await _safe_emit("error", {"turn_id": turn_id, "message": result.error or "核查执行失败"})
                     await _safe_emit("turn_done", {"turn_id": turn_id, "status": "failed", "has_diff": False})
                     return {"turn_id": turn_id, "status": "failed", "error": result.error}
 
                 _persist_native_session(result)
+                await self._release_turn_marks(start_db, turn_id, _safe_emit, "reverted_check_readonly")
                 agent_findings = _extract_agent_check_findings(result.final_message)
                 merged_findings = static_findings + agent_findings
                 await _safe_emit(
@@ -1184,6 +1421,7 @@ class AgentOrchestrator:
                     reply_lang,
                     session_history=session_history,
                     attached_images=attached_images,
+                    is_remote_http=is_remote_http,
                 )
                 prompt_slim = (
                     _compose_agent_prompt(
@@ -1194,6 +1432,7 @@ class AgentOrchestrator:
                         reply_lang,
                         session_history="",
                         attached_images=attached_images,
+                        is_remote_http=is_remote_http,
                     )
                     if provider_session_id
                     else prompt_with_history
@@ -1205,23 +1444,32 @@ class AgentOrchestrator:
                     prompt=prompt_slim,
                     model=req.model,
                     effort=req.effort,
-                    session_id=None if req.new_session else session_id,
+                    session_id=session_id,
                     provider_session_id=provider_session_id or None,
                     fallback_prompt=prompt_with_history,
                     read_only=True,
                     image_paths=image_path_list,
+                    explicit_image_paths=explicit_image_paths,
+                    mark_thumb_paths=mark_thumb_paths,
+                    process_cwd=start_cfg.workbench_dir,
+                    orig_root_dir=start_cfg.root_dir,
+                    workspace_id=session.workspace_id,
+                    permission_mode=req.permission_mode,
+                    request_permission=perm_handler,
                     emit=_safe_emit,
                 )
                 if _is_stale():
                     _cleanup_aborted_turn("cancelled")
                     return {"turn_id": turn_id, "status": "cancelled", "has_diff": False, "stale": True}
                 if not result.ok:
+                    await self._release_turn_marks(start_db, turn_id, _safe_emit, "reverted_ask_failed")
                     start_db.update_turn(turn_id, status="failed", build_status="skipped")
                     await _safe_emit("error", {"turn_id": turn_id, "message": result.error or "Agent execution failed"})
                     await _safe_emit("turn_done", {"turn_id": turn_id, "status": "failed", "has_diff": False})
                     return {"turn_id": turn_id, "status": "failed", "error": result.error}
 
                 _persist_native_session(result)
+                await self._release_turn_marks(start_db, turn_id, _safe_emit, "reverted_ask_readonly")
                 start_db.update_turn(
                     turn_id,
                     status="completed",
@@ -1368,6 +1616,8 @@ class AgentOrchestrator:
                 diagnostics_note=diagnostics_note,
                 session_history=session_history,
                 attached_images=attached_images,
+                staging_dir=staging_dir,
+                is_remote_http=is_remote_http,
             )
             prompt_slim = (
                 _compose_agent_prompt(
@@ -1379,6 +1629,8 @@ class AgentOrchestrator:
                     diagnostics_note=diagnostics_note,
                     session_history="",
                     attached_images=attached_images,
+                    staging_dir=staging_dir,
+                    is_remote_http=is_remote_http,
                 )
                 if provider_session_id
                 else prompt_with_history
@@ -1390,11 +1642,18 @@ class AgentOrchestrator:
                 prompt=prompt_slim,
                 model=req.model,
                 effort=req.effort,
-                session_id=None if req.new_session else session_id,
+                session_id=session_id,
                 provider_session_id=provider_session_id or None,
                 fallback_prompt=prompt_with_history,
                 read_only=False,
                 image_paths=image_path_list,
+                explicit_image_paths=explicit_image_paths,
+                mark_thumb_paths=mark_thumb_paths,
+                process_cwd=start_cfg.workbench_dir,
+                orig_root_dir=start_cfg.root_dir,
+                workspace_id=session.workspace_id,
+                permission_mode=req.permission_mode,
+                request_permission=perm_handler,
                 emit=_safe_emit,
             )
 
@@ -1433,9 +1692,7 @@ class AgentOrchestrator:
                     }
 
                 safe_discard_staging(start_cfg.staging_root, turn_id, staging_dir)
-                if newly_bound_mark_ids:
-                    start_db.transition_turn_marks(turn_id, "open")
-                    await _safe_emit("marks_updated", {"reason": "reverted_failed", "turn_id": turn_id})
+                await self._release_turn_marks(start_db, turn_id, _safe_emit, "reverted_failed")
                 start_db.update_turn(turn_id, status="failed", build_status="skipped")
                 await _safe_emit("error", {"turn_id": turn_id, "message": err_txt})
                 await _safe_emit("turn_done", {"turn_id": turn_id, "status": "failed", "has_diff": False})
@@ -1459,9 +1716,7 @@ class AgentOrchestrator:
 
             if not diffs or unchanged_stacked:
                 safe_discard_staging(start_cfg.staging_root, turn_id, staging_dir)
-                if newly_bound_mark_ids:
-                    start_db.transition_turn_marks(turn_id, "open")
-                    await _safe_emit("marks_updated", {"reason": "reverted_no_diff", "turn_id": turn_id})
+                await self._release_turn_marks(start_db, turn_id, _safe_emit, "reverted_no_diff")
                 start_db.update_turn(
                     turn_id,
                     status="completed",
@@ -1535,11 +1790,18 @@ class AgentOrchestrator:
                     prompt=repair_prompt,
                     model=req.model,
                     effort=req.effort,
-                    session_id=None if req.new_session else session_id,
+                    session_id=session_id,
                     provider_session_id=result.session_id or provider_session_id or None,
                     fallback_prompt=repair_prompt,
                     read_only=False,
                     image_paths=(),
+                    explicit_image_paths=(),
+                    mark_thumb_paths=(),
+                    process_cwd=start_cfg.workbench_dir,
+                    orig_root_dir=start_cfg.root_dir,
+                    workspace_id=session.workspace_id,
+                    permission_mode=req.permission_mode,
+                    request_permission=perm_handler,
                     emit=_safe_emit,
                 )
                 await _safe_emit(
@@ -1634,12 +1896,15 @@ class AgentOrchestrator:
             )
             return {"turn_id": turn_id, "status": "pending_review", "has_diff": True, "superseded_turn_id": prev_tid or ""}
         except asyncio.CancelledError:
+            self._cancel_turn_permissions(turn_id)
             if req.mode == "edit" and not is_check_cmd and not _is_stale():
                 preserved = _preserve_partial_diff_sync("已中止 · 保留已完成局部修改（尚未验证编译）")
                 if preserved is not None:
                     raise
             _cleanup_aborted_turn("cancelled")
             raise
+        finally:
+            self._cancel_turn_permissions(turn_id)
 
     def _require_pending_staging(
         self,
@@ -2166,7 +2431,10 @@ class AgentOrchestrator:
             if candidate_dir is not None and candidate_id:
                 safe_discard_staging(cfg.staging_root, candidate_id, candidate_dir)
             # Always release 'accepting' back to 'pending_review' if not committed to a final state
-            db.cas_turn_status(turn_id, ("accepting",), "pending_review")
+            try:
+                db.cas_turn_status(turn_id, ("accepting",), "pending_review")
+            except DatabaseClosedError:
+                pass
 
     async def undo_last_turn(
         self, force: bool = False, *, expected_turn: Optional[str] = None,

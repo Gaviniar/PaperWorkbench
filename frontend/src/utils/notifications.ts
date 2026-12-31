@@ -69,7 +69,7 @@ export function playNotificationSound(
 
 export async function dispatchTaskNotification(opts: {
   settings?: NotificationsSettings | null
-  event: 'agent_done' | 'mcp_diff' | 'error' | 'test'
+  event: 'permission' | 'agent_done' | 'mcp_diff' | 'error' | 'test'
   title: string
   body: string
   action?: 'diff' | 'agent'
@@ -86,6 +86,10 @@ export async function dispatchTaskNotification(opts: {
     sound_tone: 'chime',
   }
 
+  const approval = opts.event === 'permission'
+  if (approval && cfg.notify_permission === false) {
+    return { toasted: false, sounded: false, reason: 'event_disabled' }
+  }
   const isTest = opts.event === 'test'
   if (!isTest) {
     if (opts.event === 'agent_done' && !cfg.notify_agent_done) {
@@ -112,12 +116,13 @@ export async function dispatchTaskNotification(opts: {
 
   const shouldToast =
     isTest ||
+    (approval && cfg.trigger_mode !== 'off') ||
     cfg.trigger_mode === 'always' ||
     (cfg.trigger_mode === 'unfocused' && !focused)
 
   const shouldSound =
     cfg.sound_enabled &&
-    (isTest || cfg.trigger_mode !== 'unfocused' || !focused)
+    (isTest || approval || cfg.trigger_mode !== 'unfocused' || !focused)
 
   let sounded = false
   if (shouldSound) {

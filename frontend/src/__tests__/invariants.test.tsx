@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom/vitest'
 import { SourcePane, type SourceDraftEntry } from '../components/SourcePane'
+import { chatDraftKey, discardChatDraft } from '../utils/chatDraft'
 import { AgentPane } from '../components/AgentPane'
 import { UpdateModal } from '../components/UpdateModal'
 import { api } from '../services/api'
@@ -166,8 +167,9 @@ describe('Frontend State & Safety Invariants', () => {
 
   it('3. keeps AgentPane textarea content intact when onSend returns false (WS disconnected)', () => {
     const onSendMock = vi.fn(() => false)
-    render(
+    const renderChat = (root: string, sid: string) => (
       <AgentPane
+        draftKey={chatDraftKey(root, sid)}
         providers={[
           {
             id: 'codex',
@@ -219,17 +221,37 @@ describe('Frontend State & Safety Invariants', () => {
         onEditMarkInstruction={async () => {}}
         onDeleteMark={async () => {}}
         onJumpToMark={() => {}}
-      />,
+      />
     )
+    const { rerender } = render(renderChat('paper A', 'thread'))
 
     const textarea = screen.getByRole('textbox') as HTMLTextAreaElement
     fireEvent.change(textarea, { target: { value: '请把第二段公式推导补充完整' } })
     expect(textarea.value).toBe('请把第二段公式推导补充完整')
 
+    fireEvent.keyDown(textarea, { key: 'Enter', isComposing: true })
+    expect(onSendMock).not.toHaveBeenCalled()
+
     // Press Enter to submit -> onSend returns false -> input MUST NOT be cleared!
     fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: false })
     expect(onSendMock).toHaveBeenCalledWith('请把第二段公式推导补充完整', [])
     expect(textarea.value).toBe('请把第二段公式推导补充完整')
+    rerender(renderChat('paper B', 'thread'))
+    expect(screen.getByRole('textbox')).toHaveValue('')
+    rerender(renderChat('paper A', 'thread'))
+    expect(screen.getByRole('textbox')).toHaveValue('请把第二段公式推导补充完整')
+
+    onSendMock.mockReturnValue(true)
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
+    rerender(renderChat('paper A', 'other'))
+    rerender(renderChat('paper A', 'thread'))
+    expect(screen.getByRole('textbox')).toHaveValue('')
+
+    // A delete while the debounce timer is pending must win over cleanup.
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'deleted' } })
+    expect(discardChatDraft(chatDraftKey('paper A', 'thread'))).toBe(true)
+    rerender(renderChat('paper A', 'other'))
+    expect(localStorage.getItem(chatDraftKey('paper A', 'thread'))).toBeNull()
   })
 
   it('4. clears stale local pendingDiff on reconnect when another tab/window already resolved the turn', () => {

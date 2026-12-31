@@ -706,7 +706,7 @@ async def test_p2_5_concurrent_overlapping_approval_wait_excluded_from_total_bud
         supported_decisions=("allow_once", "allow_session", "reject"),
     )
     decision = await pm_ttl.request_approval(ttl_req, "needs approval", emit_ttl)
-    assert decision == "reject"
+    assert decision == "expired"
     assert pm_ttl.list_pending(turn_id="turn_ttl") == []
     assert any(ev == "permission_resolved" and p.get("decision") == "expired" for ev, p in emit_ttl.events)
 
@@ -1362,3 +1362,34 @@ async def test_p2_11_openai_compat_vision_multimodal_steer_textonly_rejection_an
     raw_ds_json = json.dumps(captured_requests[0], ensure_ascii=False)
     assert str(proj.resolve()) not in raw_ds_json
     assert str(Path.home().resolve()) not in raw_ds_json
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,prompt", [("ask", "Question"), ("edit", "Proposal"), ("edit", "/check")])
+async def test_empty_reply_never_completes_without_an_edit(tmp_path, mode, prompt):
+    project = _make_pm(tmp_path, _copy_demo(tmp_path, "empty_reply"), "empty")
+    registry = ProviderRegistry()
+
+    class Empty(ProviderAdapter):
+        provider_id = "codex"
+        protocol = "mock"
+
+        async def probe(self, force_refresh=False):
+            return ProviderInfo(id="codex", name="empty", protocol="mock", available=True, authenticated=True)
+
+        async def run_turn(self, **kwargs):
+            return ProviderTurnResult(ok=True, final_message="  ")
+
+        async def interrupt(self, turn_id):
+            pass
+
+    registry.register(Empty())
+    events = _EventCollector()
+    result = await AgentOrchestrator(project, registry).execute_turn(
+        AgentTurnRequest(provider="codex", mode=mode, prompt=prompt), events)
+    row = project.db.get_turn(result["turn_id"])
+    assert result["status"] == row["status"] == "failed"
+    assert "没有返回有效回复" in row["assistant_reply"]
+    assert [p["status"] for name, p in events.events if name == "turn_done"] == ["failed"]
+    assert project.db.get_active_turns()["pending_review"] is None
+    project.db.close()

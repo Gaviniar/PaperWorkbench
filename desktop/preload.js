@@ -2,6 +2,8 @@ const { contextBridge, ipcRenderer, webFrame } = require('electron')
 
 contextBridge.exposeInMainWorld('paperDesktop', {
   isDesktop: true,
+  enableAccess: (root, sid) => ipcRenderer.invoke('pw:enable-access', root, sid),
+  access: (root, sid, revoke = false) => ipcRenderer.sendSync('pw:access', root, sid, revoke),
   drafts: (root, value) => ipcRenderer.sendSync('pw:drafts', root, value),
   platform: process.platform,
   openFolderDialog: () => ipcRenderer.invoke('pw:open-folder-dialog'),

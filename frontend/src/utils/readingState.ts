@@ -8,11 +8,15 @@ interface ReadingState {
   scale?: number
   fitWidth?: boolean
   session?: string
+  pending?: string
+  provider?: string
+  model?: string
+  effort?: string
 }
 
 // Workspace IDs and the localhost port change on restart. Only use stable identifiers.
 // A JSON tuple with a dedicated prefix cannot collide with an absolute source draft path.
-export function readingKey(kind: 'pdf' | 'translation' | 'chat', root?: string, main?: string) {
+export function readingKey(kind: 'pdf' | 'translation' | 'chat' | 'model', root?: string, main?: string) {
   return root ? 'pw:reading:v1:' + JSON.stringify([kind, root, main]) : ''
 }
 

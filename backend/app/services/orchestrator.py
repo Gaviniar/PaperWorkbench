@@ -1087,7 +1087,10 @@ class AgentOrchestrator:
         def _is_stale() -> bool:
             return not self.project.is_session_current(session)
 
+        permission_failure = ""
+
         async def _safe_emit(ev_type: str, payload: Dict[str, Any]) -> None:
+            nonlocal permission_failure
             if _is_stale():
                 return
             enriched = dict(payload)
@@ -1095,12 +1098,24 @@ class AgentOrchestrator:
                 for key, value in enriched.items():
                     if isinstance(value, str) and key not in ("call_id", "turn_id"):
                         enriched[key] = redact_sensitive_text(value)[0]
+            if ev_type == "tool_result" and enriched.get("kind") == "permission" and enriched.get("status") == "declined":
+                permission_failure = str(enriched.get("detail") or "工具未获授权。")[:300]
             enriched.setdefault("project_root", str(start_cfg.root_dir))
             enriched.setdefault("workspace_id", session.workspace_id)
             await emit(ev_type, enriched)
 
         turn_id = turn_id_override or f"turn_{uuid.uuid4().hex[:10]}"
         session_id = req.session_id or f"sess_{uuid.uuid4().hex[:8]}"
+
+        async def _failed_reply(result: ProviderTurnResult) -> Dict[str, Any]:
+            reason = redact_sensitive_text(result.error or permission_failure or "Agent 没有返回有效回复。")[0]
+            reply = "\n\n".join(filter(None, (result.final_message.strip(), reason)))
+            start_db.update_turn(turn_id, status="failed", build_status="skipped", assistant_reply=reply)
+            await _safe_emit("error", {"turn_id": turn_id, "message": reason})
+            await _safe_emit("turn_done", {"turn_id": turn_id, "status": "failed",
+                                           "has_diff": False, "final_message": reply})
+            return {"turn_id": turn_id, "status": "failed", "error": reason}
+
         is_remote_http = getattr(adapter, "protocol", "") == "openai-compatible-http"
         batch_marks = start_db.list_marks(mark_ids=req.mark_ids) if req.mark_ids else []
         marks_checklist = (
@@ -1409,12 +1424,9 @@ class AgentOrchestrator:
                 if _is_stale():
                     _cleanup_aborted_turn("cancelled")
                     return {"turn_id": turn_id, "status": "cancelled", "has_diff": False, "stale": True}
-                if not result.ok:
+                if not result.ok or not result.final_message.strip():
                     await self._release_turn_marks(start_db, turn_id, _safe_emit, "reverted_check_failed")
-                    start_db.update_turn(turn_id, status="failed", build_status="skipped")
-                    await _safe_emit("error", {"turn_id": turn_id, "message": result.error or "核查执行失败"})
-                    await _safe_emit("turn_done", {"turn_id": turn_id, "status": "failed", "has_diff": False})
-                    return {"turn_id": turn_id, "status": "failed", "error": result.error}
+                    return await _failed_reply(result)
 
                 _persist_native_session(result)
                 await self._release_turn_marks(start_db, turn_id, _safe_emit, "reverted_check_readonly")
@@ -1504,12 +1516,9 @@ class AgentOrchestrator:
                 if _is_stale():
                     _cleanup_aborted_turn("cancelled")
                     return {"turn_id": turn_id, "status": "cancelled", "has_diff": False, "stale": True}
-                if not result.ok:
+                if not result.ok or not result.final_message.strip():
                     await self._release_turn_marks(start_db, turn_id, _safe_emit, "reverted_ask_failed")
-                    start_db.update_turn(turn_id, status="failed", build_status="skipped")
-                    await _safe_emit("error", {"turn_id": turn_id, "message": result.error or "Agent execution failed"})
-                    await _safe_emit("turn_done", {"turn_id": turn_id, "status": "failed", "has_diff": False})
-                    return {"turn_id": turn_id, "status": "failed", "error": result.error}
+                    return await _failed_reply(result)
 
                 _persist_native_session(result)
                 await self._release_turn_marks(start_db, turn_id, _safe_emit, "reverted_ask_readonly")
@@ -1736,12 +1745,8 @@ class AgentOrchestrator:
 
                 safe_discard_staging(start_cfg.staging_root, turn_id, staging_dir)
                 await self._release_turn_marks(start_db, turn_id, _safe_emit, "reverted_failed")
-                start_db.update_turn(turn_id, status="failed", build_status="skipped")
-                await _safe_emit("error", {"turn_id": turn_id, "message": err_txt})
-                await _safe_emit("turn_done", {"turn_id": turn_id, "status": "failed", "has_diff": False})
-                return {"turn_id": turn_id, "status": "failed", "error": err_txt}
+                return await _failed_reply(result)
 
-            _persist_native_session(result)
             diffs: List[FileDiffItem] = compute_staging_diffs(start_cfg.root_dir, staging_dir, baseline_hashes)
 
             # In stacked edit mode, if the Agent produced zero changes beyond prev_tid's pre-copied candidate
@@ -1760,6 +1765,9 @@ class AgentOrchestrator:
             if not diffs or unchanged_stacked:
                 safe_discard_staging(start_cfg.staging_root, turn_id, staging_dir)
                 await self._release_turn_marks(start_db, turn_id, _safe_emit, "reverted_no_diff")
+                if not result.final_message.strip():
+                    return await _failed_reply(result)
+                _persist_native_session(result)
                 start_db.update_turn(
                     turn_id,
                     status="completed",
@@ -1779,6 +1787,7 @@ class AgentOrchestrator:
                 )
                 return {"turn_id": turn_id, "status": "completed", "has_diff": False}
 
+            _persist_native_session(result)
             comp_cid = f"staging_compile_{turn_id}"
             comp_t0 = time.monotonic()
             await _safe_emit(

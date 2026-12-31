@@ -417,6 +417,52 @@ function handleTrusted(channel, handler) {
   })
 }
 
+// Only the trusted desktop window can mint a grant after a native confirmation.
+// The user profile holds the encrypted token, never the paper or chat database.
+function accessFile(root, sid) {
+  if (typeof root !== 'string' || !root || typeof sid !== 'string' || !sid) throw Error('无效会话')
+  const id = crypto.createHash('sha256').update(JSON.stringify([root, sid])).digest('hex')
+  const base = process.env.PAPER_WORKBENCH_HOME || path.join(os.homedir(), '.paper-workbench')
+  return path.join(base, 'agent-access', id + '.json')
+}
+
+handleTrusted('pw:enable-access', async (event, root, sid) => {
+  const file = accessFile(root, sid)
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'warning', title: '开启 Full access？', message: '允许此对话自动批准工具操作？',
+    detail: `工程：${root}\n\n从下一轮开始，Agent 可以执行命令、联网、读写工程外的文件，无需逐次确认。命令可能删除文件或向外发送数据。仅在信任此对话时开启。\n\n授权仅限此对话，重启后仍生效。提问和 /check 保持只读。可在 Agent 顶部关闭授权。`,
+    buttons: ['取消', '开启 Full access'], defaultId: 0, cancelId: 0, noLink: true,
+  })
+  if (response !== 1 || !trusted(event)) return false
+  if (!safeStorage.isEncryptionAvailable() ||
+      (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text')) {
+    throw Error('本机安全存储不可用')
+  }
+  const token = crypto.randomBytes(32).toString('hex')
+  const data = { digest: crypto.createHash('sha256').update(token).digest('hex'),
+    protected: safeStorage.encryptString(token).toString('base64') }
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+  const temp = file + '.' + crypto.randomUUID()
+  fs.writeFileSync(temp, JSON.stringify(data), { mode: 0o600, flag: 'wx' })
+  fs.renameSync(temp, file)
+  return true
+})
+
+ipcMain.on('pw:access', (event, root, sid, revoke) => {
+  const read = () => {
+    if (!trusted(event)) return null
+    const file = accessFile(root, sid)
+    if (!fs.existsSync(file)) return ''
+    if (revoke) {
+      fs.unlinkSync(file)
+      return ''
+    }
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'))
+    return safeStorage.decryptString(Buffer.from(data.protected, 'base64'))
+  }
+  try { event.returnValue = read() } catch { event.returnValue = null }
+})
+
 // Synchronous flush is also available during beforeunload. Never use a renderer-supplied file path.
 ipcMain.on('pw:drafts', (event, root, value) => {
   const reply = () => {
@@ -606,7 +652,11 @@ app.whenReady().then(async () => {
   }
 
   if (mainWindow) {
-    await mainWindow.loadURL(frontendUrl)
+    // Old builds cached '/' on this same origin. Bypass even a fresh cached
+    // document while preserving localStorage, drafts and hashed assets.
+    const launchUrl = new URL(frontendUrl)
+    launchUrl.searchParams.set('pw_launch', crypto.randomUUID())
+    await mainWindow.loadURL(launchUrl.href)
     if (IS_SMOKE_TEST) {
       try {
         const ipcCheck = await mainWindow.webContents.executeJavaScript(

@@ -29,7 +29,9 @@ from app.services.agents.base import (
     clean_tool_display,
     extract_relative_tool_file,
 )
+from app.services.updater import get_current_version
 from app.services.permissions import (
+    permission_denial_reason,
     ExecutionBudgetTracker,
     NormalizedPermissionRequest,
     PermissionCapability,
@@ -114,42 +116,38 @@ def _parse_agy_quota(payload: dict, provider_id: str = "agy") -> ProviderQuota:
 
 def _gemini4_fallback_models() -> List[ProviderModelOption]:
     """Latest Gemini 4 lineup fallback when agy CLI is not yet signed in."""
-    e_low = ReasoningEffortOption(effort="low", label="轻量 (Low)")
-    e_med = ReasoningEffortOption(effort="medium", label="均衡 (Medium)")
-    e_high = ReasoningEffortOption(effort="high", label="深度 (High)")
-    e_xhigh = ReasoningEffortOption(effort="xhigh", label="超深 (XHigh)")
     return [
         ProviderModelOption(
             id="Gemini 4 Neon",
             label="Gemini 4 Neon",
             description="旗舰 Gemini 推理模型（Pro/Ultra 付费计划）",
             is_default=True,
-            default_effort="high",
-            supported_efforts=[e_low, e_med, e_high, e_xhigh],
+            default_effort="",
+            supported_efforts=[],
             context_window=1000000,
         ),
         ProviderModelOption(
             id="Gemini 4 Carbon",
             label="Gemini 4 Carbon",
             description="前沿均衡写作与编码模型",
-            default_effort="high",
-            supported_efforts=[e_low, e_med, e_high],
+            default_effort="",
+            supported_efforts=[],
             context_window=1000000,
         ),
         ProviderModelOption(
             id="Gemini 4 Hydrogen",
             label="Gemini 4 Hydrogen",
             description="轻量高速模型（全计划可用）",
-            default_effort="medium",
-            supported_efforts=[e_low, e_med, e_high],
+            default_effort="",
+            supported_efforts=[],
             context_window=1000000,
         ),
         ProviderModelOption(
             id="Orchestrator",
             label="Orchestrator",
             description="规划模型 + 高速执行模型协同",
-            default_effort="medium",
-            supported_efforts=[e_low, e_med, e_high],
+            default_effort="",
+            supported_efforts=[],
             context_window=1000000,
         ),
     ]
@@ -167,6 +165,21 @@ _ACP_EFFORT_LABELS = {
 }
 
 
+def _select_options(options: Any) -> List[Any]:
+    flat: List[Any] = []
+    if isinstance(options, list):
+        for opt in options:
+            if isinstance(opt, dict) and isinstance(opt.get("options"), list):
+                flat.extend(opt["options"])
+            else:
+                flat.append(opt)
+    return flat
+
+
+def _fixed_effort(model: str) -> bool:
+    return bool(re.search(r"(?:[-_]|\()(?:low|medium|high|xhigh)\)?$", model, re.I))
+
+
 def _parse_acp_models_and_config(
     sess_res: Dict[str, Any],
 ) -> Tuple[List[ProviderModelOption], Optional[str], Dict[str, str]]:
@@ -175,7 +188,8 @@ def _parse_acp_models_and_config(
     effort_cfg_id: Optional[str] = None
     effort_value_map: Dict[str, str] = {}
     discovered_efforts: List[ReasoningEffortOption] = []
-    discovered_default_effort = "medium"
+    discovered_default_effort = ""
+    model_cfg: Dict[str, Any] = {}
 
     if isinstance(config_options, list):
         for cfg in config_options:
@@ -184,10 +198,15 @@ def _parse_acp_models_and_config(
             cid = str(cfg.get("id") or cfg.get("configId") or "").strip()
             cat = str(cfg.get("category") or "").strip().lower()
             cname = str(cfg.get("name") or "").strip().lower()
+            if cat == "model" or cid.lower() == "model":
+                model_cfg = cfg
+                continue
+            if discovered_efforts:
+                continue
             combined = f"{cid.lower()} {cat} {cname}"
             if not cid or not any(tok in combined for tok in ("effort", "thinking", "reasoning", "thought")):
                 continue
-            raw_opts = cfg.get("options") or []
+            raw_opts = _select_options(cfg.get("options"))
             if not isinstance(raw_opts, list) or not raw_opts:
                 continue
             effort_cfg_id = cid
@@ -214,34 +233,33 @@ def _parse_acp_models_and_config(
                 discovered_default_effort = effort_value_map[cur_val.lower()]
             elif discovered_efforts:
                 discovered_default_effort = discovered_efforts[0].effort
-            break
 
     models_obj = sess_res.get("models") or {}
     raw_models = models_obj.get("availableModels") if isinstance(models_obj, dict) else []
     current_model_id = str(models_obj.get("currentModelId") or "").strip() if isinstance(models_obj, dict) else ""
 
+    if not raw_models and model_cfg:
+        raw_models = _select_options(model_cfg.get("options"))
+        current_model_id = str(model_cfg.get("currentValue") or "")
+
     models: List[ProviderModelOption] = []
     if isinstance(raw_models, list):
+        has_variants = any(
+            isinstance(m, dict) and _fixed_effort(str(m.get("modelId") or "")) for m in raw_models
+        )
         for idx, item in enumerate(raw_models):
             if not isinstance(item, dict):
                 continue
-            mid = str(item.get("modelId") or item.get("id") or "").strip()
+            mid = str(item.get("modelId") or item.get("value") or item.get("id") or "").strip()
             if not mid:
                 continue
             label = str(item.get("name") or item.get("displayName") or item.get("label") or mid).strip()
             desc = str(item.get("description") or "").strip()
-            if discovered_efforts:
-                efforts = list(discovered_efforts)
-                def_eff = discovered_default_effort
-            else:
-                efforts = [
-                    ReasoningEffortOption(effort="low", label="轻量 (Low)"),
-                    ReasoningEffortOption(effort="medium", label="均衡 (Medium)"),
-                    ReasoningEffortOption(effort="high", label="深度 (High)"),
-                ]
-                if "neon" in mid.lower() or "neon" in label.lower():
-                    efforts.append(ReasoningEffortOption(effort="xhigh", label="超深 (XHigh)"))
-                def_eff = "high" if ("neon" in mid.lower() or "neon" in label.lower()) else "medium"
+            # When a server lists concrete model+tier IDs its thought_level
+            # belongs to the current model only (other families may lack it).
+            fixed = has_variants or _fixed_effort(mid) or _fixed_effort(label)
+            efforts = [] if fixed else list(discovered_efforts)
+            def_eff = discovered_default_effort if efforts else ""
             is_def = (mid == current_model_id) if current_model_id else (idx == 0)
             models.append(
                 ProviderModelOption(
@@ -775,6 +793,7 @@ class _WarmAcpSession:
     stderr_lines: List[str] = field(default_factory=list)
     req_seq: int = 0
     initialized: bool = False
+    fixed_effort_models: set[str] = field(default_factory=set)
     model_config_id: Optional[str] = None
     effort_config_id: Optional[str] = None
     effort_value_map: Dict[str, str] = field(default_factory=dict)
@@ -861,9 +880,6 @@ class AcpAdapter(ProviderAdapter):
         self._active_sessions: Dict[str, str] = {}
         self._active_steers: Dict[str, Callable[[str, Sequence[Path]], Awaitable[bool]]] = {}
         self._warm_sessions: Dict[str, _WarmAcpSession] = {}
-        self._model_config_id: Optional[str] = None
-        self._effort_config_id: Optional[str] = None
-        self._effort_value_map: Dict[str, str] = {}
         self._cached_info: Optional[ProviderInfo] = None
         self._cached_info_ts: float = 0.0
         self._cached_quota: Optional[ProviderQuota] = None
@@ -1054,14 +1070,11 @@ class AcpAdapter(ProviderAdapter):
                         "fs": {"readTextFile": False, "writeTextFile": False},
                         "terminal": False,
                     },
-                    "clientInfo": {"name": "paper-workbench", "title": "Paper Workbench", "version": "0.0.4"},
+                    "clientInfo": {"name": "paper-workbench", "title": "Paper Workbench", "version": get_current_version()},
                 },
                 timeout=10.0,
             )
             sess_res = await warm.request("session/new", {"cwd": str(Path.cwd()), "mcpServers": []}, timeout=12.0)
-            m_cfg_id = _extract_acp_model_config_id(sess_res)
-            if m_cfg_id:
-                self._model_config_id = m_cfg_id
             return _parse_acp_models_and_config(sess_res)
         except Exception:
             return [], None, {}
@@ -1142,10 +1155,7 @@ class AcpAdapter(ProviderAdapter):
         models: List[ProviderModelOption] = []
         if authed:
             try:
-                models, eff_cfg_id, eff_map = await self._probe_acp_models()
-                if eff_cfg_id:
-                    self._effort_config_id = eff_cfg_id
-                    self._effort_value_map = eff_map
+                models, _, _ = await self._probe_acp_models()
             except Exception:
                 models = []
         if not models:
@@ -1371,6 +1381,7 @@ class AcpAdapter(ProviderAdapter):
             chosen: Optional[str] = None
             is_declined = True
             user_interacted = False
+            wait_ms = 0
 
             if ev.disposition == "allow" and opt_info.allow_once_id:
                 outcome_type = "selected"
@@ -1378,11 +1389,9 @@ class AcpAdapter(ProviderAdapter):
                 is_declined = False
             elif ev.disposition == "ask" and request_permission is not None and opt_info.allow_once_id:
                 user_interacted = True
-                budget.enter_wait()
-                try:
-                    decision = await request_permission(norm_req, reason)
-                finally:
-                    budget.exit_wait()
+                decision, wait_ms = await budget.wait_for_approval(
+                    request_permission(norm_req, reason), call_id, tool_meta
+                )
 
                 # Strict P1-1 anti-escalation: NEVER fall back to allow_always!
                 if decision in ("allow_once", "allow_session") and opt_info.allow_once_id:
@@ -1394,7 +1403,9 @@ class AcpAdapter(ProviderAdapter):
                     outcome_type = "selected" if opt_info.reject_id else "cancelled"
                     chosen = opt_info.reject_id
                     is_declined = True
-                    reason = "rejected by user"
+                    if decision == "cancelled":
+                        outcome_type = "cancelled"
+                    reason = permission_denial_reason(decision)
             else:
                 outcome_type = "selected" if opt_info.reject_id else "cancelled"
                 chosen = opt_info.reject_id
@@ -1406,7 +1417,7 @@ class AcpAdapter(ProviderAdapter):
             # Avoid duplicate permission rows when an already-tracked toolCall is auto-allowed
             should_emit_perm_row = is_declined or user_interacted or (call_id not in tool_meta)
             if should_emit_perm_row:
-                perm_call_id = f"{call_id}:perm" if (call_id in tool_meta and is_declined) else call_id
+                perm_call_id = f"{call_id}:perm" if call_id in tool_meta else call_id
                 await emit(
                     "tool_call",
                     {
@@ -1426,7 +1437,7 @@ class AcpAdapter(ProviderAdapter):
                         "status": "declined" if is_declined else "done",
                         "detail": safe_reason,
                         "file": rel_file,
-                        "duration_ms": 0,
+                        "duration_ms": wait_ms,
                     },
                 )
             if outcome_type == "selected" and chosen:
@@ -1566,7 +1577,7 @@ class AcpAdapter(ProviderAdapter):
                             "fs": {"readTextFile": False, "writeTextFile": False},
                             "terminal": False,
                         },
-                        "clientInfo": {"name": "paper-workbench", "title": "Paper Workbench", "version": "0.0.4"},
+                        "clientInfo": {"name": "paper-workbench", "title": "Paper Workbench", "version": get_current_version()},
                     },
                     timeout=20.0,
                 )
@@ -1609,64 +1620,36 @@ class AcpAdapter(ProviderAdapter):
 
                 warm.acp_session_id = str(sess_res.get("sessionId") or resume_target or "")
                 warm.rpc_cwd = cwd_res
-                m_cfg_id = _extract_acp_model_config_id(sess_res)
-                if m_cfg_id:
-                    warm.model_config_id = m_cfg_id
-                    self._model_config_id = m_cfg_id
-                _, eff_cfg_id, eff_map = _parse_acp_models_and_config(sess_res)
-                if eff_cfg_id:
-                    warm.effort_config_id = eff_cfg_id
-                    warm.effort_value_map = eff_map
-                    self._effort_config_id = eff_cfg_id
-                    self._effort_value_map = eff_map
+                warm.model_config_id = _extract_acp_model_config_id(sess_res)
+                models, warm.effort_config_id, warm.effort_value_map = _parse_acp_models_and_config(sess_res)
+                warm.fixed_effort_models = {m.id for m in models if _fixed_effort(m.label)}
 
             acp_session_id = warm.acp_session_id
             self._active_sessions[turn_id] = acp_session_id
 
             if model:
-                model_cfg_id = warm.model_config_id
-                set_via_config = False
-                if model_cfg_id:
-                    try:
-                        await warm.request(
-                            "session/set_config_option",
-                            {
-                                "sessionId": acp_session_id,
-                                "configId": model_cfg_id,
-                                "value": model,
-                            },
-                            timeout=10.0,
-                        )
-                        set_via_config = True
-                    except Exception:
-                        set_via_config = False
-                if not set_via_config:
-                    try:
-                        await warm.request(
-                            "session/set_model",
-                            {"sessionId": acp_session_id, "modelId": model},
-                            timeout=10.0,
-                        )
-                    except Exception:
-                        pass
+                if warm.model_config_id:
+                    updated = await warm.request(
+                        "session/set_config_option",
+                        {"sessionId": acp_session_id, "configId": warm.model_config_id, "value": model},
+                        timeout=10.0,
+                    )
+                else:
+                    updated = await warm.request(
+                        "session/set_model", {"sessionId": acp_session_id, "modelId": model}, timeout=10.0,
+                    )
+                if isinstance(updated, dict) and isinstance(updated.get("configOptions"), list):
+                    _, warm.effort_config_id, warm.effort_value_map = _parse_acp_models_and_config(updated)
 
-            eff_cfg_id = warm.effort_config_id or self._effort_config_id
-            eff_map = warm.effort_value_map or self._effort_value_map
-            if effort and effort.strip() and eff_cfg_id:
-                matched_val = eff_map.get(effort.strip().lower())
-                if matched_val:
-                    try:
-                        await warm.request(
-                            "session/set_config_option",
-                            {
-                                "sessionId": acp_session_id,
-                                "configId": eff_cfg_id,
-                                "value": matched_val,
-                            },
-                            timeout=10.0,
-                        )
-                    except Exception:
-                        pass
+            if effort and warm.effort_config_id and not (_fixed_effort(model) or model in warm.fixed_effort_models):
+                matched_val = warm.effort_value_map.get(effort.strip().lower())
+                if not matched_val:
+                    raise ValueError("当前模型不支持所选推理强度，请刷新模型列表。")
+                await warm.request(
+                    "session/set_config_option",
+                    {"sessionId": acp_session_id, "configId": warm.effort_config_id, "value": matched_val},
+                    timeout=10.0,
+                )
 
             async def _do_steer(steer_prompt: str, steer_imgs: Sequence[Path]) -> bool:
                 if warm.proc.returncode is not None or not warm.proc.stdin or not acp_session_id:
@@ -1735,7 +1718,8 @@ class AcpAdapter(ProviderAdapter):
             )
             warm.last_used_at = time.monotonic()
             return ProviderTurnResult(
-                ok=True,
+                ok=stop_reason == "end_turn",
+                error="" if stop_reason == "end_turn" else f"Agent 提前结束（{stop_reason}）",
                 final_message="".join(final_chunks).strip(),
                 session_id=acp_session_id,
                 stop_reason=stop_reason,

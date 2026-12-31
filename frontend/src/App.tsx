@@ -1,5 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { readingKey, readState, saveState } from './utils/readingState'
+import { rememberChoice, resolveChoice, restoredChoice, type AgentChoice } from './utils/agentChoice'
+import { chatDraftKey, discardChatDraft } from './utils/chatDraft'
 import { useDraftRecovery } from './utils/drafts'
 import { Group, Panel, Separator, useDefaultLayout, useGroupRef } from 'react-resizable-panels'
 import { ShieldAlert, WifiOff } from 'lucide-react'
@@ -79,7 +81,7 @@ interface SendOverride {
 const EMPTY_MACROS: Record<string, string> = {}
 const EMPTY_FILES: string[] = []
 const EMPTY_SLASH_COMMANDS: SlashCommandTemplate[] = []
-const PROVIDERS_CACHE_KEY = 'pw_cached_providers_v1'
+const PROVIDERS_CACHE_KEY = 'pw_cached_providers_v2'
 
 function readCachedProviders(): ProviderInfo[] {
   try {
@@ -98,10 +100,6 @@ function writeCachedProviders(provs: ProviderInfo[]): void {
   } catch {
     // ignore storage quota errors
   }
-}
-
-function pickPreferredProvider(provs: ProviderInfo[]): ProviderInfo | undefined {
-  return provs.find((p) => p.authenticated) || provs.find((p) => p.available) || provs[0]
 }
 
 function resolveSystemTheme(): 'light' | 'dark' {
@@ -136,20 +134,10 @@ export default function App() {
   const [quotas, setQuotas] = useState<Record<string, ProviderQuota>>({})
   const [providerUsage, setProviderUsage] = useState<ProviderUsageSnapshot | null>(null)
 
-  const [selectedProvider, setSelectedProvider] = useState<string>(() => {
-    const pref = pickPreferredProvider(readCachedProviders())
-    return pref?.id || 'codex'
-  })
-  const [selectedModel, setSelectedModel] = useState<string>(() => {
-    const pref = pickPreferredProvider(readCachedProviders())
-    const defModel = pref?.models.find((m) => m.id === pref.default_model) || pref?.models[0]
-    return defModel?.id || pref?.default_model || ''
-  })
-  const [effort, setEffort] = useState<string>(() => {
-    const pref = pickPreferredProvider(readCachedProviders())
-    const defModel = pref?.models.find((m) => m.id === pref.default_model) || pref?.models[0]
-    return defModel?.default_effort || 'medium'
-  })
+  const [wanted, setWanted] = useState<AgentChoice>()
+  const { provider: selectedProvider, model: selectedModel, effort } = useMemo(
+    () => resolveChoice(providers, wanted), [providers, wanted],
+  )
   const [agentMode, setAgentMode] = useState<'edit' | 'ask'>('edit')
 
   const [compiling, setCompiling] = useState(false)
@@ -186,8 +174,9 @@ export default function App() {
     setPdfScrollTarget(null)
     return () => locationRequest.current?.abort()
   }, [project?.workspace_id, project?.main_tex, project?.pdf_version, project?.pdf_ready])
+  const approvalRevision = useRef(0)
   useEffect(() => {
-    setPendingPermissions([])
+    setPendingPermissions((prev) => prev.filter((p) => p.workspace_id === project?.workspace_id))
   }, [project?.workspace_id])
   const [activeBlockId, setActiveBlockId] = useState('')
   const [contextChip, setContextChip] = useState<SelectionContext | null>(null)
@@ -200,8 +189,12 @@ export default function App() {
   const [queuedMessages, setQueuedMessages] = useState<QueuedAgentMessage[]>([])
   const [permissionMode, setPermissionMode] = useState<PermissionMode>('workspace-auto')
   const [pendingPermissions, setPendingPermissions] = useState<PendingPermissionRequest[]>([])
+  const [interruptedChat, setInterruptedChat] = useState<{
+    workspace: string; turn: string; session_id: string; prompt: string
+  } | null>(null)
   const [agentRunning, setAgentRunning] = useState(false)
   const [sessionId, setSessionId] = useState<string>('')
+  const [restoringChat, setRestoringChat] = useState(false)
 
   const [pendingDiff, setPendingDiff] = useState<TurnDiffResponse | null>(null)
   const [pendingDiffSource, setPendingDiffSource] = useState<string>('')
@@ -254,12 +247,25 @@ export default function App() {
   const chatGeneration = useRef(0)
   const restoredWorkspace = useRef('')
   const unchangedHistory = useRef<ChatMessageItem[] | null>(null)
+  const pendingSession = useRef('')
+  const restoreAccess = useCallback((root: string, sid: string, pending = '') => {
+    pendingSession.current = sid ? '' : pending
+    const target = sid || pending
+    setPermissionMode(target && window.paperDesktop?.access?.(root, target) ? 'full-access' : 'workspace-auto')
+  }, [])
   const selectChat = useCallback((sid: string) => {
+    const root = projectRef.current?.root_dir || ''
+    if (pendingSession.current && sid !== pendingSession.current) {
+      window.paperDesktop?.access?.(root, pendingSession.current, true)
+    }
+    if (!sid || sid !== pendingSession.current) restoreAccess(root, sid)
+    pendingSession.current = ''
     chatGeneration.current++
     restoredWorkspace.current = activeWorkspaceIdRef.current
     saveState(readingKey('chat', projectRef.current?.root_dir), { session: sid })
+    setRestoringChat(false)
     setSessionId(sid)
-  }, [])
+  }, [restoreAccess])
   const branchActionBusyRef = useRef(false)
   const awaitingAdmission = useRef<{
     id: string; sid: string; workspace: string; finish: (ok: boolean) => void
@@ -373,6 +379,35 @@ export default function App() {
     setToast(text)
     window.setTimeout(() => setToast((cur) => (cur === text ? '' : cur)), 3800)
   }, [])
+
+  const handlePermissionMode = useCallback(async (mode: PermissionMode) => {
+    const root = projectRef.current?.root_dir
+    const desktop = window.paperDesktop
+    if (!root || restoringChat || permissionModeRef.current === mode) return
+    const previous = sessionIdRef.current || pendingSession.current
+    const generation = chatGeneration.current
+    try {
+      if (mode === 'full-access') {
+        const sid = previous || 'sess_' + crypto.randomUUID()
+        if (!await desktop?.enableAccess?.(root, sid)) return
+        if (generation !== chatGeneration.current || root !== projectRef.current?.root_dir) {
+          desktop?.access?.(root, sid, true)
+          return
+        }
+        if (!sessionIdRef.current) {
+          pendingSession.current = sid
+          saveState(readingKey('chat', root), { session: '', pending: sid })
+        }
+      } else if (previous && permissionModeRef.current === 'full-access') {
+        if (desktop?.access?.(root, previous, true) !== '') throw Error('无法撤销授权')
+      }
+      permissionModeRef.current = mode
+      setPermissionMode(mode)
+      if (runningTurn.current) showToast('权限已更改，从下一轮生效。当前任务需要停止后重新发送才能应用新权限。')
+    } catch (error) {
+      showToast(`切换权限失败：${error}`)
+    }
+  }, [showToast, restoringChat])
 
   const confirmDrafts = useDraftRecovery(project?.root_dir ?? '', project?.workspace_id ?? '',
     sourceDrafts, setSourceDrafts, showToast)
@@ -493,26 +528,33 @@ export default function App() {
     if (snap.workspace_id && restoredWorkspace.current !== snap.workspace_id) {
       restoredWorkspace.current = snap.workspace_id
       const key = readingKey('chat', snap.project.root_dir)
-      const saved = readState(key).session
+      const chatState = readState(key)
+      const saved = chatState.session
       const history = (snap.sessions || []).filter(s => s.message_count > 0)
       // An explicitly opened blank session is distinct from a first launch after upgrade.
       const sid = saved === '' ? '' : history.find(s => s.session_id === saved)?.session_id || history[0]?.session_id
+      setWanted(restoredChoice(snap.project.root_dir, history.find(s => s.session_id === sid)))
+      restoreAccess(snap.project.root_dir, '', saved === '' ? chatState.pending : '')
       const generation = ++chatGeneration.current
+      setRestoringChat(Boolean(sid))
       if (sid) {
         api.getSession(sid, snap.workspace_id).then(detail => {
           if (generation !== chatGeneration.current || activeWorkspaceIdRef.current !== snap.workspace_id ||
               detail.session_id !== sid || messagesRef.current.length || sessionIdRef.current) return
           unchangedHistory.current = detail.messages
+          restoreAccess(snap.project.root_dir, sid)
           setSessionId(sid)
           setMessages(detail.messages)
         }).catch(() => {
           if (generation === chatGeneration.current) showToast('上次会话加载失败，可从历史会话重新打开。')
+        }).finally(() => {
+          if (activeWorkspaceIdRef.current === snap.workspace_id) setRestoringChat(false)
         })
       }
     }
     setUndoableTurn(snap.last_undoable?.available ? snap.last_undoable.turn : null)
     return true
-  }, [showToast])
+  }, [showToast, restoreAccess])
 
   const refreshProjectAndBlocks = useCallback(async () => {
     const seq = ++snapshotSeqRef.current
@@ -546,17 +588,23 @@ export default function App() {
     [showToast],
   )
 
-  const syncActiveTurnState = useCallback(async () => {
+  const syncActiveTurnState = useCallback(async (permissionsOnly = false) => {
+    const workspace = activeWorkspaceIdRef.current
+    const revision = ++approvalRevision.current
     try {
       const state = await api.getActiveTurn()
+      if (workspace !== activeWorkspaceIdRef.current || revision !== approvalRevision.current) return
+      const requests = state.has_running && Array.isArray(state.pending_permissions)
+        ? state.pending_permissions : []
+      setPendingPermissions(requests)
+      if (requests.length) setMcpMode(false)
+      if (permissionsOnly) return
       const action = reconcileActiveTurnState(state, pendingDiffRef.current)
       runningTurn.current = state.running_turn_id || ''
       setAgentRunning(action.running)
-      setPendingPermissions(
-        state.has_running && Array.isArray(state.pending_permissions)
-          ? state.pending_permissions
-          : [],
-      )
+      if (!streamingMsgIdRef.current && state.running_chat && state.running_turn_id && workspace) {
+        setInterruptedChat({ ...state.running_chat, workspace, turn: state.running_turn_id })
+      }
       if (action.kind === 'open_diff') {
         await openDiffForTurn(action.turnId, action.sourceLabel)
       } else if (action.kind === 'clear_stale_pending_diff') {
@@ -569,6 +617,44 @@ export default function App() {
       // ignore transient reconnect probe failure
     }
   }, [openDiffForTurn])
+
+  // Only reattach to the original conversation after its history has loaded.
+  useEffect(() => {
+    if (!interruptedChat || restoringChat || !agentRunning || streamingMsgIdRef.current) return
+    const { workspace, turn, session_id: sid, prompt } = interruptedChat
+    if (!sid || workspace !== project?.workspace_id || turn !== runningTurn.current) return
+    if (sid !== sessionId) {
+      if (sessionId || messagesRef.current.length || sessions.some((s) => s.session_id === sid && s.message_count)) return
+      if (readState(readingKey('chat', project.root_dir)).session !== sid) return
+      selectChat(sid)
+    }
+    const mid = `asst_recovered_${turn}`
+    streamingMsgIdRef.current = mid
+    setMessages((prev) => {
+      const tail = prev.at(-1)
+      const history = tail?.role === 'assistant' && tail.turnId === turn ? prev.slice(0, -1) : prev
+      const last = history.at(-1)
+      const next = [...history]
+      if (last?.role !== 'user' || last.text !== prompt) {
+        next.push({ id: `usr_recovered_${turn}`, role: 'user', text: prompt })
+      }
+      next.push({ id: mid, role: 'assistant', turnId: turn, text: '', status: 'streaming' })
+      return next
+    })
+    setInterruptedChat(null)
+  }, [interruptedChat, restoringChat, agentRunning, project, sessionId, sessions, selectChat])
+
+  // A reconnect or a suspended tab can miss a request or resolution.
+  useEffect(() => {
+    if (!agentRunning) return
+    const refresh = () => { if (!document.hidden) void syncActiveTurnState(true) }
+    window.addEventListener('focus', refresh)
+    const timer = window.setInterval(refresh, 10000)
+    return () => {
+      window.removeEventListener('focus', refresh)
+      window.clearInterval(timer)
+    }
+  }, [agentRunning, syncActiveTurnState])
 
   const persistCurrentSession = useCallback(
     async (msgs: ChatMessageItem[], sid: string) => {
@@ -594,6 +680,37 @@ export default function App() {
     },
     [],
   )
+
+  // Live events and reconnect snapshots share a single, privacy-safe notification path.
+  const notifiedApprovals = useRef(new Set<string>())
+  useEffect(() => {
+    if (!project?.workspace_id) return
+    const seen = notifiedApprovals.current
+    for (const request of pendingPermissions) {
+      if (request.workspace_id !== project.workspace_id || seen.has(request.request_id)) continue
+      if (request.expires_at && Date.parse(request.expires_at) <= Date.now()) continue
+      // Keep only opaque IDs in this tab so a reload cannot alert twice.
+      const key = 'pw:approval-notices:' + project.workspace_id
+      try {
+        const ids = JSON.parse(sessionStorage.getItem(key) || '[]')
+        if (Array.isArray(ids)) {
+          if (ids.includes(request.request_id)) {
+            seen.add(request.request_id)
+            continue
+          }
+          sessionStorage.setItem(key, JSON.stringify([...ids.slice(-127), request.request_id]))
+        }
+      } catch { /* the in-memory guard still applies */ }
+      seen.add(request.request_id)
+      if (seen.size > 512) seen.delete(seen.values().next().value!)
+      void dispatchTaskNotification({
+        settings: settings?.notifications, event: 'permission', action: 'agent',
+        title: 'Paper Workbench · 等待授权',
+        body: 'Agent 正在等待你审批一项操作，点击查看详情。',
+        turnId: request.turn_id, onBrowserClick: () => setMcpMode(false),
+      }).catch(() => {})
+    }
+  }, [pendingPermissions, project?.workspace_id, settings])
 
   // Handle native Electron notification click -> restore window & focus Diff or Agent
   useEffect(() => {
@@ -762,6 +879,12 @@ export default function App() {
     return () => window.clearTimeout(timer)
   }, [settings, handleCheckUpdates])
 
+  useEffect(() => {
+    if (providers.find(p => p.id === selectedProvider)?.supports_quota) {
+      void refreshQuota(selectedProvider, false).catch(() => {})
+    }
+  }, [providers, selectedProvider, refreshQuota])
+
   // 2-Stage Progressive Boot:
   // Stage 1 loads settings + aggregated workspace snapshot + projects + selection for instant first paint;
   // Stage 2 refreshes external CLI providers & live quota in the background without blocking PDF/text rendering.
@@ -791,27 +914,6 @@ export default function App() {
             if (cancelled) return
             setProviders(provs)
             writeCachedProviders(provs)
-            const curProv = provs.find((p) => p.id === selectedProviderRef.current)
-            const chosen =
-              curProv && (curProv.authenticated || curProv.available)
-                ? curProv
-                : pickPreferredProvider(provs)
-            if (chosen) {
-              setSelectedProvider(chosen.id)
-              const hasCurModel =
-                Boolean(selectedModelRef.current) &&
-                chosen.models.some((m) => m.id === selectedModelRef.current)
-              const defModel = hasCurModel
-                ? chosen.models.find((m) => m.id === selectedModelRef.current)
-                : chosen.models.find((m) => m.id === chosen.default_model) || chosen.models[0]
-              setSelectedModel(defModel?.id || chosen.default_model || '')
-              if (!hasCurModel && defModel?.default_effort) {
-                setEffort(defModel.default_effort)
-              }
-              if (chosen.supports_quota) {
-                refreshQuota(chosen.id, false).catch(() => {})
-              }
-            }
           })
           .catch(() => {})
 
@@ -1048,6 +1150,7 @@ export default function App() {
         return
       }
       if (type === 'turn_started') {
+        approvalRevision.current++
         flushStreamBuffer()
         runningTurn.current = payload.turn_id
         setAgentRunning(true)
@@ -1091,6 +1194,8 @@ export default function App() {
         return
       }
       if (type === 'permission_requested' && payload?.request_id) {
+        approvalRevision.current++
+        setMcpMode(false)
         const reqItem: PendingPermissionRequest = {
           request_id: String(payload.request_id),
           turn_id: String(payload.turn_id || ''),
@@ -1116,17 +1221,10 @@ export default function App() {
         setPendingPermissions((prev) =>
           prev.some((p) => p.request_id === reqItem.request_id) ? prev : [...prev, reqItem],
         )
-        dispatchTaskNotification({
-          settings: settingsRef.current?.notifications,
-          event: 'agent_done',
-          title: 'Paper Workbench · 需要审批权限',
-          body: `${reqItem.tool_name}: ${reqItem.detail || reqItem.file || '等待确认'}`,
-          action: 'agent',
-          turnId: reqItem.turn_id,
-        }).catch(() => {})
         return
       }
       if (type === 'permission_resolved' && payload?.request_id) {
+        approvalRevision.current++
         const resolvedId = String(payload.request_id)
         setPendingPermissions((prev) => prev.filter((p) => p.request_id !== resolvedId))
         return
@@ -1300,10 +1398,12 @@ export default function App() {
         return
       }
       if (type === 'turn_done') {
+        approvalRevision.current++
         flushStreamBuffer()
         if (runningTurn.current && runningTurn.current !== payload.turn_id) return
         runningTurn.current = ''
         setAgentRunning(false)
+        setInterruptedChat(null)
         const doneTid = String(payload.turn_id || '')
         if (doneTid) {
           const fixTid = `${doneTid}_fix`
@@ -1323,12 +1423,15 @@ export default function App() {
               const finishThinking = Boolean(m.thoughtStartedAt && !m.thoughtDone)
               return {
                 ...m,
-                text: m.text || payload.final_message || '已完成。',
+                text: mid.startsWith('asst_recovered_') && payload.final_message
+                  ? payload.final_message : m.text.trim() ? m.text : payload.final_message ||
+                  (payload.status === 'cancelled' ? '已取消本轮操作。'
+                    : payload.has_diff ? '已保留修改，请审阅差异。' : '本轮未收到有效回复。'),
                 thoughtDone: finishThinking ? true : m.thoughtDone,
                 thoughtDurationMs: finishThinking
                   ? Math.max(100, nowDone - m.thoughtStartedAt!)
                   : m.thoughtDurationMs,
-                status: payload.status === 'failed' ? 'error' : 'done',
+                status: payload.status === 'failed' || m.status === 'error' ? 'error' : 'done',
               }
             })
             return updatedMsgs
@@ -1461,6 +1564,9 @@ export default function App() {
       queuedMessagesRef.current = []
       setQueuedMessages([])
       setSessionId('')
+      setWanted(undefined)
+      restoreAccess(openedInfo.root_dir, '')
+      setRestoringChat(true)
       setProviderUsage(null)
       setLastCompile(null)
 
@@ -1474,6 +1580,7 @@ export default function App() {
       await refreshProjectAndBlocks()
       await syncActiveTurnState()
     } catch (err) {
+      if (restoredWorkspace.current !== activeWorkspaceIdRef.current) setRestoringChat(false)
       showToast(`打开工程失败: ${err}`)
     } finally {
       setCompiling(false)
@@ -1799,14 +1906,23 @@ export default function App() {
         showToast('上一条消息正在等待后端确认。')
         return false
       }
+      if (restoringChat) {
+        showToast('正在恢复对话和权限，请稍后再发送。')
+        return false
+      }
       const effectiveMode = modeOverride || agentMode
       const effectiveContext = contextOverride !== undefined ? contextOverride : contextChip
       const effectiveProvider = executionOverride?.provider || selectedProviderRef.current
       const effectiveModel =
         executionOverride?.model !== undefined ? executionOverride.model : selectedModelRef.current
-      const effectiveEffort = executionOverride?.effort || effort
-      const effectivePermissionMode =
-        executionOverride?.permissionMode || permissionModeRef.current
+      const modelInfo = providersRef.current.find((p) => p.id === effectiveProvider)
+        ?.models.find((m) => m.id === effectiveModel)
+      const effectiveEffort = effectiveProvider === 'agy' && !modelInfo?.supported_efforts?.length
+        ? '' : executionOverride?.effort ?? effort
+      const queuedMode = executionOverride?.permissionMode
+      // A queued send may not restore a revoked grant, or inherit a later upgrade.
+      const effectivePermissionMode = queuedMode === 'full-access'
+        ? permissionModeRef.current : queuedMode || permissionModeRef.current
       const selectedMarks = marks.filter((m) => markIds.includes(m.id))
       const displayText =
         prompt ||
@@ -1819,7 +1935,15 @@ export default function App() {
         executionOverride?.sessionId !== undefined
           ? executionOverride.sessionId || sessionIdRef.current
           : sessionIdRef.current
-      const sid = curSid || `sess_${Date.now()}`
+      const sid = curSid || pendingSession.current || 'sess_' + crypto.randomUUID()
+      const root = projectRef.current?.root_dir || ''
+      const accessToken = effectivePermissionMode === 'full-access'
+        ? window.paperDesktop?.access?.(root, sid) : undefined
+      if (effectivePermissionMode === 'full-access' && !accessToken) {
+        setPermissionMode('workspace-auto')
+        showToast('此对话的授权已失效，已恢复智能审批。请重新发送。')
+        return false
+      }
       const carryOverrides =
         pendingDiffRef.current?.status === 'pending_review' ? diffOverridesRef.current : {}
       const requestId = executionOverride?.queueId || (executionOverride?.branch ? `branch_${Date.now()}_${Math.random().toString(36).slice(2)}` : '')
@@ -1832,6 +1956,7 @@ export default function App() {
         effort: effectiveEffort,
         mode: effectiveMode,
         permission_mode: effectivePermissionMode,
+        access_token: accessToken,
         prompt,
         context: effectiveContext,
         mark_ids: markIds,
@@ -1846,7 +1971,12 @@ export default function App() {
         return false
       }
       clearPendingDequeueTimer()
-      if (!curSid) selectChat(sid)
+      if (!curSid) {
+        rememberChoice(root, sid, { provider: effectiveProvider, model: effectiveModel, effort: effectiveEffort })
+        const originalMode = permissionModeRef.current
+        selectChat(sid)
+        setPermissionMode(originalMode)
+      }
       else chatGeneration.current++
       const userMsg: ChatMessageItem = {
         id: `usr_${Date.now()}`,
@@ -1892,7 +2022,7 @@ export default function App() {
       }
       return true
     },
-    [agentMode, contextChip, effort, marks, showToast, refreshMarks, refreshSessionsAndUndo, clearPendingDequeueTimer, selectChat],
+    [agentMode, restoringChat, contextChip, effort, marks, showToast, refreshMarks, refreshSessionsAndUndo, clearPendingDequeueTimer, selectChat],
   )
   handleSendAgentRef.current = handleSendAgent
 
@@ -2015,17 +2145,19 @@ export default function App() {
           turn_id: turnId || '',
           decision,
         })
+        approvalRevision.current++
         if (res.ok) {
           setPendingPermissions((prev) => prev.filter((p) => p.request_id !== requestId))
         } else {
           showToast(res.error || '权限请求已过期')
-          setPendingPermissions((prev) => prev.filter((p) => p.request_id !== requestId))
+          await syncActiveTurnState(true)
         }
       } catch (err) {
         showToast(`发送权限审批失败：${err}`)
+        await syncActiveTurnState(true)
       }
     },
-    [showToast],
+    [showToast, syncActiveTurnState],
   )
 
   const resendBranch = useCallback(
@@ -2132,6 +2264,7 @@ export default function App() {
         const detail = await api.getSession(sid, workspace)
         if (generation !== chatGeneration.current || workspace !== activeWorkspaceIdRef.current) return
         clearPendingDequeueTimer()
+        setWanted(restoredChoice(projectRef.current?.root_dir || '', detail))
         selectChat(detail.session_id)
         unchangedHistory.current = detail.messages
         setMessages(detail.messages || [])
@@ -2151,7 +2284,12 @@ export default function App() {
       if (awaitingAdmission.current) return showToast("请等待本次发送确认后再操作会话。")
       const workspace = activeWorkspaceIdRef.current
       chatGeneration.current++
-      await api.deleteSession(sid, workspace)
+      const root = projectRef.current?.root_dir || ''
+      const key = chatDraftKey(root, sid)
+      const result = await api.deleteSession(sid, workspace)
+      if (!result.ok) return showToast('删除会话失败，已保留草稿。')
+      discardChatDraft(readingKey('model', root, sid))
+      if (!discardChatDraft(key)) showToast('会话已删除，本机聊天草稿清除失败。')
       if (workspace !== activeWorkspaceIdRef.current) return
       if (sessionIdRef.current === sid) {
         clearPendingDequeueTimer()
@@ -2578,21 +2716,18 @@ export default function App() {
   const handleOpenCommandPalette = useCallback(() => setCommandPaletteOpen(true), [])
   const handleOpenGlossary = useCallback(() => setGlossaryOpen(true), [])
   const handleToggleMcpMode = useCallback(() => setMcpMode((v) => !v), [])
-  const handleChangeProvider = useCallback(
-    (id: string) => {
-      setSelectedProvider(id)
-      const found = providersRef.current.find((p) => p.id === id)
-      const defModel = found?.models.find((m) => m.id === found.default_model) || found?.models[0]
-      setSelectedModel(defModel?.id || found?.default_model || '')
-      if (defModel?.default_effort) {
-        setEffort(defModel.default_effort)
-      }
-      if (found?.supports_quota) {
-        refreshQuota(id, false).catch(() => {})
-      }
-    },
-    [refreshQuota],
-  )
+  const chooseModel = useCallback((selection: Partial<AgentChoice>) => {
+    const choice = resolveChoice(providersRef.current, selection)
+    setWanted(choice)
+    rememberChoice(projectRef.current?.root_dir || '', sessionIdRef.current, choice)
+  }, [])
+  const handleChangeProvider = useCallback((provider: string) => chooseModel({ provider }), [chooseModel])
+  const handleChangeModel = useCallback((model: string) => chooseModel({
+    provider: selectedProviderRef.current, model, effort: effortRef.current,
+  }), [chooseModel])
+  const handleChangeEffort = useCallback((next: string) => chooseModel({
+    provider: selectedProviderRef.current, model: selectedModelRef.current, effort: next,
+  }), [chooseModel])
   const handleClearContext = useCallback(() => setContextChip(null), [])
   const handleOpenDiffFromAgent = useCallback(
     (tid: string) => {
@@ -2847,6 +2982,7 @@ export default function App() {
               <Separator className="pw-resize-handle" onDoubleClick={resetLayout} title="拖拽调整宽度 · 双击复位" />
               <Panel id="agent" defaultSize="25%" minSize="18%">
                 <AgentPane
+                  draftKey={restoringChat ? '' : chatDraftKey(project?.root_dir || '', sessionId)}
                   providers={providers}
                   selectedProvider={selectedProvider}
                   selectedModel={selectedModel}
@@ -2871,10 +3007,10 @@ export default function App() {
                   lang={lang}
                   sendSignal={sendSignal}
                   onChangeProvider={handleChangeProvider}
-                  onChangeModel={setSelectedModel}
-                  onChangeEffort={setEffort}
+                  onChangeModel={handleChangeModel}
+                  onChangeEffort={handleChangeEffort}
                   onChangeMode={setAgentMode}
-                  onChangePermissionMode={setPermissionMode}
+                  onChangePermissionMode={handlePermissionMode}
                   onReplyPermission={handleReplyPermission}
                   onClearContext={handleClearContext}
                   onNewSession={handleNewSession}

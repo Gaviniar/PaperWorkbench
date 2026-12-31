@@ -28,7 +28,9 @@ from app.services.agents.base import (
     clean_tool_display,
     extract_relative_tool_file,
 )
+from app.services.updater import get_current_version
 from app.services.permissions import (
+    permission_denial_reason,
     ExecutionBudgetTracker,
     NormalizedPermissionRequest,
     PermissionCapability,
@@ -550,7 +552,11 @@ class CodexAppServerAdapter(ProviderAdapter):
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
 
         holder: List[Optional[_WarmCodexProcess]] = [None]
-        perm_tasks: set[asyncio.Task[Any]] = set()
+        perm_tasks: Dict[Any, asyncio.Task[Any]] = {}
+
+        def forget_request(request_id: Any, task: asyncio.Task[Any]) -> None:
+            if perm_tasks.get(request_id) is task:
+                perm_tasks.pop(request_id, None)
 
         async def _drain_stderr() -> None:
             assert proc.stderr is not None
@@ -621,8 +627,8 @@ class CodexAppServerAdapter(ProviderAdapter):
                                         pass
 
                             t = asyncio.create_task(_run_approval())
-                            perm_tasks.add(t)
-                            t.add_done_callback(perm_tasks.discard)
+                            perm_tasks[rid] = t
+                            t.add_done_callback(lambda task, key=rid: forget_request(key, task))
                         else:
                             await ws.send_json(
                                 {"id": rid, "error": {"code": -32601, "message": f"Unsupported request: {method}"}}
@@ -631,6 +637,10 @@ class CodexAppServerAdapter(ProviderAdapter):
 
                     method = msg.get("method", "")
                     params = msg.get("params", {}) or {}
+                    if method == "serverRequest/resolved":
+                        task = perm_tasks.pop(params.get("requestId"), None)
+                        if task and not task.done():
+                            task.cancel()
                     if ws.on_notification is not None:
                         await ws.on_notification(method, params)
             except asyncio.CancelledError:
@@ -638,7 +648,7 @@ class CodexAppServerAdapter(ProviderAdapter):
             except Exception as exc:
                 reader_exc = exc
             finally:
-                for t in list(perm_tasks):
+                for t in list(perm_tasks.values()):
                     if not t.done():
                         t.cancel()
                 perm_tasks.clear()
@@ -960,22 +970,21 @@ class CodexAppServerAdapter(ProviderAdapter):
 
             reason = ev.reason
             user_interacted = False
+            wait_ms = 0
             if ev.disposition == "allow":
                 decision = "accept"
             elif ev.disposition == "ask" and request_permission is not None:
                 user_interacted = True
-                budget.enter_wait()
-                try:
-                    user_choice = await request_permission(norm_req, reason)
-                finally:
-                    budget.exit_wait()
+                user_choice, wait_ms = await budget.wait_for_approval(
+                    request_permission(norm_req, reason), call_id, tool_meta
+                )
 
                 if user_choice in ("allow_once", "allow_session"):
                     decision = "accept"
                     reason = f"approved by user ({user_choice})"
                 else:
                     decision = "decline"
-                    reason = "rejected by user"
+                    reason = permission_denial_reason(user_choice)
             else:
                 decision = "decline"
 
@@ -983,7 +992,7 @@ class CodexAppServerAdapter(ProviderAdapter):
             last_tool_status = f"{method} -> {decision} ({safe_reason})"
             should_emit_perm_row = (decision != "accept") or user_interacted or (call_id not in tool_meta)
             if should_emit_perm_row:
-                perm_call_id = f"{call_id}:perm" if (call_id in tool_meta and decision != "accept") else call_id
+                perm_call_id = f"{call_id}:perm" if call_id in tool_meta else call_id
                 await emit(
                     "tool_call",
                     {
@@ -1003,7 +1012,7 @@ class CodexAppServerAdapter(ProviderAdapter):
                         "status": "done" if decision == "accept" else "declined",
                         "detail": safe_reason,
                         "file": rel_file,
-                        "duration_ms": 0,
+                        "duration_ms": wait_ms,
                     },
                 )
             await warm.send_json({"id": rid, "result": {"decision": decision}})
@@ -1125,7 +1134,7 @@ class CodexAppServerAdapter(ProviderAdapter):
             if not warm.initialized:
                 await warm.request(
                     "initialize",
-                    {"clientInfo": {"name": "paper-workbench", "version": "0.0.4"}},
+                    {"clientInfo": {"name": "paper-workbench", "version": get_current_version()}},
                 )
                 await warm.send_json({"method": "initialized", "params": {}})
                 warm.initialized = True
@@ -1134,7 +1143,7 @@ class CodexAppServerAdapter(ProviderAdapter):
             sandbox_mode = "read-only" if read_only else "workspace-write"
             approval_policy = (
                 "on-request"
-                if (permission_mode == "workspace-auto" and request_permission is not None)
+                if (permission_mode == "workspace-auto" and request_permission is not None) or (permission_mode == "full-access" and not read_only)
                 else "never"
             )
             if provider_session_id:

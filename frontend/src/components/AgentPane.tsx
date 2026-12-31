@@ -1,7 +1,10 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { useChatScroll } from '../utils/useChatScroll'
+import { useChatDraft } from '../utils/chatDraft'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
+  ArrowDown,
   ArrowUp,
   AtSign,
   Bookmark,
@@ -63,6 +66,7 @@ import { MarksQueue } from './MarksQueue'
 import { SelectMenu } from './ui/SelectMenu'
 
 interface AgentPaneProps {
+  draftKey?: string
   providers: ProviderInfo[]
   selectedProvider: string
   selectedModel: string
@@ -153,6 +157,10 @@ const PERMISSION_MODE_OPTIONS = [
     dotClass: 'bg-amber-500',
   },
 ]
+const DESKTOP_PERMISSION_OPTIONS = [...PERMISSION_MODE_OPTIONS, {
+  value: 'full-access', label: 'Full access', dotClass: 'bg-amber-500',
+  description: '本对话自动批准工具操作，重启后保留。提问和 /check 只读。',
+}]
 const MAX_COMPOSER_ATTACHMENTS = 4
 const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
 const ALLOWED_IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/webp'])
@@ -900,6 +908,13 @@ function PermissionApprovalStack({
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({})
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({})
   const [copiedId, setCopiedId] = useState<string | null>(null)
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    if (!requests.length) return
+    setNow(Date.now())
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [requests.length])
   if (!requests.length) return null
 
   const kindLabel = (kind: string) => {
@@ -937,9 +952,10 @@ function PermissionApprovalStack({
   }
 
   return (
-    <div className="space-y-2">
-      {requests.map((req) => {
-        const busy = Boolean(busyIds[req.request_id])
+    <div className="mx-2 mt-2 shrink-0">
+      {requests.slice(0, 1).map((req) => {
+        const remaining = Math.ceil((Date.parse(req.expires_at || '') - now) / 1000)
+        const busy = Boolean(busyIds[req.request_id]) || remaining <= 0
         const allowedOptions = new Set<PermissionDecision>(
           req.options && req.options.length > 0 ? req.options : ['reject'],
         )
@@ -963,15 +979,22 @@ function PermissionApprovalStack({
             data-testid="permission-approval-card"
             role="group"
             aria-label={kindLabel(req.kind)}
-            className="rounded-xl border border-amber-500/45 bg-[var(--pw-bg-elevated)] shadow-md p-3 space-y-2 text-xs"
+            className="rounded-xl border border-amber-500/60 bg-[var(--pw-bg-elevated)] shadow-md p-2 space-y-2 text-xs"
           >
+            <div className="flex justify-between items-center gap-1 font-semibold text-amber-700 dark:text-amber-300">
+              <span role="status">等待授权{requests.length > 1 && `（共 ${requests.length} 项）`}</span>
+              {Number.isFinite(remaining) && (
+                <span className="tabular-nums">{remaining > 0 ? `${remaining} 秒后自动拒绝` : '审批已过期'}</span>
+              )}
+            </div>
+            <div className="max-h-[22vh] overflow-auto space-y-2 break-words">
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                 <ShieldAlert className="w-4 h-4 shrink-0 text-amber-500" />
                 <span className="font-semibold text-[13px] text-[var(--pw-text-primary)] truncate">
                   {kindLabel(req.kind)}
                 </span>
-                <span className="px-1.5 py-0.5 rounded bg-[var(--pw-bg-subtle)] border border-[var(--pw-border)] font-mono text-[11px] text-[var(--pw-text-muted)] shrink-0">
+                <span className="px-1.5 py-0.5 rounded bg-[var(--pw-bg-subtle)] border border-[var(--pw-border)] font-mono text-[11px] text-[var(--pw-text-muted)] break-all">
                   {req.tool_name}
                 </span>
                 {req.sensitive_redacted && (
@@ -1070,6 +1093,7 @@ function PermissionApprovalStack({
               </p>
             )}
 
+            </div>
             <div className="flex items-center justify-end gap-1.5 flex-wrap pt-0.5">
               {allowedOptions.has('reject') && (
                 <button
@@ -1110,6 +1134,7 @@ function PermissionApprovalStack({
 }
 
 interface AgentComposerProps {
+  draftKey?: string
   providers: ProviderInfo[]
   currentProvider?: ProviderInfo
   selectedProvider: string
@@ -1117,7 +1142,6 @@ interface AgentComposerProps {
   effort: string
   effortOptions: { value: string; label: string; description: string }[]
   mode: 'edit' | 'ask'
-  permissionMode: PermissionMode
   running: boolean
   queuedMessages: QueuedAgentMessage[]
   contextChip: SelectionContext | null
@@ -1135,7 +1159,6 @@ interface AgentComposerProps {
   onChangeModel: (model: string) => void
   onChangeEffort: (effort: string) => void
   onChangeMode: (mode: 'edit' | 'ask') => void
-  onChangePermissionMode?: (mode: PermissionMode) => void
   onClearContext: () => void
   onNewSession: () => void
   onSend: (prompt: string, markIds: number[], attachments?: ChatAttachment[]) => boolean
@@ -1153,6 +1176,7 @@ interface AgentComposerProps {
 }
 
 const AgentComposer = memo(function AgentComposer({
+  draftKey,
   providers,
   currentProvider,
   selectedProvider,
@@ -1160,7 +1184,6 @@ const AgentComposer = memo(function AgentComposer({
   effort,
   effortOptions,
   mode,
-  permissionMode,
   running,
   queuedMessages,
   contextChip,
@@ -1178,7 +1201,6 @@ const AgentComposer = memo(function AgentComposer({
   onChangeModel,
   onChangeEffort,
   onChangeMode,
-  onChangePermissionMode,
   onClearContext,
   onNewSession,
   onSend,
@@ -1194,7 +1216,7 @@ const AgentComposer = memo(function AgentComposer({
   onRefreshQuota,
   onOpenProviderSettings,
 }: AgentComposerProps) {
-  const [input, setInput] = useState('')
+  const [input, setInput] = useChatDraft(draftKey, onToast)
   const [attachments, setAttachments] = useState<ChatAttachment[]>([])
   const [uploadingImage, setUploadingImage] = useState(false)
   const [dragActive, setDragActive] = useState(false)
@@ -1209,7 +1231,7 @@ const AgentComposer = memo(function AgentComposer({
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const hasPayload = Boolean(input.trim()) || checkedMarkIds.length > 0 || attachments.length > 0
+  const hasPayload = draftKey !== '' && (Boolean(input.trim()) || checkedMarkIds.length > 0 || attachments.length > 0)
   const canSend = !running && hasPayload && !uploadingImage
 
   const uploadImageFiles = async (rawFiles: File[]) => {
@@ -1427,7 +1449,7 @@ const AgentComposer = memo(function AgentComposer({
         attachments.length > 0
           ? await onSteer(trimmed, checkedMarkIds, attachments)
           : await onSteer(trimmed, checkedMarkIds)
-      if (ok) {
+      if (ok && textareaRef.current?.value === input) {
         setInput('')
         setAttachments([])
       }
@@ -1877,6 +1899,8 @@ const AgentComposer = memo(function AgentComposer({
 
         <textarea
           ref={textareaRef}
+          data-testid="agent-composer"
+          disabled={draftKey === ''}
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onPaste={(e) => {
@@ -1894,6 +1918,7 @@ const AgentComposer = memo(function AgentComposer({
             }
           }}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return
             if (slashMatches.length > 0) {
               if (e.key === 'ArrowDown') {
                 e.preventDefault()
@@ -1968,6 +1993,7 @@ const AgentComposer = memo(function AgentComposer({
               onChange={onChangeProvider}
               side="top"
               maxLabelWidth="max-w-[84px]"
+              animated
               title="切换 Agent Provider"
             />
             <SelectMenu
@@ -1975,27 +2001,20 @@ const AgentComposer = memo(function AgentComposer({
               options={modelOptions}
               onChange={onChangeModel}
               side="top"
-              maxLabelWidth="max-w-[110px]"
+              maxLabelWidth="max-w-[198px]"
+              searchable
+              animated
               title="切换实时模型"
             />
-            <SelectMenu
+            {effortOptions.length > 0 && <SelectMenu
               value={effort}
               options={effortOptions}
               onChange={onChangeEffort}
               side="top"
               maxLabelWidth="max-w-[84px]"
+              animated
               title="模型推理强度（随当前模型动态适配）"
-            />
-            {onChangePermissionMode && (
-              <SelectMenu
-                value={permissionMode}
-                options={PERMISSION_MODE_OPTIONS}
-                onChange={(val) => onChangePermissionMode(val as PermissionMode)}
-                side="top"
-                maxLabelWidth="max-w-[78px]"
-                title="切换权限审批策略（智能审批 / 严格沙盒）"
-              />
-            )}
+            />}
           </div>
 
           <div className="flex items-center gap-1.5 ml-auto">
@@ -2349,6 +2368,7 @@ function ContextRingIcon({ percent }: { percent: number }) {
 }
 
 export const AgentPane = memo(function AgentPane({
+  draftKey,
   providers,
   selectedProvider,
   selectedModel,
@@ -2406,10 +2426,10 @@ export const AgentPane = memo(function AgentPane({
   const [showSummaryModal, setShowSummaryModal] = useState(false)
   const [summaryText, setSummaryText] = useState('')
   const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null)
-  const scrollRef = useRef<HTMLDivElement>(null)
+  const timeline = useChatScroll(draftKey)
 
   const currentProvider = useMemo(
-    () => providers.find((p) => p.id === selectedProvider) || providers[0],
+    () => providers.find((p) => p.id === selectedProvider),
     [providers, selectedProvider],
   )
   const selectedModelObj = useMemo(
@@ -2433,12 +2453,12 @@ export const AgentPane = memo(function AgentPane({
         description: e.description || '',
       }))
     }
-    return DEFAULT_EFFORTS
-  }, [selectedModelObj])
+    return selectedProvider === 'agy' ? [] : DEFAULT_EFFORTS
+  }, [selectedModelObj, selectedProvider])
 
   // Auto-align effort when switching to a model whose supported efforts differ
   useEffect(() => {
-    if (!effortOptions.length) return
+    if (!selectedModelObj || !effortOptions.length) return
     if (!effortOptions.some((o) => o.value === effort)) {
       const preferred =
         selectedModelObj?.default_effort &&
@@ -2447,11 +2467,7 @@ export const AgentPane = memo(function AgentPane({
           : effortOptions[0].value
       onChangeEffort(preferred)
     }
-  }, [effortOptions, effort, selectedModelObj?.default_effort, onChangeEffort])
-
-  useEffect(() => {
-    scrollRef.current?.scrollTo?.({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
-  }, [messages])
+  }, [effortOptions, effort, selectedModelObj, onChangeEffort])
 
   // Base Context Window Token Breakdown (caches completed message tokens by ID; excludes composer draft)
   const baseContext = useMemo<BaseContextBreakdown>(() => {
@@ -2537,6 +2553,16 @@ export const AgentPane = memo(function AgentPane({
         </div>
 
         <div className="flex items-center gap-1">
+          {onChangePermissionMode && (
+            <SelectMenu
+              value={permissionMode}
+              options={window.paperDesktop?.enableAccess ? DESKTOP_PERMISSION_OPTIONS : PERMISSION_MODE_OPTIONS}
+              className={permissionMode === 'full-access' ? 'border-amber-500/70 bg-amber-500/10' : ''}
+              onChange={(val) => onChangePermissionMode(val as PermissionMode)}
+              maxLabelWidth="max-w-[78px]"
+              title={window.paperDesktop?.enableAccess ? '切换权限审批策略（智能审批 / 严格沙盒 / Full access）' : '切换权限审批策略（智能审批 / 严格沙盒）'}
+            />
+          )}
           <button
             onClick={openSummary}
             className="p-1.5 rounded-md hover:bg-[var(--pw-bg-hover)] text-[var(--pw-text-secondary)] hover:text-[var(--pw-text-primary)]"
@@ -2553,6 +2579,8 @@ export const AgentPane = memo(function AgentPane({
           </button>
         </div>
       </div>
+
+      <PermissionApprovalStack requests={pendingPermissions} onReply={onReplyPermission} />
 
       {/* Auth hint banner only if selected provider is unauthenticated */}
       {currentProvider && !currentProvider.authenticated && (
@@ -2572,7 +2600,9 @@ export const AgentPane = memo(function AgentPane({
       )}
 
       {/* Conversation Timeline */}
-      <div ref={scrollRef} className="flex-1 overflow-auto px-3.5 py-4 space-y-4 text-sm">
+      <div className="relative min-h-0 flex-1">
+        <div ref={timeline.viewport} data-testid="agent-timeline" className="h-full overflow-auto overscroll-contain text-sm">
+          <div ref={timeline.content} className="px-3.5 py-4 space-y-4">
         {messages.length === 0 && (
           <div className="text-[var(--pw-text-secondary)] text-center py-14 px-4 space-y-2 leading-6">
             <p className="font-semibold text-[var(--pw-text-primary)] text-[15px]">单窗口论文改稿助手</p>
@@ -2595,15 +2625,19 @@ export const AgentPane = memo(function AgentPane({
             onPreviewImage={setPreviewImageUrl}
           />
         ))}
+          </div>
+        </div>
+        {timeline.paused && (
+          <button type="button" onClick={timeline.resume}
+            className="absolute bottom-2 left-1/2 -translate-x-1/2 inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 border border-[var(--pw-border)] bg-[var(--pw-bg-elevated)] text-xs shadow-md hover:bg-[var(--pw-bg-hover)]">
+            <ArrowDown className="h-3.5 w-3.5" />回到最新
+          </button>
+        )}
       </div>
 
-      {/* Collapsible Batch Marks Queue + Interactive Permission Approval Card + Isolated Composer */}
-      <div className="shrink-0 p-3 pt-1 space-y-2 relative">
-        <PermissionApprovalStack
-          requests={pendingPermissions}
-          onReply={onReplyPermission}
-        />
-
+      <div className={pendingPermissions.length
+        ? 'min-h-0 max-h-[32%] overflow-y-auto p-2 space-y-2 relative'
+        : 'shrink-0 p-3 pt-1 space-y-2 relative'}>
         <MarksQueue
           marks={marks}
           activeMarkId={activeMarkId}
@@ -2615,6 +2649,8 @@ export const AgentPane = memo(function AgentPane({
         />
 
         <AgentComposer
+          key={draftKey}
+          draftKey={draftKey}
           providers={providers}
           currentProvider={currentProvider}
           selectedProvider={selectedProvider}
@@ -2622,7 +2658,6 @@ export const AgentPane = memo(function AgentPane({
           effort={effort}
           effortOptions={effortOptions}
           mode={mode}
-          permissionMode={permissionMode}
           running={running}
           queuedMessages={queuedMessages}
           contextChip={contextChip}
@@ -2640,7 +2675,6 @@ export const AgentPane = memo(function AgentPane({
           onChangeModel={onChangeModel}
           onChangeEffort={onChangeEffort}
           onChangeMode={onChangeMode}
-          onChangePermissionMode={onChangePermissionMode}
           onClearContext={onClearContext}
           onNewSession={onNewSession}
           onSend={onSend}

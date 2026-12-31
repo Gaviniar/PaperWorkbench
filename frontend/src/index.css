@@ -254,3 +254,32 @@ html.dark .pw-pdf-page {
 ::-webkit-scrollbar-thumb:hover {
   background: var(--pw-text-muted);
 }
+
+/* Agent controls. Animate the menu independently of Radix positioning. */
+[data-picker][role="menu"] [data-selected] {
+  background: color-mix(in srgb, var(--pw-accent) 10%, transparent);
+  box-shadow: inset 2px 0 var(--pw-accent);
+}
+[data-picker][role="menu"] [data-selected] svg { color: var(--pw-accent); }
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes picker-menu-in {
+    from { opacity: 0; transform: translateY(var(--picker-y, 5px)) scale(.97); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  @keyframes picker-value-in {
+    from { opacity: .25; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  [data-picker][role="menu"] {
+    transform-origin: var(--radix-dropdown-menu-content-transform-origin);
+    animation: picker-menu-in 160ms cubic-bezier(.2,.75,.25,1);
+  }
+  [data-picker][role="menu"][data-side="bottom"] { --picker-y: -5px; }
+  [data-picker][role="menu"][data-state="closed"] { animation: picker-menu-in 95ms ease-in reverse; }
+  [data-picker] [role="menuitem"] { transition: background-color 110ms, box-shadow 110ms; }
+  [data-picker] [role="menuitem"] > div { transition: transform 130ms ease-out; }
+  [data-picker] [role="menuitem"][data-highlighted] > div { transform: translateX(3px); }
+  button[data-picker] > svg:last-child { transition: transform 160ms ease-out; }
+  button[data-picker][data-state="open"] > svg:last-child { transform: rotate(180deg); }
+  button[data-picker] > span[title], [data-picker] [data-selected] svg { animation: picker-value-in 180ms ease-out; }
+}

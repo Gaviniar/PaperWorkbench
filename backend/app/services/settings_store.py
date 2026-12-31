@@ -241,6 +241,7 @@ class CommandsSettings(BaseModel):
 
 class NotificationsSettings(BaseModel):
     trigger_mode: Literal["unfocused", "always", "off"] = "unfocused"
+    notify_permission: bool = True
     notify_agent_done: bool = True
     notify_mcp_diff: bool = True
     notify_errors: bool = True

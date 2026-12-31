@@ -509,6 +509,14 @@ active_thread_id = "thr_codex_001"
 def run_turn_worker(prompt_text, turn_id):
     steer_ev.clear()
     send({"method": "turn/started", "params": {"turn": {"id": turn_id}}})
+    if "WITHDRAW_REQUEST" in prompt_text:
+        send({"id": "withdraw", "method": "item/commandExecution/requestApproval",
+              "params": {"command": "Get-ChildItem -Name", "itemId": "ls"}})
+        time.sleep(0.15)
+        send({"method": "serverRequest/resolved", "params": {"requestId": "withdraw"}})
+        time.sleep(0.15)
+        send({"method": "turn/completed", "params": {"turn": {"id": turn_id, "status": "completed"}}})
+        return
     if "DECLINE_ME" in prompt_text:
         approval_ev.clear()
         send({
@@ -648,6 +656,18 @@ async def test_codex_mock_rpc_resume_fallback_steer_decline_and_idle_timeout(tmp
     declined = [p for ev, p in emit_dec.events if ev == "tool_result" and p.get("status") == "declined"]
     assert len(declined) == 1
     assert "escap" in declined[0]["detail"].lower() or "逃逸" in declined[0]["detail"]
+
+    from app.services.permissions import PermissionManager
+    manager = PermissionManager()
+    withdrawal = _EventCollector()
+    await adapter.run_turn(
+        turn_id="withdraw", cwd=work_dir, prompt="WITHDRAW_REQUEST", read_only=False,
+        request_permission=lambda req, reason: manager.request_approval(req, reason, withdrawal),
+        emit=withdrawal,
+    )
+    assert not manager.list_pending(turn_id="withdraw")
+    assert any(name == "permission_resolved" and data["decision"] == "cancelled"
+               for name, data in withdrawal.events)
 
     # 5. Live `turn/steer` mid-turn
     steer_ready = asyncio.Event()
@@ -1160,3 +1180,23 @@ async def test_orchestrator_steer_active_turn_binds_marks_and_emits_event(tmp_pa
     assert any(ev == "turn_steered" and p.get("turn_id") == handle.turn_id for ev, p in emit.events)
     assert any(ev == "marks_updated" and p.get("reason") == "steered_bound_in_review" for ev, p in emit.events)
 
+
+
+def test_acp_model_variants_and_grouped_select():
+    from app.services.agents.acp_adapter import _parse_acp_models_and_config
+    opts = {"id": "choice", "category": "model", "currentValue": "carbon-high",
+            "options": [{"group": "Gemini", "options": [
+                {"value": "carbon-high", "name": "Gemini Carbon (High)"},
+                {"value": "neon", "name": "Gemini Neon"}]}]}
+    models, cfg, _ = _parse_acp_models_and_config({"configOptions": [opts]})
+    assert cfg is None and models[0].is_default
+    assert all(not m.supported_efforts and not m.default_effort for m in models)
+    models, cfg, _ = _parse_acp_models_and_config({"configOptions": [
+        {"id": "thought_level", "options": [{"value": "medium"}]}, opts]})
+    assert cfg == "thought_level" and not models[0].supported_efforts
+    assert models[1].default_effort == "medium"
+    models, _, _ = _parse_acp_models_and_config({
+        "models": {"availableModels": [{"modelId": "gemini-4-carbon-high"},
+                                        {"modelId": "orchestrator-carbon"}]},
+        "configOptions": [{"id": "thought_level", "options": ["high"]}]})
+    assert all(not model.supported_efforts for model in models)

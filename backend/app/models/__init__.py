@@ -358,7 +358,7 @@ class AgentTurnRequest(BaseModel):
     model: str = ""
     effort: str = "medium"
     mode: Literal["edit", "ask"] = "edit"
-    permission_mode: Literal["workspace-auto", "strict-auto"] = "workspace-auto"
+    permission_mode: Literal["workspace-auto", "strict-auto", "full-access"] = "workspace-auto"
     prompt: str = ""
     context: Optional[SelectionContext] = None
     mark_ids: List[int] = Field(default_factory=list)

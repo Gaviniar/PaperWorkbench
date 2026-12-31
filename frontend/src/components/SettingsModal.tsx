@@ -1808,6 +1808,13 @@ export function SettingsModal({
                   </div>
 
                   <ToggleRow
+                    label="智能审批等待授权提醒"
+                    description="前台和后台都提醒，同一请求只提醒一次。通知不含命令和论文内容，关闭系统弹窗后仅保留应用内提示。"
+                    checked={draft.notifications.notify_permission !== false}
+                    onChange={(v) => updateSection('notifications', { notify_permission: v })}
+                  />
+
+                  <ToggleRow
                     label="内嵌 Agent 改稿 / 审校完成提醒"
                     description="当内嵌 Codex / Antigravity / 自定义 API 完成改稿或 /check 核查时触发通知"
                     checked={draft.notifications.notify_agent_done}

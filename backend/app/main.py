@@ -23,6 +23,7 @@ from watchfiles import Change, awatch
 
 from app.config import DEFAULT_DEMO_DIR, WORKBENCH_DIR_NAME, get_bundle_root, get_writable_demo_dir
 from app.db import DatabaseClosedError
+from app.services.permissions import access_file, has_full_access
 from app.models.schemas import (
     ActiveSelectionState,
     AgentTurnRequest,
@@ -355,7 +356,10 @@ async def enforce_localhost_origin(request: Request, call_next: Any):
     token = request.headers.get("X-Workspace-Id")
     if token and (not session or token != session.workspace_id):
         return JSONResponse(status_code=409, content={"detail": "工程已切换，当前窗口仍保留旧草稿，请重新打开工程。"})
-    return await call_next(request)
+    response = await call_next(request)
+    if request.url.path in ("/", "/index.html", "/api/turns/active"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 # --- Project & Compilation APIs ---
@@ -1546,6 +1550,11 @@ async def get_active_turn_state() -> Dict[str, Any]:
         "pending_turn": pending_payload,
         "has_running": is_running,
         "running_turn_id": running_tid,
+        "running_chat": (
+            {"session_id": running_row["session_id"], "prompt": running_row["user_prompt"]}
+            if running_row and running_row["turn_id"] == running_tid and running_row["provider"] != "external-mcp"
+            else None
+        ),
         "pending_permissions": (
             orchestrator.list_pending_permissions(running_tid, workspace_id=session.workspace_id)
             if is_running and running_tid
@@ -1668,6 +1677,7 @@ async def delete_chat_session(session_id: str, workspace_id: str = "") -> Dict[s
     await provider_registry.close_session(session_id)
     if not project_manager.is_session_current(session):
         raise HTTPException(status_code=409, detail="工程已切换，已停止会话操作。")
+    access_file(settings_store.path.parent, session.config.root_dir, session_id).unlink(missing_ok=True)
     deleted = session.db.delete_session(session_id)
     return {"ok": deleted}
 
@@ -1776,6 +1786,10 @@ async def ws_events(ws: WebSocket) -> None:
                         continue
                     if action != "agent_turn":
                         continue
+                    if req.permission_mode == "full-access" and not has_full_access(
+                        settings_store.path.parent, session.config.root_dir, req.session_id or "", data.get("access_token")
+                    ):
+                        raise TurnStateError("Full access 授权无效，请重新确认或切回智能审批。")
                     if data.get("branch") is not None:
                         handle = await orchestrator.start_branch_task(
                             req, ChatSessionResetRequest(**data["branch"]),

@@ -11,6 +11,7 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -360,6 +361,21 @@ def fingerprint_raw_params(raw_params: Any) -> str:
     return hashlib.sha256(serialized.encode("utf-8", errors="replace")).hexdigest()
 
 
+def access_file(home: Path, root: Path, session_id: str) -> Path:
+    scope = json.dumps([str(root), session_id], ensure_ascii=False, separators=(",", ":"))
+    return home / "agent-access" / (hashlib.sha256(scope.encode()).hexdigest() + ".json")
+
+
+def has_full_access(home: Path, root: Path, session_id: str, token: Any) -> bool:
+    if not session_id or not isinstance(token, str) or not re.fullmatch("[0-9a-f]{64}", token):
+        return False
+    try:
+        data = json.loads(access_file(home, root, session_id).read_text(encoding="utf-8"))
+        return hmac.compare_digest(data["digest"], hashlib.sha256(token.encode()).hexdigest())
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
 def evaluate_permission(
     req: NormalizedPermissionRequest,
     *,
@@ -394,6 +410,8 @@ def evaluate_permission(
                 reason="blocked: provider only offers permanent allow_always without scoped allow_once",
                 code="permanent_only_denied",
             )
+        if req.permission_mode == "full-access" and not req.read_only:
+            return PermissionEvaluation(disposition="allow", reason="Full access · 本对话自动允许", code="full_access")
         if req.permission_mode == "workspace-auto":
             return PermissionEvaluation(disposition="ask", reason=reason, code=code)
         return PermissionEvaluation(disposition="hard_deny", reason=reason, code=code)
@@ -703,6 +721,22 @@ class ExecutionBudgetTracker:
                 self._wait_started_at = None
             self.last_activity = t
 
+    async def wait_for_approval(
+        self, pending: Awaitable[str], call_id: str, tool_meta: Dict[str, Tuple[float, str, str, str]]
+    ) -> Tuple[str, int]:
+        """Separate approval latency from the corresponding tool's run time."""
+        start = time.monotonic()
+        self.enter_wait(start)
+        try:
+            outcome = await pending
+        finally:
+            end = time.monotonic()
+            self.exit_wait(end)
+            meta = tool_meta.get(call_id)
+            if meta:
+                tool_meta[call_id] = (meta[0] + end - start, meta[1], meta[2], meta[3])
+        return outcome, round((end - start) * 1000)
+
     def total_paused_sec(self, now: Optional[float] = None) -> float:
         t = time.monotonic() if now is None else now
         extra = 0.0
@@ -737,6 +771,14 @@ class _PendingPermissionEntry:
     display_payload: Dict[str, Any]
     created_at_mono: float
     expires_at_mono: float
+
+
+def permission_denial_reason(outcome: str) -> str:
+    return {
+        "expired": "权限审批超时，该操作未获授权。",
+        "cancelled": "审批已取消，该操作未获授权。",
+        "reject": "用户拒绝了该操作。",
+    }.get(outcome, "该操作未获授权。")
 
 
 class PermissionManager:
@@ -830,7 +872,7 @@ class PermissionManager:
             for req_id, entry in list(self._pending.items()):
                 self._pending.pop(req_id, None)
                 if not entry.future.done():
-                    entry.future.set_result("reject")
+                    entry.future.set_result("cancelled")
             return
         if session_id is not None:
             self._session_grants.pop(session_id, None)
@@ -840,7 +882,7 @@ class PermissionManager:
             if match_sess or match_ws:
                 self._pending.pop(req_id, None)
                 if not entry.future.done():
-                    entry.future.set_result("reject")
+                    entry.future.set_result("cancelled")
 
     def cancel_turn(self, turn_id: str) -> List[str]:
         """Reject all unresolved permission prompts belonging to turn_id (or its _fix child turn)."""
@@ -852,7 +894,7 @@ class PermissionManager:
                 self._pending.pop(req_id, None)
                 cancelled_ids.append(req_id)
                 if not entry.future.done():
-                    entry.future.set_result("reject")
+                    entry.future.set_result("cancelled")
         return cancelled_ids
 
     async def request_approval(
@@ -865,7 +907,7 @@ class PermissionManager:
     ) -> str:
         """Check session grant cache; otherwise emit permission_requested and wait up to independent TTL."""
         if "allow_once" not in req.supported_decisions:
-            return "reject"
+            return "unsupported"
 
         approval_key = make_session_approval_key(req)
         if req.session_id and approval_key in self._session_grants.get(req.session_id, set()):
@@ -903,23 +945,28 @@ class PermissionManager:
         except asyncio.TimeoutError:
             self._pending.pop(request_id, None)
             if not fut.done():
-                fut.set_result("reject")
+                fut.set_result("expired")
             try:
                 await asyncio.wait_for(safe_emit("permission_resolved", {
                     "request_id": request_id, "turn_id": req.turn_id, "decision": "expired",
                 }), timeout=min(ttl, 1.0))
             except asyncio.TimeoutError:
                 pass
-            return "reject"
+            return "expired"
         except asyncio.CancelledError:
-            self._pending.pop(request_id, None)
-            if not fut.done():
-                fut.set_result("reject")
+            if self._pending.pop(request_id, None) is not None:
+                # A server can withdraw an approval independently of the turn.
+                try:
+                    await asyncio.wait_for(safe_emit("permission_resolved", {
+                        "request_id": request_id, "turn_id": req.turn_id, "decision": "cancelled",
+                    }), timeout=1.0)
+                except Exception:
+                    pass
             raise
         finally:
             self._pending.pop(request_id, None)
             if not fut.done():
-                fut.set_result("reject")
+                fut.set_result("cancelled")
 
     async def resolve(
         self,
@@ -935,7 +982,7 @@ class PermissionManager:
         if entry is None or entry.future.done() or time.monotonic() >= entry.expires_at_mono:
             self._pending.pop(request_id, None)
             if entry is not None and not entry.future.done():
-                entry.future.set_result("reject")
+                entry.future.set_result("expired")
                 await emit("permission_resolved", {"request_id": request_id, "turn_id": entry.turn_id,
                                                    "decision": "expired", "workspace_id": entry.workspace_id})
             return {

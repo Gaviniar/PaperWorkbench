@@ -92,7 +92,7 @@ async def test_delayed_delivery_expiry_and_cleanup(tmp_path, monkeypatch):
             for _ in range(2):
                 result = await pm.resolve(request_id=payload["request_id"], decision="allow_session", emit=slow)
                 assert not result["ok"]
-    assert await pm.request_approval(req, "", slow) == "reject"
+    assert await pm.request_approval(req, "", slow) == "expired"
     assert not pm._session_grants and not pm._pending
     with pytest.raises(RuntimeError):
         await pm.request_approval(req, "", AsyncMock(side_effect=RuntimeError()))

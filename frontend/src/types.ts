@@ -1,6 +1,6 @@
 export type PrecisionLevel = 'exact' | 'block' | 'ambiguous'
 
-export type PermissionMode = 'workspace-auto' | 'strict-auto'
+export type PermissionMode = 'workspace-auto' | 'strict-auto' | 'full-access'
 export type PermissionDecision = 'allow_once' | 'allow_session' | 'reject'
 
 export interface PendingPermissionRequest {
@@ -378,6 +378,7 @@ export interface CommandsSettings {
 
 export interface NotificationsSettings {
   trigger_mode: 'unfocused' | 'always' | 'off'
+  notify_permission?: boolean
   notify_agent_done: boolean
   notify_mcp_diff: boolean
   notify_errors: boolean
@@ -560,6 +561,7 @@ export interface ActiveTurnState {
   } | null
   has_running: boolean
   running_turn_id: string
+  running_chat?: { session_id: string; prompt: string } | null
   pending_permissions?: PendingPermissionRequest[]
 }
 
@@ -694,6 +696,8 @@ export interface WorkspaceSnapshot {
 
 export interface PaperDesktopAPI {
   isDesktop: boolean
+  enableAccess?: (root: string, sid: string) => Promise<boolean>
+  access?: (root: string, sid: string, revoke?: boolean) => string | null
   drafts?: (root: string, value?: string) => string | boolean | null
   platform: string
   openFolderDialog: () => Promise<string | null>

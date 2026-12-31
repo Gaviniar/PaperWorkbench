@@ -504,6 +504,31 @@ def _count_diff_lines(before: str, after: str) -> Tuple[int, int]:
     return added, removed
 
 
+def detect_direct_root_changes(
+    root_dir: Path,
+    baseline_hashes: Dict[str, str],
+) -> List[str]:
+    """Detect managed source files modified, added, or deleted directly inside root_dir during a turn."""
+    tracked = list(baseline_hashes.keys())
+    current_files = _iter_staging_text_files(root_dir, tracked_rel_paths=tracked)
+    changed: List[str] = []
+    for rel in sorted(set(baseline_hashes.keys()) | set(current_files.keys())):
+        cur_p = current_files.get(rel)
+        base_hash = baseline_hashes.get(rel)
+        if base_hash is None:
+            if cur_p is not None and cur_p.exists():
+                changed.append(rel)
+        elif cur_p is None or not cur_p.exists():
+            changed.append(rel)
+        else:
+            try:
+                if sha256_file(cur_p) != base_hash:
+                    changed.append(rel)
+            except OSError:
+                changed.append(rel)
+    return changed
+
+
 def compute_staging_diffs(
     root_dir: Path,
     staging_dir: Path,

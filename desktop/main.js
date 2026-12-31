@@ -429,8 +429,8 @@ function accessFile(root, sid) {
 handleTrusted('pw:enable-access', async (event, root, sid) => {
   const file = accessFile(root, sid)
   const { response } = await dialog.showMessageBox(mainWindow, {
-    type: 'warning', title: '开启 Full access？', message: '允许此对话自动批准工具操作？',
-    detail: `工程：${root}\n\n从下一轮开始，Agent 可以执行命令、联网、读写工程外的文件，无需逐次确认。命令可能删除文件或向外发送数据。仅在信任此对话时开启。\n\n授权仅限此对话，重启后仍生效。提问和 /check 保持只读。可在 Agent 顶部关闭授权。`,
+    type: 'warning', title: '开启 Full access？', message: '允许此对话解除命令、联网与目录审批限制？',
+    detail: `工程：${root}\n\n从下一轮开始，Agent 将启用与 Codex / T3 Code 对齐的 Full access（Codex 启用 danger-full-access 与自动批准），可自由执行命令、联网检索、下载参考文献到 .paper-workbench/reference_papers 以及读写工程内外目录，无需逐次确认。\n\n改稿默认仍在当前轮次副本（Staging）中运行以保留 Diff 审阅；但 Full access 下若 Agent 直接修改原稿目录文件，将绕过 Diff 审阅，审阅或放弃 Diff 也无法撤销外部命令副作用。仅在信任此对话时开启。\n\n授权仅限此对话，重启后仍生效。提问和 /check 仍禁止改写原稿（允许联网与外部只读）。可在 Agent 底部随时切回智能审批。`,
     buttons: ['取消', '开启 Full access'], defaultId: 0, cancelId: 0, noLink: true,
   })
   if (response !== 1 || !trusted(event)) return false

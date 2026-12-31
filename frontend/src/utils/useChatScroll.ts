@@ -6,13 +6,19 @@ export function useChatScroll(conversation?: string) {
   const viewport = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
   const following = useRef(true)
+  const lastScrollTop = useRef(0)
   const [paused, setPaused] = useState(false)
+
+  const pinToBottom = (el: HTMLDivElement) => {
+    el.scrollTop = el.scrollHeight
+    lastScrollTop.current = el.scrollTop
+  }
 
   const resume = () => {
     following.current = true
     setPaused(false)
     const el = viewport.current
-    if (el) el.scrollTop = el.scrollHeight
+    if (el) pinToBottom(el)
   }
 
   useLayoutEffect(() => {
@@ -25,13 +31,25 @@ export function useChatScroll(conversation?: string) {
       setPaused(!enabled)
     }
     const atEnd = () => el.scrollHeight - el.clientHeight - el.scrollTop <= 3
-    const scroll = () => follow(atEnd())
+    const scroll = () => {
+      const top = el.scrollTop
+      const prev = lastScrollTop.current
+      lastScrollTop.current = top
+      if (atEnd()) {
+        if (following.current || top > prev) follow(true)
+      } else if (top < prev - 1) {
+        follow(false)
+      } else if (following.current) {
+        // Streaming content grew between pinToBottom() and this queued scroll event.
+        pinToBottom(el)
+      }
+    }
     const wheel = (event: WheelEvent) => {
       if (event.deltaY < 0 && el.scrollTop > 0) follow(false)
     }
     const resize = () => {
-      if (following.current) el.scrollTop = el.scrollHeight
-      else if (atEnd()) follow(true)
+      if (following.current) pinToBottom(el)
+      else if (el.scrollHeight <= el.clientHeight + 3) follow(true)
     }
     el.addEventListener('wheel', wheel, { passive: true })
     el.addEventListener('scroll', scroll, { passive: true })

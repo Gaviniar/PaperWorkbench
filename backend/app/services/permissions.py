@@ -408,24 +408,97 @@ def _project_listing(req: NormalizedPermissionRequest, root: Optional[Path]) -> 
 
 @dataclass
 class PermissionRecovery:
-    """One follow-up in the same native session. Never replay a tool or the user prompt."""
+    """Track permission declines, cascade-cancelled parallel tools, and one-shot in-session recovery.
+
+    Never mistakes pre-tool preamble text emitted *before* the decline for a post-decline answer,
+    and reports unrecovered interruptions truthfully instead of letting half-done turns look completed.
+    """
+
     pending: bool = False
     closed: bool = False
+    had_any_decline: bool = False
+    declined_at_text_len: int = 0
+    declined_code: str = ""
+    declined_reason: str = ""
+    cascade_failed_tools: int = 0
+    succeeded_tools_after_decline: int = 0
 
-    def declined(self, code: str) -> None:
+    def declined(
+        self,
+        code: str,
+        *,
+        current_text_len: int = 0,
+        reason: str = "",
+    ) -> None:
+        self.had_any_decline = True
+        self.declined_at_text_len = max(0, int(current_text_len))
+        self.declined_code = code
+        if reason:
+            self.declined_reason = reason
+        self.cascade_failed_tools = 0
+        self.succeeded_tools_after_decline = 0
         if code in ("hard_redline_orig_root", "stale_staging_path"):
             self.pending = True
         else:
             self.closed = True
 
-    def follow_up(self, chunks: Sequence[str]) -> str:
-        if self.closed or not self.pending or any(s.strip() for s in chunks):
+    def record_tool_outcome(self, status: str) -> None:
+        if not self.had_any_decline:
+            return
+        low = str(status or "").strip().lower()
+        if low in ("failed", "error", "cancelled", "canceled", "declined"):
+            self.cascade_failed_tools += 1
+        elif low in ("completed", "done", "ok", "succeeded", "success"):
+            self.succeeded_tools_after_decline += 1
+
+    def has_post_decline_text(self, chunks: Sequence[str]) -> bool:
+        joined = "".join(chunks)
+        return bool(joined[self.declined_at_text_len :].strip())
+
+    def follow_up(
+        self,
+        chunks: Sequence[str],
+        *,
+        stop_reason: str = "end_turn",
+    ) -> str:
+        if self.closed or not self.pending:
+            return ""
+        if stop_reason not in ("end_turn", "completed", "done", "", "cancelled", "canceled"):
+            return ""
+        if self.has_post_decline_text(chunks):
             return ""
         self.closed = True
-        return (
-            "工作台保护了原稿或其他轮次的副本。不要重试被拦截的操作，也不要重复已经完成的步骤。"
-            "请仅在当前工作目录用相对路径继续原任务。若无法继续，请说明已完成的内容和限制，并直接回复用户。"
+        cascade_note = (
+            f"刚才同一批并行执行的 {self.cascade_failed_tools} 个工具也被连带取消，你可以重新执行未被拦截的检索或只读步骤。"
+            if self.cascade_failed_tools > 0
+            else ""
         )
+        return (
+            "工作台保护了原稿或其他轮次的副本，导致本轮提前中断。"
+            f"{cascade_note}不要重试被拦截的操作，也不要重复已经成功完成的步骤。"
+            "请仅在当前允许的工作目录用相对路径继续原任务（参考资料可存放在 `.paper-workbench/reference_papers`）。"
+            "若无法继续，请明确说明已完成的内容和限制，并直接回复用户。"
+        )
+
+    def unrecovered_interruption_error(
+        self,
+        chunks: Sequence[str],
+        *,
+        stop_reason: str = "end_turn",
+    ) -> str:
+        """Return a truthful Chinese error message when a turn terminated right after a decline with no recovery."""
+        if not self.had_any_decline:
+            return ""
+        if self.has_post_decline_text(chunks) or self.succeeded_tools_after_decline > 0:
+            return ""
+        reason_detail = self.declined_reason or "权限未获批准"
+        if self.cascade_failed_tools > 0:
+            return (
+                f"本轮因权限拦截中断（{reason_detail}），并连带取消了 {self.cascade_failed_tools} 个并行工具调用，任务未完成。"
+            )
+        if stop_reason in ("cancelled", "canceled"):
+            return f"本轮因权限拦截被底层客户端取消（{reason_detail}），任务未完成。"
+        return f"本轮因权限拦截未继续执行（{reason_detail}）。"
 
 
 def fingerprint_raw_params(raw_params: Any) -> str:
@@ -460,14 +533,18 @@ def evaluate_permission(
 ) -> PermissionEvaluation:
     """Unified policy engine shared across ACP and Codex adapters.
 
-    Invariants:
+    Three cleanly separated permission tiers:
+    - `strict-auto`: Silent execution strictly inside the active workspace + skills/workbench read paths.
+    - `workspace-auto`: Auto-allow inside active workspace; interactively prompt for external/network/command ops
+      while protecting manuscript files in `orig_root_dir` outside staging.
+    - `full-access`: True Codex/T3-style Full access (decoupled from staging redlines) — auto-allows commands,
+      network, reference_papers, external directories, and root access in Edit mode; in Ask/check (`read_only=True`),
+      keeps manuscript edits denied while allowing cross-directory reads and web/network research.
+
+    Universal safety invariants across all modes:
     1. Historical `staging/<other_turn>/...` paths are ALWAYS `hard_deny` with self-correction hint.
-    2. Credential/secret files (`auth.json`, `.env`, private keys) are ALWAYS `hard_deny`.
-    3. `read_only=True` (Ask / `/check` running on real project root) hard-denies ALL mutations,
-       ALL non-safe-readonly commands, ALL network/unknown ops — NEVER enters interactive approval!
-    4. `read_only=False` (Edit in `staging_dir`) hard-denies ALL non-readonly ops touching
-       unisolated `orig_root_dir` outside `staging_dir` — NEVER overridable via user prompt!
-    5. When ACP only provides permanent `allow_always` without scoped `allow_once`, NEVER escalates.
+    2. Explicit credential/key files (`.env`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `auth.json`, `*.pem`/`*.key`) are ALWAYS `hard_deny`.
+    3. When ACP only provides permanent `allow_always` without scoped `allow_once`, NEVER silently escalate.
     """
     cwd = req.cwd.resolve()
     paths_to_check = req.raw_paths
@@ -486,7 +563,7 @@ def evaluate_permission(
                 reason="blocked: provider only offers permanent allow_always without scoped allow_once",
                 code="permanent_only_denied",
             )
-        if req.permission_mode == "full-access" and not req.read_only:
+        if req.permission_mode == "full-access":
             return PermissionEvaluation(disposition="allow", reason="Full access · 本对话自动允许", code="full_access")
         if req.permission_mode == "workspace-auto":
             return PermissionEvaluation(disposition="ask", reason=reason, code=code)
@@ -509,8 +586,39 @@ def evaluate_permission(
                 reason=f"blocked sensitive credential path: {normalize_agent_path(raw_p)}",
                 code="sensitive_secret_path",
             )
+    if req.capability == "execute" and req.command_argv:
+        for tok in req.command_argv[1:]:
+            clean_arg = tok.strip("\"'")
+            if not clean_arg or clean_arg.startswith("-"):
+                continue
+            if is_stale_staging_path(clean_arg, cwd, orig_root_dir):
+                return PermissionEvaluation(
+                    disposition="hard_deny",
+                    reason=STALE_STAGING_PATH_REASON,
+                    code="stale_staging_path",
+                )
+            if is_sensitive_secret_path(clean_arg, home_dir=home_dir):
+                return PermissionEvaluation(
+                    disposition="hard_deny",
+                    reason=f"blocked sensitive credential path: {clean_arg}",
+                    code="sensitive_secret_path",
+                )
 
-    # 3. Read-only mode (Ask / /check on real root_dir): strict real-source immutability (P1-3)
+    # 3. True Full access in Edit mode: decoupled from staging redlines (aligned with Codex danger-full-access / T3 Code)
+    if req.permission_mode == "full-access" and not req.read_only:
+        if req.only_permanent_allow or ("allow_once" not in req.supported_decisions):
+            return PermissionEvaluation(
+                disposition="hard_deny",
+                reason="blocked: provider only offers permanent allow_always without scoped allow_once",
+                code="permanent_only_denied",
+            )
+        return PermissionEvaluation(
+            disposition="allow",
+            reason="Full access · 本对话自动允许",
+            code="full_access",
+        )
+
+    # 4. Read-only mode (Ask / /check on real root_dir)
     if req.read_only:
         if req.capability == "read":
             if paths_to_check:
@@ -543,15 +651,26 @@ def evaluate_permission(
                     reason="allow_once readonly pathless search",
                     code="allowed_readonly_search",
                 )
+            if req.permission_mode == "full-access":
+                return _maybe_ask("Full access · 只读模式外部读取", "external_read")
             return PermissionEvaluation(
                 disposition="hard_deny",
                 reason=f"read-only mode rejects pathless/unverified operation ({req.tool_name})",
                 code="blocked_read_only",
             )
 
+        if req.capability == "network":
+            if req.permission_mode == "full-access":
+                return _maybe_ask("Full access · 只读模式联网检索", "network_research")
+            return PermissionEvaluation(
+                disposition="hard_deny",
+                reason="read-only mode rejects network operation",
+                code="blocked_read_only",
+            )
+
         if req.capability == "execute":
             # ONLY strictly verified safe read-only commands inside allowed roots are permitted in Ask / /check;
-            # ALL other shell commands are HARD-DENIED (never prompt to run arbitrary shell in real root_dir!)
+            # ALL other shell commands are HARD-DENIED (never run arbitrary mutating shell in real root_dir!)
             if req.command:
                 ok_cmd, cmd_reason = verify_safe_readonly_command(
                     req.command_argv if req.command_argv else req.command,
@@ -578,17 +697,18 @@ def evaluate_permission(
                 code="blocked_read_only_exec",
             )
 
-        # edit / network / other are ALWAYS hard-denied in read-only mode
+        # edit / other are ALWAYS hard-denied in read-only mode
         return PermissionEvaluation(
             disposition="hard_deny",
             reason="read-only mode rejects modification/execution permission",
             code="blocked_read_only",
         )
 
-    # 4. Edit mode (running in isolated staging_dir)
+    # 5. Edit mode under `workspace-auto` or `strict-auto` (manuscript protection enforced)
     if _project_listing(req, orig_root_dir):
         return _maybe_ask("仅读取论文目录、工作台目录或本轮副本的目录列表。", "project_listing")
-    # 4a. Hard redline: ANY non-readonly operation touching unisolated orig_root_dir outside staging_dir
+    # 5a. Hard redline: ANY non-readonly operation touching unisolated orig_root_dir outside staging_dir
+    #     (excluding `.paper-workbench/reference_papers`, which flows through normal approval!)
     if req.capability != "read":
         for raw_p in paths_to_check:
             if is_path_touching_unisolated_orig_root(raw_p, cwd, orig_root_dir):
@@ -603,18 +723,6 @@ def evaluate_permission(
                 clean_arg = tok.strip("\"'")
                 if not clean_arg or clean_arg.startswith("-"):
                     continue
-                if is_stale_staging_path(clean_arg, cwd, orig_root_dir):
-                    return PermissionEvaluation(
-                        disposition="hard_deny",
-                        reason=STALE_STAGING_PATH_REASON,
-                        code="stale_staging_path",
-                    )
-                if is_sensitive_secret_path(clean_arg, home_dir=home_dir):
-                    return PermissionEvaluation(
-                        disposition="hard_deny",
-                        reason=f"blocked sensitive credential path: {clean_arg}",
-                        code="sensitive_secret_path",
-                    )
                 if is_path_touching_unisolated_orig_root(clean_arg, cwd, orig_root_dir):
                     return PermissionEvaluation(
                         disposition="hard_deny",

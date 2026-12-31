@@ -987,7 +987,11 @@ class CodexAppServerAdapter(ProviderAdapter):
                 decision = "decline"
 
             if decision == "decline":
-                recovery.declined(ev.code)
+                recovery.declined(
+                    ev.code,
+                    current_text_len=sum(len(c) for c in final_chunks),
+                    reason=redact_sensitive_text(reason)[0],
+                )
             safe_reason, _ = redact_sensitive_text(reason)
             last_tool_status = f"{method} -> {decision} ({safe_reason})"
             should_emit_perm_row = (decision != "accept") or user_interacted or (call_id not in tool_meta)
@@ -1090,6 +1094,7 @@ class CodexAppServerAdapter(ProviderAdapter):
                     call_id = str(item.get("id") or item.get("callId") or "")
                     meta = tool_meta.pop(call_id, None) if call_id else None
                     tstatus = str(item.get("status", "done"))
+                    recovery.record_tool_outcome(tstatus)
                     rel_file = extract_relative_tool_file(_collect_codex_paths(item), cwd_res) or (
                         meta[3] if meta else ""
                     )
@@ -1140,12 +1145,23 @@ class CodexAppServerAdapter(ProviderAdapter):
                 warm.initialized = True
 
             thread_id = ""
-            sandbox_mode = "read-only" if read_only else "workspace-write"
-            approval_policy = (
-                "on-request"
-                if (permission_mode == "workspace-auto" and request_permission is not None) or (permission_mode == "full-access" and not read_only)
-                else "never"
-            )
+            if read_only:
+                sandbox_mode = "read-only"
+                approval_policy = (
+                    "on-request"
+                    if (permission_mode == "workspace-auto" and request_permission is not None)
+                    else "never"
+                )
+            elif permission_mode == "full-access":
+                sandbox_mode = "danger-full-access"
+                approval_policy = "never"
+            else:
+                sandbox_mode = "workspace-write"
+                approval_policy = (
+                    "on-request"
+                    if (permission_mode == "workspace-auto" and request_permission is not None)
+                    else "never"
+                )
             if provider_session_id:
                 resume_params: Dict[str, Any] = {
                     "threadId": provider_session_id,
@@ -1245,18 +1261,24 @@ class CodexAppServerAdapter(ProviderAdapter):
                     except asyncio.TimeoutError:
                         continue
 
-                if turn_error or stop_reason not in ("completed", "done", ""):
+                if turn_error or stop_reason not in ("completed", "done", "", "cancelled", "canceled"):
                     break
-                hint = recovery.follow_up(final_chunks)
+                hint = recovery.follow_up(final_chunks, stop_reason=stop_reason)
                 if not hint:
                     break
+                if final_chunks and not final_chunks[-1].endswith("\n"):
+                    final_chunks.append("\n\n")
+                    await emit("message_delta", {"delta": "\n\n"})
                 turn_done_event.clear()
                 continued = await warm.request("turn/start", {**turn_params, "input": _build_turn_input(hint, None)})
                 codex_turn_id = continued["turn"]["id"]
                 self._active_threads[turn_id] = (thread_id, codex_turn_id)
 
             self._cached_quota_ts = 0.0
-            ok = (not turn_error) and stop_reason in ("completed", "done", "")
+            interrupted_err = recovery.unrecovered_interruption_error(final_chunks, stop_reason=stop_reason)
+            ok = (not turn_error) and (not interrupted_err) and stop_reason in ("completed", "done", "")
+            effective_error = turn_error or interrupted_err or ("" if ok else f"Agent 提前结束（{stop_reason}）")
+            effective_stop = "interrupted_by_permission" if (interrupted_err and not turn_error) else stop_reason
             # Keep warm process alive across BOTH ask AND edit turns when OS process cwd is persistent (.paper-workbench)
             keep_warm_after_turn = bool(
                 ok
@@ -1269,8 +1291,8 @@ class CodexAppServerAdapter(ProviderAdapter):
                 ok=ok,
                 final_message="".join(final_chunks).strip(),
                 session_id=thread_id,
-                stop_reason=stop_reason,
-                error=turn_error or ("" if ok else "; ".join(warm.stderr_lines[-5:])),
+                stop_reason=effective_stop,
+                error=effective_error or ("" if ok else "; ".join(warm.stderr_lines[-5:])),
                 input_tokens=reported_in_tokens,
                 output_tokens=reported_out_tokens,
                 session_resumed=native_resumed,

@@ -168,8 +168,29 @@ def is_allowed_skill_read_path(raw_path: str, home_dir: Optional[Path] = None) -
     return False
 
 
+REFERENCE_PAPERS_DIR_NAME = "reference_papers"
+
+
+def is_workbench_reference_path(raw_path: str, orig_root_dir: Optional[Path]) -> bool:
+    """Return True when raw_path points inside `<orig_root_dir>/.paper-workbench/reference_papers`."""
+    if orig_root_dir is None:
+        return False
+    cleaned = normalize_agent_path(raw_path)
+    if not cleaned:
+        return False
+    try:
+        p = Path(cleaned)
+        if not p.is_absolute():
+            return False
+        resolved = p.resolve()
+        ref_dir = (orig_root_dir / ".paper-workbench" / REFERENCE_PAPERS_DIR_NAME).resolve()
+    except OSError:
+        return False
+    return resolved == ref_dir or ref_dir in resolved.parents
+
+
 def is_allowed_workbench_read_path(raw_path: str, orig_root_dir: Optional[Path]) -> bool:
-    """Return True strictly for read-only visual attachments/thumbnails inside .paper-workbench."""
+    """Return True strictly for read-only visual attachments, thumbnails, and reference papers inside .paper-workbench."""
     if orig_root_dir is None:
         return False
     cleaned = normalize_agent_path(raw_path)
@@ -183,7 +204,7 @@ def is_allowed_workbench_read_path(raw_path: str, orig_root_dir: Optional[Path])
         wb = (orig_root_dir / ".paper-workbench").resolve()
     except OSError:
         return False
-    for sub in ("attachments", "mark_thumbs"):
+    for sub in ("attachments", "mark_thumbs", REFERENCE_PAPERS_DIR_NAME):
         allowed_dir = (wb / sub).resolve()
         if resolved == allowed_dir or allowed_dir in resolved.parents:
             return True
@@ -236,6 +257,8 @@ def is_path_touching_unisolated_orig_root(
     if orig_root_dir is None:
         return False
     if is_stale_staging_path(raw_path, cwd, orig_root_dir):
+        return False
+    if is_workbench_reference_path(raw_path, orig_root_dir):
         return False
     cleaned = normalize_agent_path(raw_path)
     if not cleaned:

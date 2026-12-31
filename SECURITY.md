@@ -2,7 +2,7 @@
 
 工作台供单机个人使用。仅将本地服务绑定到回环地址，不向局域网或公网开放。不要在不受信任的目录中运行编译器、启用 shell escape 或授权外部工具。
 
-- 桌面端 Full access 会自动批准改稿时通常需要用户确认的操作，包括运行命令、联网和读写工程外文件。只对可信对话开启。工作台仍会检查已识别的凭据路径和直接修改原稿的请求，但无法保证任意命令或第三方工具没有其他副作用。审阅或放弃 Diff 无法撤销这些副作用。
+- 桌面端 Full access 与 Codex / T3 Code 的权限语义对齐：解除工作台原稿硬拦截并向 Codex 传递 `danger-full-access` / `never`，允许自由执行命令、联网下载参考文献（默认持久目录 `.paper-workbench/reference_papers`）及读写工程内外目录；提问与 `/check` 仍禁止改写原稿但放行外部只读与联网检索。仅对可信对话开启。工作台仍默认在 Staging 副本中发起改稿以保留 Diff 审阅，但 Full access 下若 Agent 直接写入原稿目录将绕过 Diff 审阅，审阅或放弃 Diff 无法撤销外部副作用。工作台仍拦截已识别的本机凭据路径（如 `.env`、`~/.ssh`、`auth.json`）与过期历史副本路径。
 - 授权按工程路径和对话标识保存在本机用户目录的 `.paper-workbench/agent-access` 中，令牌通过 Electron 安全存储加密。请勿共享这个目录。如需立即停止当前已授权的任务，请先停止执行，再切回智能审批。
 - 源文件留在论文目录。工程的 .paper-workbench 包含本地译文缓存、会话、批注、恢复记录和临时构建文件。分享工程时请排除该目录。
 - 用户主目录的 .paper-workbench 保存设置、工程列表和下载的更新。Windows 使用[当前用户的 DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) 加密手填密钥，升级时验证密钥可解密后才替换旧设置。其他平台请优先使用环境变量，新填写的密钥仅在本次运行中使用。不要提交密钥、个人设置、签名证书或旧设置的备份。

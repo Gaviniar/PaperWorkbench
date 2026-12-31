@@ -60,9 +60,28 @@ def run_cli():
                 assert cwd.parent.name == "staging"
                 paper = cwd.parents[2]
                 wb = str(paper) + r"\\.paper-workbench"
-                if scenario.read_text() == "deny":
+                mode_tag = scenario.read_text().strip()
+                if mode_tag == "deny":
+                    update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "接下来我将检索文献并更新原稿……"})
+                    update(sessionUpdate="tool_call", toolCallId="web_1", kind="network", title="Search arXiv")
                     command = f'Set-Content "{paper / "main.tex"}" bad'
                     recovering = True
+                elif mode_tag == "download_ref":
+                    ref_dir = paper / ".paper-workbench" / "reference_papers"
+                    update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "正在检索并下载参考论文……"})
+                    web_tool = {"toolCallId": "web_ref", "kind": "network", "title": "Search SNN papers on Web",
+                                "rawInput": {"url": "https://arxiv.org/search/?query=SNN"}}
+                    update(sessionUpdate="tool_call", **web_tool)
+                    send(id=900, method="session/request_permission",
+                         params={"sessionId": "test", "toolCall": web_tool, "options": [
+                             {"kind": kind, "optionId": kind} for kind in ("allow_once", "reject_once", "allow_always")]})
+                    w_reply = json.loads(next(sys.stdin))
+                    assert w_reply["id"] == 900 and w_reply["result"]["outcome"]["optionId"] == "allow_once"
+                    update(sessionUpdate="tool_call_update", toolCallId="web_ref", status="completed")
+                    command = (
+                        f'$dir = "{ref_dir}"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; '
+                        f'Set-Content -Path (Join-Path $dir "Ref2025.pdf") -Value "PDF-REF-OK"'
+                    )
                 else:
                     command = (f'Get-ChildItem -Force "{wb}"; Write-Output "--- STAGING ---"; '
                                f'Get-ChildItem -Force "{cwd}"; Write-Output "--- PARENT ---"; Get-ChildItem -Force "{paper}"')
@@ -80,15 +99,20 @@ def run_cli():
             update(sessionUpdate="tool_call_update", toolCallId="ls", status="completed" if allowed else "failed")
             if recovering:
                 assert not allowed and "原稿" in reply["result"]["_meta"]["reason"]
-                send(id=rid, result={"stopReason": "end_turn"})
+                update(sessionUpdate="tool_call_update", toolCallId="web_1", status="failed")
+                send(id=rid, result={"stopReason": "cancelled"})
                 continue
             if allowed:
-                # Only fixture-generated directory listings run. Never execute the mutation above.
+                # Only fixture-generated commands run in isolated temp dirs. Never execute the mutation above.
                 listing = subprocess.check_output(
                     ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
                      "-Command", command],
                     cwd=cwd, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
                 )
+                if scenario.exists() and scenario.read_text().strip() == "download_ref":
+                    update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "\nDownloaded Ref2025.pdf"})
+                    send(id=rid, result={"stopReason": "end_turn"})
+                    continue
                 if scenario.exists():
                     first, rest = listing.split(b"--- STAGING ---")
                     stage, parent = rest.split(b"--- PARENT ---")

@@ -159,7 +159,7 @@ const PERMISSION_MODE_OPTIONS = [
 ]
 const DESKTOP_PERMISSION_OPTIONS = [...PERMISSION_MODE_OPTIONS, {
   value: 'full-access', label: 'Full access', dotClass: 'bg-amber-500',
-  description: '本对话自动批准工具操作，重启后保留。提问和 /check 只读。',
+  description: '解除命令、联网与目录审批限制（Codex 启用 danger-full-access），默认仍在副本改稿；重启后保留',
 }]
 const MAX_COMPOSER_ATTACHMENTS = 4
 const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024

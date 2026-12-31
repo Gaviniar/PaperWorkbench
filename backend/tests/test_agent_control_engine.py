@@ -642,7 +642,7 @@ async def test_codex_mock_rpc_resume_fallback_steer_decline_and_idle_timeout(tmp
     stage.mkdir(parents=True)
     recovery = await adapter.run_turn(
         turn_id="recover", cwd=stage, prompt="ORIGINAL_PROTECTED", emit=_EventCollector(),
-        orig_root_dir=work_dir, permission_mode="full-access",
+        orig_root_dir=work_dir, permission_mode="workspace-auto",
     )
     assert recovery.ok and "工作台保护了原稿" in recovery.final_message
 

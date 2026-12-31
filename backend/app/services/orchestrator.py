@@ -44,6 +44,7 @@ from app.services.staging import (
     compile_staging,
     compute_dir_tree_hash,
     compute_staging_diffs,
+    detect_direct_root_changes,
     make_file_diff_item,
     prepare_candidate_staging,
     prepare_staging,
@@ -133,6 +134,7 @@ def _compose_agent_prompt(
     session_history: str = "",
     attached_images: Optional[Sequence[Tuple[int, Path]]] = None,
     staging_dir: Optional[Path] = None,
+    orig_root_dir: Optional[Path] = None,
     is_remote_http: bool = False,
 ) -> str:
     reply_lang_instruction = {
@@ -151,21 +153,37 @@ def _compose_agent_prompt(
         "- Keep scope strictly focused on the requested region; do NOT run latexmk/pdflatex yourself unless needed (the workbench compiles automatically).",
         f"- {reply_lang_instruction}",
     ]
+    ref_papers_dir = (orig_root_dir / ".paper-workbench" / "reference_papers").resolve() if orig_root_dir else None
     if req.mode == "ask":
-        lines.append("- MODE = ASK (READ-ONLY): Do NOT modify any files. Answer concisely.")
+        lines.append("- MODE = ASK (READ-ONLY): Do NOT modify manuscript files. Answer concisely.")
+        if ref_papers_dir is not None and not is_remote_http:
+            lines.append(f"- Persistent reference papers directory (read-only): {ref_papers_dir}")
     else:
         lines.append(
-            "- MODE = EDIT: Apply ALL requested revisions directly to the target .tex/.bib file(s) in this staging workspace, then summarize what you changed per item."
+            "- MODE = EDIT: Apply ALL requested revisions to the target .tex/.bib file(s) in this staging workspace, then summarize what you changed per item."
         )
         if staging_dir is not None and not is_remote_http:
-            lines.append(
-                f"\n[Active Turn Workspace]\n"
-                f"Active staging directory for this turn: {staging_dir.resolve()}\n"
-                f"- Use relative paths (e.g. `main.tex`, `sections/intro.tex`) or paths inside the active staging directory above for ALL file reads and edits.\n"
-                f"- NEVER reuse historical `staging/turn_*` paths from previous turns.\n"
-                "- If a tool is blocked, do not repeat it. Use the current copy and authorized tools only. "
-                "If you cannot continue, summarize progress and the limitation in your reply."
-            )
+            ws_lines = [
+                "\n[Active Turn Workspace]",
+                f"Active staging directory for manuscript (.tex/.bib) edits reviewed via Diff: {staging_dir.resolve()}",
+                "- Use relative paths (e.g. `main.tex`, `sections/intro.tex`) inside the active staging directory above for manuscript revisions so they go through Diff review and compile verification.",
+                "- NEVER reuse historical `staging/turn_*` paths from previous turns.",
+            ]
+            if ref_papers_dir is not None:
+                ws_lines.append(
+                    f"- Persistent reference papers & downloaded literature directory (preserved across turns): {ref_papers_dir}"
+                )
+            if req.permission_mode == "full-access" and orig_root_dir is not None:
+                ws_lines.append(
+                    f"- PERMISSION MODE = FULL ACCESS: Commands, web access, reference downloads, and external paths are enabled. "
+                    f"Real project root is `{orig_root_dir.resolve()}` (editing files directly under the real project root bypasses Diff review; keep `.tex`/`.bib` manuscript edits in the staging directory unless direct writes are explicitly required)."
+                )
+            else:
+                ws_lines.append(
+                    "- If a tool is blocked, do not repeat it. Use the current copy and authorized tools only. "
+                    "If you cannot continue, summarize progress and the limitation in your reply."
+                )
+            lines.append("\n".join(ws_lines))
         elif is_remote_http:
             lines.append(
                 "- Always reference project files strictly by relative paths (e.g. `main.tex`, `sections/intro.tex`)."
@@ -1478,6 +1496,7 @@ class AgentOrchestrator:
                     reply_lang,
                     session_history=session_history,
                     attached_images=attached_images,
+                    orig_root_dir=start_cfg.root_dir,
                     is_remote_http=is_remote_http,
                 )
                 prompt_slim = (
@@ -1489,6 +1508,7 @@ class AgentOrchestrator:
                         reply_lang,
                         session_history="",
                         attached_images=attached_images,
+                        orig_root_dir=start_cfg.root_dir,
                         is_remote_http=is_remote_http,
                     )
                     if provider_session_id
@@ -1671,6 +1691,7 @@ class AgentOrchestrator:
                 session_history=session_history,
                 attached_images=attached_images,
                 staging_dir=staging_dir,
+                orig_root_dir=start_cfg.root_dir,
                 is_remote_http=is_remote_http,
             )
             prompt_slim = (
@@ -1684,6 +1705,7 @@ class AgentOrchestrator:
                     session_history="",
                     attached_images=attached_images,
                     staging_dir=staging_dir,
+                    orig_root_dir=start_cfg.root_dir,
                     is_remote_http=is_remote_http,
                 )
                 if provider_session_id
@@ -1749,6 +1771,40 @@ class AgentOrchestrator:
                 await self._release_turn_marks(start_db, turn_id, _safe_emit, "reverted_failed")
                 return await _failed_reply(result)
 
+            direct_root_changes = detect_direct_root_changes(start_cfg.root_dir, baseline_hashes)
+            direct_notice = ""
+            if direct_root_changes:
+                self.project.mark_internal_write()
+                rev = self.project.bump_revision()
+                try:
+                    await self.project.refresh_structure_async(session=session)
+                    await reanchor_open_marks(self.project, session=session)
+                except Exception:
+                    pass
+                await _safe_emit(
+                    "project_files_changed",
+                    {
+                        "files": direct_root_changes,
+                        "doc_revision": rev,
+                        "direct_root_edit": True,
+                    },
+                )
+                direct_notice = (
+                    "提示：以下文件在 Full access 模式下已直接写入工程目录（未经过 Diff 审阅）："
+                    + ", ".join(direct_root_changes)
+                )
+                await _safe_emit(
+                    "tool_result",
+                    {
+                        "call_id": f"direct_root_{turn_id}",
+                        "name": "direct_root_changes",
+                        "kind": "edit",
+                        "status": "done",
+                        "detail": direct_notice,
+                        "file": direct_root_changes[0],
+                    },
+                )
+
             diffs: List[FileDiffItem] = compute_staging_diffs(start_cfg.root_dir, staging_dir, baseline_hashes)
 
             # In stacked edit mode, if the Agent produced zero changes beyond prev_tid's pre-copied candidate
@@ -1764,10 +1820,12 @@ class AgentOrchestrator:
                 if now_tree_hash == pre_edit_staging_tree_hash:
                     unchanged_stacked = True
 
+            combined_reply = "\n\n".join(filter(None, (result.final_message.strip(), direct_notice)))
+
             if not diffs or unchanged_stacked:
                 safe_discard_staging(start_cfg.staging_root, turn_id, staging_dir)
                 await self._release_turn_marks(start_db, turn_id, _safe_emit, "reverted_no_diff")
-                if not result.final_message.strip():
+                if not combined_reply.strip():
                     return await _failed_reply(result)
                 _persist_native_session(result)
                 start_db.update_turn(
@@ -1775,7 +1833,7 @@ class AgentOrchestrator:
                     status="completed",
                     build_status="unchanged",
                     diffs=[],
-                    assistant_reply=result.final_message,
+                    assistant_reply=combined_reply,
                 )
                 await _emit_fresh_quota()
                 await _safe_emit(
@@ -1784,10 +1842,16 @@ class AgentOrchestrator:
                         "turn_id": turn_id,
                         "status": "completed",
                         "has_diff": False,
-                        "final_message": result.final_message,
+                        "final_message": combined_reply,
+                        "direct_root_changes": direct_root_changes,
                     },
                 )
-                return {"turn_id": turn_id, "status": "completed", "has_diff": False}
+                return {
+                    "turn_id": turn_id,
+                    "status": "completed",
+                    "has_diff": False,
+                    "direct_root_changes": direct_root_changes,
+                }
 
             _persist_native_session(result)
             comp_cid = f"staging_compile_{turn_id}"
@@ -1917,7 +1981,7 @@ class AgentOrchestrator:
                 diff_summary=diff_summary,
                 diffs=[d.model_dump() for d in diffs],
                 verified_tree_hash=verified_hash,
-                assistant_reply=result.final_message,
+                assistant_reply=combined_reply,
             )
             if prev_tid and prev_staging_dir is not None:
                 safe_discard_staging(start_cfg.staging_root, prev_tid, prev_staging_dir)
@@ -1945,10 +2009,17 @@ class AgentOrchestrator:
                     "status": "pending_review",
                     "has_diff": True,
                     "build_status": build_status,
-                    "final_message": result.final_message,
+                    "final_message": combined_reply,
+                    "direct_root_changes": direct_root_changes,
                 },
             )
-            return {"turn_id": turn_id, "status": "pending_review", "has_diff": True, "superseded_turn_id": prev_tid or ""}
+            return {
+                "turn_id": turn_id,
+                "status": "pending_review",
+                "has_diff": True,
+                "superseded_turn_id": prev_tid or "",
+                "direct_root_changes": direct_root_changes,
+            }
         except asyncio.CancelledError:
             self._cancel_turn_permissions(turn_id)
             if req.mode == "edit" and not is_check_cmd and not _is_stale():

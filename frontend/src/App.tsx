@@ -1123,11 +1123,19 @@ export default function App() {
           const preview = changedFiles.slice(0, 2).join(', ')
           const suffix = changedFiles.length > 2 ? ` (+${changedFiles.length - 2})` : ''
           const uiLang = settingsRef.current?.general.ui_language ?? 'zh'
-          showToast(
-            uiLang === 'en'
-              ? `External change detected (${preview}${suffix}) — outline & blocks synced`
-              : `检测到外部文件更新（${preview}${suffix}），已自动同步大纲与译文块`,
-          )
+          if (payload?.direct_root_edit) {
+            showToast(
+              uiLang === 'en'
+                ? `Full access wrote directly to project (${preview}${suffix}, bypassed Diff) — synced`
+                : `Full access 已直接写入工程文件（${preview}${suffix}，未经过 Diff 审阅），已自动同步`,
+            )
+          } else {
+            showToast(
+              uiLang === 'en'
+                ? `External change detected (${preview}${suffix}) — outline & blocks synced`
+                : `检测到外部文件更新（${preview}${suffix}），已自动同步大纲与译文块`,
+            )
+          }
         }
         return
       }

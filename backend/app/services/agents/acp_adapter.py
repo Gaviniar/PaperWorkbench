@@ -875,6 +875,7 @@ class AcpAdapter(ProviderAdapter):
         self._active_procs: Dict[str, asyncio.subprocess.Process] = {}
         self._active_sessions: Dict[str, str] = {}
         self._active_steers: Dict[str, Callable[[str, Sequence[Path]], Awaitable[bool]]] = {}
+        self._user_cancelled_turns: set[str] = set()
         self._warm_sessions: Dict[str, _WarmAcpSession] = {}
         self._cached_info: Optional[ProviderInfo] = None
         self._cached_info_ts: float = 0.0
@@ -1252,6 +1253,7 @@ class AcpAdapter(ProviderAdapter):
         return await fn(prompt, image_paths)
 
     async def interrupt(self, turn_id: str) -> None:
+        self._user_cancelled_turns.add(turn_id)
         proc = self._active_procs.get(turn_id)
         sid = self._active_sessions.get(turn_id)
         if proc and proc.stdin and sid:
@@ -1408,7 +1410,11 @@ class AcpAdapter(ProviderAdapter):
                 is_declined = True
 
             if is_declined:
-                recovery.declined(ev.code)
+                recovery.declined(
+                    ev.code,
+                    current_text_len=sum(len(c) for c in final_chunks),
+                    reason=redact_sensitive_text(reason)[0],
+                )
             safe_reason, _ = redact_sensitive_text(reason)
             last_tool_status = f"permission:{title} -> {'declined' if is_declined else 'allowed'} ({safe_reason})"
 
@@ -1505,7 +1511,10 @@ class AcpAdapter(ProviderAdapter):
                     "failed",
                     "declined",
                     "cancelled",
+                    "canceled",
                 )
+                if is_terminal:
+                    recovery.record_tool_outcome(tstatus)
                 meta = tool_meta.pop(call_id, None) if (call_id and is_terminal) else tool_meta.get(call_id)
                 raw_name = str(update.get("title") or (meta[1] if meta else "tool"))
                 rel_file = extract_relative_tool_file(_extract_candidate_paths(update), cwd_res) or (
@@ -1687,8 +1696,16 @@ class AcpAdapter(ProviderAdapter):
                         raise
 
                 if steer_queue.empty():
-                    hint = recovery.follow_up(final_chunks) if stop_reason == "end_turn" else ""
+                    user_cancelled = turn_id in self._user_cancelled_turns
+                    hint = (
+                        recovery.follow_up(final_chunks, stop_reason=stop_reason)
+                        if not user_cancelled
+                        else ""
+                    )
                     if hint:
+                        if final_chunks and not final_chunks[-1].endswith("\n"):
+                            final_chunks.append("\n\n")
+                            await emit("message_delta", {"delta": "\n\n"})
                         current_blocks = _build_acp_prompt_blocks(hint)
                         continue
                     break
@@ -1709,6 +1726,19 @@ class AcpAdapter(ProviderAdapter):
                 current_blocks = _build_acp_prompt_blocks("\n\n".join(steered_texts), steered_imgs)
 
             self._cached_quota_ts = 0.0
+            user_cancelled = turn_id in self._user_cancelled_turns
+            interrupted_err = (
+                ""
+                if user_cancelled
+                else recovery.unrecovered_interruption_error(final_chunks, stop_reason=stop_reason)
+            )
+            ok = (stop_reason == "end_turn") and (not interrupted_err)
+            effective_error = (
+                interrupted_err
+                if interrupted_err
+                else ("" if ok else f"Agent 提前结束（{stop_reason}）")
+            )
+            effective_stop = "interrupted_by_permission" if (interrupted_err and stop_reason == "end_turn") else stop_reason
             # Keep warm process alive across BOTH ask AND edit turns whenever the OS process cwd
             # is not the ephemeral staging_dir (e.g., process_cwd=.paper-workbench), preventing Windows locks.
             keep_warm_after_turn = bool(
@@ -1718,11 +1748,11 @@ class AcpAdapter(ProviderAdapter):
             )
             warm.last_used_at = time.monotonic()
             return ProviderTurnResult(
-                ok=stop_reason == "end_turn",
-                error="" if stop_reason == "end_turn" else f"Agent 提前结束（{stop_reason}）",
+                ok=ok,
+                error=effective_error,
                 final_message="".join(final_chunks).strip(),
                 session_id=acp_session_id,
-                stop_reason=stop_reason,
+                stop_reason=effective_stop,
                 input_tokens=reported_in_tokens,
                 output_tokens=reported_out_tokens,
                 session_resumed=native_resumed or reused_same_session,
@@ -1736,6 +1766,7 @@ class AcpAdapter(ProviderAdapter):
             self._active_procs.pop(turn_id, None)
             self._active_sessions.pop(turn_id, None)
             self._active_steers.pop(turn_id, None)
+            self._user_cancelled_turns.discard(turn_id)
             warm.on_activity = None
             warm.on_permission = None
             warm.on_update = None

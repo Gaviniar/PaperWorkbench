@@ -205,7 +205,7 @@ async def test_p1_1_acp_never_escalates_allow_always_only_options(tmp_path: Path
         request_permission=_fail_if_prompted,
         emit=emit,
     )
-    assert res.ok is True
+    assert res.ok is False and res.stop_reason == "interrupted_by_permission"
     assert prompt_called == 0
     entries = [json.loads(ln) for ln in log_always.read_text(encoding="utf-8").splitlines() if ln.strip()]
     perm_replies = [e["perm_reply"] for e in entries if "perm_reply" in e]
@@ -385,6 +385,7 @@ for line in sys.stdin:
         })
         r3 = json.loads(sys.stdin.readline())
         log({"safe_ro_reply": r3})
+        send({"method": "item/agentMessage/delta", "params": {"delta": "Read main.tex safely."}})
         send({"method": "turn/completed", "params": {"turn": {"id": "codex_turn_ro", "status": "completed"}}})
 """
 

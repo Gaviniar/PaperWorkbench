@@ -18,7 +18,7 @@
 | DeepL | 模拟 Free、Pro 和三种目标语言。检查认证、分批、XML 标记完整性、密钥隔离、缓存、未信任工程拦截。 |
 | 源码与恢复 | Monaco 切换文件、刷新和跨工程保护。测试非法 UTF-8、BOM、强制保存、示例副本和撤销信任。 |
 | 改稿事务 | 校验暂存、编译结果、冲突、部分接受、撤回、异常恢复、并发与工作区隔离。 |
-| 原稿保护与恢复 | 用 PowerShell 连续列出工作台、本轮副本、工程根目录，检查 Full access 和智能审批。覆盖中文、空格、重复分隔符和夹带其他操作的命令。模拟 ACP 与 Codex 请求写原稿并空回复，验证同会话纠正、原稿不变、已有回复不重复和用户拒绝不重试。 |
+| 原稿保护、真 Full access 与中断恢复 | 验证权限层与 Staging 改稿解耦：Full access 下 Codex 真正传递 `danger-full-access` + `never`，ACP 放行联网检索与下载参考文献至 `.paper-workbench/reference_papers`、跨目录读写及直写原稿感知同步；Ask 模式下 Full access 禁止写文件但放行外部只读与联网；智能审批下 `reference_papers` 弹窗确认且原稿 `.tex` 仍受保护。模拟“先输出进度说明 → 并行 Web 搜索 + 被拒命令 → ACP 连带取消并行搜索”真实事故，验证同会话一次自动恢复与未恢复时拒绝误报 `completed`。 |
 | 更新 | 测试版本比较、下载域名、摘要、目标变化、Git 快进、脏目录与失败重试。 |
 | 性能与缓存 | 验证内存级反向 SyncTeX（划词与区域框选 0 子进程及非标准缩放并行回退）、资源指纹缓存命中与小依赖变更失效、ProjectManager 文件签名缓存、聚合快照接口与分项接口一致性及 SQLite 长连接复用释放。 |
 | Agent 操控引擎与 MCP | 验证沙箱路径白名单与无路径只读检索放行、Mock Codex/ACP 温会话复用与回退、实时引导（Steer）与待发队列、并发工具 `call_id` 精确配对与耗时、停止/超时保留局部 Diff、部分写回后叠加改稿保留 `partially_accepted` 撤销链、消息编辑重发与重试回退待审 Diff、多模态图片附件魔数校验与透传、`PAPER_WORKBENCH_HOME` 测试隔离及 `run_server.py --mcp` + `runtime.json` 端口自动发现。 |

@@ -32,6 +32,8 @@ from app.services.agents.base import (
 from app.services.updater import get_current_version
 from app.services.permissions import (
     permission_denial_reason,
+    command_paths,
+    PermissionRecovery,
     ExecutionBudgetTracker,
     NormalizedPermissionRequest,
     PermissionCapability,
@@ -44,7 +46,6 @@ from app.services.permissions import (
     redact_sensitive_text,
 )
 from app.services.process_utils import (
-    STALE_STAGING_PATH_REASON,
     build_clean_env,
     decode_process_output,
     iter_stream_lines,
@@ -306,8 +307,6 @@ def _format_acp_exception(exc: Exception, last_tool_status: str, stderr_lines: S
     return " | ".join(parts)
 
 
-_WIN_ABS_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s\"'`]+")
-_POSIX_ABS_PATH_RE = re.compile(r"(?:^|[\s\"'=])(/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]*)")
 _PARENT_ESCAPE_RE = re.compile(r"(?:^|[\\/])\.\.(?:[\\/]|$)")
 
 _ACP_PATH_KEYS = {
@@ -395,10 +394,7 @@ def _extract_candidate_paths(tool_call: Dict[str, Any]) -> List[str]:
                 return
             if skip_regex or nk in _ACP_SKIP_CONTENT_KEYS:
                 return
-            for m in _WIN_ABS_PATH_RE.finditer(s):
-                paths.append(m.group(0))
-            for m in _POSIX_ABS_PATH_RE.finditer(s):
-                paths.append(m.group(1))
+            paths.extend(command_paths(s))
             if _PARENT_ESCAPE_RE.search(s):
                 for tok in re.split(r"[\s\"'`]+", s):
                     if ".." in tok:
@@ -1321,6 +1317,7 @@ class AcpAdapter(ProviderAdapter):
 
         final_chunks: List[str] = []
         budget = ExecutionBudgetTracker()
+        recovery = PermissionRecovery()
         last_tool_status = ""
         steer_queue: asyncio.Queue[Tuple[str, List[Path]]] = asyncio.Queue()
         tool_meta: Dict[str, Tuple[float, str, str, str]] = {}
@@ -1375,7 +1372,6 @@ class AcpAdapter(ProviderAdapter):
             rel_file = extract_relative_tool_file(norm_req.raw_paths, cwd_res)
             title, _ = clean_tool_display(raw_title, "", rel_file, cwd_res)
 
-            is_stale_staging = ev.code == "stale_staging_path"
             reason = ev.reason
             outcome_type = "cancelled"
             chosen: Optional[str] = None
@@ -1411,6 +1407,8 @@ class AcpAdapter(ProviderAdapter):
                 chosen = opt_info.reject_id
                 is_declined = True
 
+            if is_declined:
+                recovery.declined(ev.code)
             safe_reason, _ = redact_sensitive_text(reason)
             last_tool_status = f"permission:{title} -> {'declined' if is_declined else 'allowed'} ({safe_reason})"
 
@@ -1444,14 +1442,11 @@ class AcpAdapter(ProviderAdapter):
                 resp_result: Dict[str, Any] = {
                     "outcome": {"outcome": "selected", "optionId": chosen},
                 }
-                if is_stale_staging:
-                    resp_result["_meta"] = {"reason": reason}
-                await warm.send_json({"jsonrpc": "2.0", "id": rid, "result": resp_result})
             else:
                 resp_result = {"outcome": {"outcome": "cancelled"}}
-                if is_stale_staging:
-                    resp_result["_meta"] = {"reason": reason}
-                await warm.send_json({"jsonrpc": "2.0", "id": rid, "result": resp_result})
+            if is_declined and ev.code in ("hard_redline_orig_root", "stale_staging_path"):
+                resp_result["_meta"] = {"reason": reason}
+            await warm.send_json({"jsonrpc": "2.0", "id": rid, "result": resp_result})
 
         async def _handle_update(params: Dict[str, Any]) -> None:
             nonlocal last_tool_status, tool_seq
@@ -1692,7 +1687,12 @@ class AcpAdapter(ProviderAdapter):
                         raise
 
                 if steer_queue.empty():
+                    hint = recovery.follow_up(final_chunks) if stop_reason == "end_turn" else ""
+                    if hint:
+                        current_blocks = _build_acp_prompt_blocks(hint)
+                        continue
                     break
+                recovery.closed = True
 
                 steered_texts: List[str] = []
                 steered_imgs: List[Path] = []

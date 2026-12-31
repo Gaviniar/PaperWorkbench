@@ -196,6 +196,18 @@ def canonicalize_target_paths(raw_paths: Sequence[str], cwd: Path) -> Tuple[str,
     return tuple(sorted(seen.keys()))
 
 
+_QUOTED_PATH = re.compile(r"""(["'])((?:[A-Za-z]:[\\/]|/)[\w ./\\()\-]+)\1""")
+
+
+def command_paths(text: str) -> List[str]:
+    """Collect complete quoted paths (including spaces) before scanning unquoted arguments."""
+    paths = [m[2] for m in _QUOTED_PATH.finditer(text)]
+    rest = _QUOTED_PATH.sub(" ", text)
+    paths.extend(re.findall(r"""[A-Za-z]:[\\/][^\s"'\x60;|<>]+""", rest))
+    paths.extend(re.findall(r"""(?:^|[\s"'=])(/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]*)""", rest))
+    return paths
+
+
 def parse_command_tokens(raw_cmd: Any) -> Tuple[str, Tuple[str, ...]]:
     """Return (full_command_string, parsed_argv_tuple) without truncation."""
     if isinstance(raw_cmd, (list, tuple)):
@@ -350,6 +362,70 @@ class PermissionEvaluation:
     disposition: PermissionDisposition
     reason: str
     code: str
+
+
+_ORIGINAL_PROTECTED = (
+    "已保护论文原稿。此操作涉及本轮副本以外的原稿或工作台数据，无法确认只读。"
+    "请在本轮工作目录用相对路径操作，修改经审阅后再写回原稿。"
+)
+
+# This is a grammar for literal, non-recursive directory listings only.
+# Never approve a command based on its title, first verb, or first statement.
+_LIST_DIRECTORY = re.compile(
+    r"""Get-ChildItem(?:[ \t]+-(?:Force|Name)){0,2}[ \t]+(?:-(?:LiteralPath|Path)[ \t]+)?"""
+    r"""(?P<quote>["']?)(?P<path>[\w ./\\:\-()]+?)(?P=quote)(?:[ \t]+-(?:Force|Name)){0,2}""",
+    re.IGNORECASE,
+)
+_LIST_HEADING = re.compile(r"""Write-Output[ \t]+(["'])[ A-Za-z0-9_-]+\1""", re.IGNORECASE)
+
+
+def _project_listing(req: NormalizedPermissionRequest, root: Optional[Path]) -> bool:
+    if not root or req.capability != "execute" or not req.command or len(req.command) > 16384:
+        return False
+    if "\n" in req.command or "\r" in req.command or not re.match("Get-ChildItem[ \t]", req.command, re.I):
+        return False
+    root = root.resolve()
+    wb = root / ".paper-workbench"
+    cwd = req.cwd.resolve()
+    if cwd.parent != wb / "staging" or wb.resolve() != wb:
+        return False
+    allowed = {root, wb, cwd}
+    for statement in req.command.split(";"):
+        statement = statement.strip(" \t")
+        if _LIST_HEADING.fullmatch(statement):
+            continue
+        match = _LIST_DIRECTORY.fullmatch(statement)
+        if not match:
+            return False
+        raw = match["path"]
+        if not match["quote"] and re.search(r"[\s()]", raw):
+            return False
+        path = Path(raw)
+        if not path.is_absolute() or path not in allowed or ".." in path.parts:
+            return False
+    return all(Path(normalize_agent_path(p)) in allowed for p in req.raw_paths)
+
+
+@dataclass
+class PermissionRecovery:
+    """One follow-up in the same native session. Never replay a tool or the user prompt."""
+    pending: bool = False
+    closed: bool = False
+
+    def declined(self, code: str) -> None:
+        if code in ("hard_redline_orig_root", "stale_staging_path"):
+            self.pending = True
+        else:
+            self.closed = True
+
+    def follow_up(self, chunks: Sequence[str]) -> str:
+        if self.closed or not self.pending or any(s.strip() for s in chunks):
+            return ""
+        self.closed = True
+        return (
+            "工作台保护了原稿或其他轮次的副本。不要重试被拦截的操作，也不要重复已经完成的步骤。"
+            "请仅在当前工作目录用相对路径继续原任务。若无法继续，请说明已完成的内容和限制，并直接回复用户。"
+        )
 
 
 def fingerprint_raw_params(raw_params: Any) -> str:
@@ -510,13 +586,15 @@ def evaluate_permission(
         )
 
     # 4. Edit mode (running in isolated staging_dir)
+    if _project_listing(req, orig_root_dir):
+        return _maybe_ask("仅读取论文目录、工作台目录或本轮副本的目录列表。", "project_listing")
     # 4a. Hard redline: ANY non-readonly operation touching unisolated orig_root_dir outside staging_dir
     if req.capability != "read":
         for raw_p in paths_to_check:
             if is_path_touching_unisolated_orig_root(raw_p, cwd, orig_root_dir):
                 return PermissionEvaluation(
                     disposition="hard_deny",
-                    reason=f"hard_redline_orig_root:{raw_p}",
+                    reason=_ORIGINAL_PROTECTED,
                     code="hard_redline_orig_root",
                 )
         # Also inspect command arguments for touching unisolated orig_root_dir
@@ -540,7 +618,7 @@ def evaluate_permission(
                 if is_path_touching_unisolated_orig_root(clean_arg, cwd, orig_root_dir):
                     return PermissionEvaluation(
                         disposition="hard_deny",
-                        reason=f"hard_redline_orig_root:{clean_arg}",
+                        reason=_ORIGINAL_PROTECTED,
                         code="hard_redline_orig_root",
                     )
 

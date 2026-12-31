@@ -23,6 +23,7 @@ def run_cli():
     models = [{"modelId": f"gemini-4-{family.lower()}-{level.lower()}", "name": f"Gemini {family} ({level})"}
               for family in ("Neon", "Carbon", "Hydrogen", "Helium") for level in ("Low", "Medium", "High")]
     model = models[0]["modelId"]
+    recovering = False
     for line in sys.stdin:
         msg = json.loads(line)
         method, rid = msg.get("method"), msg.get("id")
@@ -44,8 +45,29 @@ def run_cli():
             model = msg["params"]["value"]
             result = {"configOptions": [{"id": "thought_level", "options": ["low", "medium", "high"]}]}
         elif method == "session/prompt":
-            tool = {"toolCallId": "ls", "kind": "execute", "title": "Get-ChildItem -Name",
-                    "command": "Get-ChildItem -Name"}
+            home = Path(os.environ["HOME"])
+            scenario = home / "listing"
+            command = "Get-ChildItem -Name"
+            if recovering:
+                hint = msg["params"]["prompt"][0]["text"]
+                assert "相对路径" in hint and "不要重试" in hint
+                assert (cwd / "main.tex").is_file()
+                recovering = False
+                update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "Recovered in staging"})
+                send(id=rid, result={"stopReason": "end_turn"})
+                continue
+            if scenario.exists():
+                assert cwd.parent.name == "staging"
+                paper = cwd.parents[2]
+                wb = str(paper) + r"\\.paper-workbench"
+                if scenario.read_text() == "deny":
+                    command = f'Set-Content "{paper / "main.tex"}" bad'
+                    recovering = True
+                else:
+                    command = (f'Get-ChildItem -Force "{wb}"; Write-Output "--- STAGING ---"; '
+                               f'Get-ChildItem -Force "{cwd}"; Write-Output "--- PARENT ---"; Get-ChildItem -Force "{paper}"')
+            tool = {"toolCallId": "ls", "kind": "execute", "title": command,
+                    "rawInput": {"CommandLine": command, "Cwd": str(cwd)}}
             update(sessionUpdate="tool_call", **tool)
             send(id=901, method="session/request_permission",
                  params={"sessionId": "test", "toolCall": tool, "options": [
@@ -56,13 +78,24 @@ def run_cli():
             assert outcome in ("allow_once", "reject_once")
             allowed = outcome == "allow_once"
             update(sessionUpdate="tool_call_update", toolCallId="ls", status="completed" if allowed else "failed")
+            if recovering:
+                assert not allowed and "原稿" in reply["result"]["_meta"]["reason"]
+                send(id=rid, result={"stopReason": "end_turn"})
+                continue
             if allowed:
-                # Only this fixed, read-only command runs, in the temporary staging directory.
+                # Only fixture-generated directory listings run. Never execute the mutation above.
                 listing = subprocess.check_output(
                     ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
-                     "-Command", "Get-ChildItem -Name"],
+                     "-Command", command],
                     cwd=cwd, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
                 )
+                if scenario.exists():
+                    first, rest = listing.split(b"--- STAGING ---")
+                    stage, parent = rest.split(b"--- PARENT ---")
+                    assert b"staging" in first and b"main.tex" in stage and b"main.tex" in parent
+                    update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "Listed three directories"})
+                    send(id=rid, result={"stopReason": "end_turn"})
+                    continue
                 assert b"main.tex" in listing.splitlines()
                 with (Path(os.environ["HOME"]) / "executed.txt").open("a") as log:
                     print(model, file=log)

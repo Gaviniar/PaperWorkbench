@@ -31,6 +31,8 @@ from app.services.agents.base import (
 from app.services.updater import get_current_version
 from app.services.permissions import (
     permission_denial_reason,
+    command_paths,
+    PermissionRecovery,
     ExecutionBudgetTracker,
     NormalizedPermissionRequest,
     PermissionCapability,
@@ -177,8 +179,6 @@ def _parse_models_payload(result: Dict[str, Any]) -> Tuple[List[ProviderModelOpt
     return models, default_id
 
 
-_CODEX_WIN_ABS_RE = re.compile(r"[A-Za-z]:[\\/][^\s\"'`]+")
-_CODEX_POSIX_ABS_RE = re.compile(r"(?:^|[\s\"'=])(/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]*)")
 _CODEX_PARENT_ESC_RE = re.compile(r"(?:^|[\\/])\.\.(?:[\\/]|$)")
 _CODEX_SAFE_READONLY_CMDS = {"ls", "dir", "cat", "type", "head", "tail", "wc", "rg", "grep", "find", "pwd"}
 _CODEX_DANGEROUS_CMD_TOKENS = (
@@ -299,10 +299,7 @@ def _collect_codex_paths(obj: Any, key_hint: str = "", skip_regex: bool = False)
             return paths
         if skip_regex or nk in _CODEX_SKIP_CONTENT_KEYS:
             return paths
-        for m in _CODEX_WIN_ABS_RE.finditer(s):
-            paths.append(m.group(0))
-        for m in _CODEX_POSIX_ABS_RE.finditer(s):
-            paths.append(m.group(1))
+        paths.extend(command_paths(s))
         if _CODEX_PARENT_ESC_RE.search(s):
             for tok in re.split(r"[\s\"'`]+", s):
                 if ".." in tok:
@@ -936,6 +933,7 @@ class CodexAppServerAdapter(ProviderAdapter):
         reported_in_tokens = 0
         reported_out_tokens = 0
         budget = ExecutionBudgetTracker()
+        recovery = PermissionRecovery()
         last_tool_status = ""
         native_resumed = False
         tool_meta: Dict[str, Tuple[float, str, str, str]] = {}
@@ -988,6 +986,8 @@ class CodexAppServerAdapter(ProviderAdapter):
             else:
                 decision = "decline"
 
+            if decision == "decline":
+                recovery.declined(ev.code)
             safe_reason, _ = redact_sensitive_text(reason)
             last_tool_status = f"{method} -> {decision} ({safe_reason})"
             should_emit_perm_row = (decision != "accept") or user_interacted or (call_id not in tool_meta)
@@ -1221,28 +1221,39 @@ class CodexAppServerAdapter(ProviderAdapter):
             idle_lim = max(0.05, float(self.idle_timeout_sec))
             total_lim = max(idle_lim, float(self.total_timeout_sec))
             step = min(1.0, max(0.05, idle_lim / 4.0))
-            while not turn_done_event.is_set():
-                if budget.is_waiting:
+            while True:
+                while not turn_done_event.is_set():
+                    if budget.is_waiting:
+                        try:
+                            await asyncio.wait_for(turn_done_event.wait(), timeout=step)
+                        except asyncio.TimeoutError:
+                            continue
+                        continue
+                    active_elapsed = budget.active_elapsed_sec()
+                    if active_elapsed >= total_lim:
+                        raise asyncio.TimeoutError(
+                            f"Codex (codex app-server) 单轮有效执行时长超过上限（{total_lim:.0f} 秒）"
+                        )
+                    idle_elapsed = budget.idle_elapsed_sec()
+                    if idle_elapsed >= idle_lim:
+                        raise asyncio.TimeoutError(
+                            f"Codex (codex app-server) 空闲超时（连续 {idle_elapsed:.1f} 秒未收到任何流式事件，上限 {idle_lim:.0f} 秒）"
+                        )
+                    wait_slice = min(step, max(0.02, idle_lim - idle_elapsed), max(0.02, total_lim - active_elapsed))
                     try:
-                        await asyncio.wait_for(turn_done_event.wait(), timeout=step)
+                        await asyncio.wait_for(turn_done_event.wait(), timeout=wait_slice)
                     except asyncio.TimeoutError:
                         continue
-                    continue
-                active_elapsed = budget.active_elapsed_sec()
-                if active_elapsed >= total_lim:
-                    raise asyncio.TimeoutError(
-                        f"Codex (codex app-server) 单轮有效执行时长超过上限（{total_lim:.0f} 秒）"
-                    )
-                idle_elapsed = budget.idle_elapsed_sec()
-                if idle_elapsed >= idle_lim:
-                    raise asyncio.TimeoutError(
-                        f"Codex (codex app-server) 空闲超时（连续 {idle_elapsed:.1f} 秒未收到任何流式事件，上限 {idle_lim:.0f} 秒）"
-                    )
-                wait_slice = min(step, max(0.02, idle_lim - idle_elapsed), max(0.02, total_lim - active_elapsed))
-                try:
-                    await asyncio.wait_for(turn_done_event.wait(), timeout=wait_slice)
-                except asyncio.TimeoutError:
-                    continue
+
+                if turn_error or stop_reason not in ("completed", "done", ""):
+                    break
+                hint = recovery.follow_up(final_chunks)
+                if not hint:
+                    break
+                turn_done_event.clear()
+                continued = await warm.request("turn/start", {**turn_params, "input": _build_turn_input(hint, None)})
+                codex_turn_id = continued["turn"]["id"]
+                self._active_threads[turn_id] = (thread_id, codex_turn_id)
 
             self._cached_quota_ts = 0.0
             ok = (not turn_error) and stop_reason in ("completed", "done", "")

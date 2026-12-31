@@ -162,7 +162,9 @@ def _compose_agent_prompt(
                 f"\n[Active Turn Workspace]\n"
                 f"Active staging directory for this turn: {staging_dir.resolve()}\n"
                 f"- Use relative paths (e.g. `main.tex`, `sections/intro.tex`) or paths inside the active staging directory above for ALL file reads and edits.\n"
-                f"- NEVER reuse historical `staging/turn_*` paths from previous turns."
+                f"- NEVER reuse historical `staging/turn_*` paths from previous turns.\n"
+                "- If a tool is blocked, do not repeat it. Use the current copy and authorized tools only. "
+                "If you cannot continue, summarize progress and the limitation in your reply."
             )
         elif is_remote_http:
             lines.append(

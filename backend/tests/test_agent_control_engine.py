@@ -509,6 +509,14 @@ active_thread_id = "thr_codex_001"
 def run_turn_worker(prompt_text, turn_id):
     steer_ev.clear()
     send({"method": "turn/started", "params": {"turn": {"id": turn_id}}})
+    if prompt_text == "ORIGINAL_PROTECTED":
+        approval_ev.clear()
+        send({"id": 7002, "method": "item/fileChange/requestApproval",
+              "params": {"file_path": os.path.abspath("../../../main.tex")}})
+        assert approval_ev.wait(timeout=5.0)
+        assert approval_reply[7002]["decision"] == "decline"
+        send({"method": "turn/completed", "params": {"turn": {"id": turn_id, "status": "completed"}}})
+        return
     if "WITHDRAW_REQUEST" in prompt_text:
         send({"id": "withdraw", "method": "item/commandExecution/requestApproval",
               "params": {"command": "Get-ChildItem -Name", "itemId": "ls"}})
@@ -629,6 +637,14 @@ async def test_codex_mock_rpc_resume_fallback_steer_decline_and_idle_timeout(tmp
     assert r2.ok is True
     assert r2.session_resumed is True
     assert "SLIM_FOLLOWUP" in r2.final_message
+
+    stage = work_dir / ".paper-workbench/staging/turn_current"
+    stage.mkdir(parents=True)
+    recovery = await adapter.run_turn(
+        turn_id="recover", cwd=stage, prompt="ORIGINAL_PROTECTED", emit=_EventCollector(),
+        orig_root_dir=work_dir, permission_mode="full-access",
+    )
+    assert recovery.ok and "工作台保护了原稿" in recovery.final_message
 
     # 3. Turn 3 with broken thread id gracefully falls back to `thread/start` with `fallback_prompt`
     emit3 = _EventCollector()

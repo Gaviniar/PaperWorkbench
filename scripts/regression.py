@@ -1,6 +1,7 @@
 """Run the release matrix from an isolated copy, using this checkout's installed tools."""
 from __future__ import annotations
 
+import argparse
 import concurrent.futures
 import os
 from pathlib import Path
@@ -49,21 +50,24 @@ def backend(file):
         return proc.returncode == 0
 
 
-def frontend():
+def frontend(release_build=False):
     temp = tempfile.TemporaryDirectory(prefix="pw-browser-")
     try:
         work = Path(temp.name)
         copy_backend(work)
         env = dict(os.environ, PW_TEST_ROOT=str(work), PW_TEST_PYTHON=str(PYTHON),
                    OPENAI_API_KEY="", DEEPL_AUTH_KEY="", DEEPSEEK_API_KEY="")
+        output = FRONTEND / "dist" if release_build else work / "frontend/dist"
         for name, *args in [
-            ("vitest", "run"), ("tsc", "--noEmit"),
-            ("vite", "build", "--logLevel", "warn", "--outDir", str(work / "frontend/dist")),
+            ("vitest", "run"), ("tsc", "-b" if release_build else "--noEmit"),
+            ("vite", "build", "--logLevel", "warn", "--outDir", str(output)),
             ("playwright", "test", "--output", str(work / "results")),
         ]:
             cmd = BIN / (name + (".cmd" if WINDOWS else ""))
             print("Running", name, flush=True)
             subprocess.run([str(cmd), *args], cwd=FRONTEND, env=env, check=True, timeout=600)
+            if name == "vite" and release_build:
+                shutil.copytree(output, work / "frontend/dist")
         return True
     finally:
         # Windows can keep a short-lived handle after closing the browser/TeX processes.
@@ -78,12 +82,19 @@ def frontend():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--permissions", action="store_true", help="Only the isolated permission policy tests")
+    mode.add_argument("--release-build", action="store_true", help="Keep the tested frontend for packaging")
+    args = parser.parse_args()
+    if args.permissions:
+        raise SystemExit(0 if backend(ROOT / "backend/tests/test_access.py") else 1)
     suites = sorted((ROOT / "backend/tests").glob("test_*.py"))
     if not suites:
         raise SystemExit("No backend suites found")
     failed = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        jobs = {pool.submit(frontend): "frontend"}
+        jobs = {pool.submit(frontend, args.release_build): "frontend"}
         jobs.update({pool.submit(backend, f): f.name for f in suites})
         for job in concurrent.futures.as_completed(jobs):
             try:

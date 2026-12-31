@@ -47,3 +47,64 @@ def test_full_access_only_elevates_interactive_edit_operations(tmp_path):
     assert check(only_permanent_allow=True) == 'hard_deny'
     assert check(capability='edit', raw_paths=(str(root / 'main.tex'),)) == 'hard_deny'
     assert check(capability='read', raw_paths=(str(cwd / '.env'),)) == 'hard_deny'
+
+
+def test_project_listing_reproduction_and_guardrails(tmp_path):
+    from app.services.agents.acp_adapter import _normalize_acp_permission_request
+    from app.services.agents.codex_adapter import _normalize_codex_permission_request
+    root = tmp_path / '论文 paper'
+    cwd = root / '.paper-workbench/staging/turn_current'
+    cwd.mkdir(parents=True)
+    wb = str(root) + ('\\\\' if root.drive else '//') + '.paper-workbench'
+    cmd = (f'Get-ChildItem -Force "{wb}"; Write-Output "--- STAGING ---"; '
+           f'Get-ChildItem -Force "{cwd}"; Write-Output "--- PARENT ---"; Get-ChildItem -Force "{root}"')
+
+    def check(command, provider='agy', mode='full-access', **options):
+        args = dict(cwd=cwd, read_only=False, permission_mode=mode)
+        if provider == 'agy':
+            tool = {'kind': 'execute', 'title': command, 'rawInput': {'CommandLine': command, 'Cwd': str(cwd)}}
+            req, _ = _normalize_acp_permission_request(
+                {'toolCall': tool, 'options': [{'kind': 'allow_once', 'optionId': 'once'}]}, **args)
+        else:
+            req = _normalize_codex_permission_request('item/commandExecution/requestApproval',
+                                                      {'command': command, 'cwd': str(cwd)}, **args)
+        return evaluate_permission(replace(req, **options), orig_root_dir=root)
+
+    for provider in ['agy', 'codex']:
+        assert check(cmd, provider).disposition == 'allow'
+        assert check(cmd, provider, 'workspace-auto').disposition == 'ask'
+        assert check(cmd, provider, 'strict-auto').disposition == 'hard_deny'
+        assert check(cmd, provider, read_only=True).disposition == 'hard_deny'
+        assert check(cmd, provider, only_permanent_allow=True).disposition == 'hard_deny'
+        assert check(f"Get-ChildItem -LiteralPath '{root}' -Force", provider).disposition == 'allow'
+        for unsafe in [
+            cmd + '; Remove-Item main.tex', cmd + ' | Out-File other', cmd + ' > log',
+            cmd + '; Write-Output "$(Get-Date)"', cmd + '; Write-Output “$(Get-Date)”',
+            cmd.replace('-Force', '-Recurse'), cmd.replace('Get-ChildItem', 'Set-Content'),
+            cmd.replace('Get-ChildItem', 'Remove-Item'), cmd + '; Get-Content .env',
+            f'Get-ChildItem "{root / "main.tex"}"', f'Get-ChildItem "{root / "*"}"',
+            f'Get-ChildItem "{cwd.parent / "turn_other"}"', f'Get-ChildItem "{root / ".env"}"',
+        ]:
+            assert check(unsafe, provider).disposition == 'hard_deny', unsafe
+        failure = check(f'Set-Content "{root / "main.tex"}" bad', provider)
+        assert failure.code == 'hard_redline_orig_root'
+        assert '原稿' in failure.reason and 'hard_redline' not in failure.reason
+        assert check(cmd, provider, raw_paths=(str(root / 'unexpected'),)).disposition == 'hard_deny'
+
+
+def test_correction_is_bounded_and_respects_rejections():
+    from app.services.permissions import PermissionRecovery
+    recovery = PermissionRecovery()
+    assert not recovery.follow_up([])
+    recovery.declined('hard_redline_orig_root')
+    assert '相对路径' in recovery.follow_up([' '])
+    recovery.declined('hard_redline_orig_root')
+    assert not recovery.follow_up([])
+    for code in ['command_approval', 'project_listing', 'sensitive_secret_path', 'permanent_only_denied']:
+        recovery = PermissionRecovery()
+        recovery.declined(code)
+        recovery.declined('hard_redline_orig_root')
+        assert not recovery.follow_up([])
+    recovery = PermissionRecovery()
+    recovery.declined('stale_staging_path')
+    assert not recovery.follow_up(['already answered'])

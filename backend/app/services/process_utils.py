@@ -191,7 +191,7 @@ def is_allowed_workbench_read_path(raw_path: str, orig_root_dir: Optional[Path])
 
 
 STALE_STAGING_PATH_REASON = (
-    "Stale staging path from a previous turn; use relative paths inside current staging cwd"
+    "该路径属于其他轮次的副本。请在本轮工作目录使用相对路径，例如 main.tex。"
 )
 
 

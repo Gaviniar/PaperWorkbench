@@ -14,7 +14,7 @@ from app.services.settings_store import ProjectsRegistry, SettingsStore, get_wor
 def paper(root):
     root.mkdir()
     (root / "main.tex").write_text(r"\documentclass{article}\begin{document}Body\end{document}")
-    return root
+    return root.resolve()
 
 
 @pytest.fixture
@@ -85,7 +85,7 @@ def test_registration_and_trust_do_not_select_a_paper(launch, tmp_path):
 
 def test_profile_is_isolated_and_does_not_prune_real_names():
     assert Path.home().name.startswith("pw-pytest-home-")
-    assert get_workbench_home() == Path.home() / ".paper-workbench"
+    assert get_workbench_home() == Path.home().resolve() / ".paper-workbench"
     assert os.environ["PW_TEST_PROFILE"] == "1"
     assert not ProjectsRegistry._is_stale_pytest_temp_path("D:/papers/pytest-of-author/draft")
 

@@ -629,6 +629,24 @@ async def test_p2_5_concurrent_overlapping_approval_wait_excluded_from_total_bud
         lambda _bin, _args: [sys.executable, "-u", str(script)],
     )
     codex = CodexAppServerAdapter(binary_getter=lambda: str(script))
+    # Only the budget clock is virtual. The real subprocess and asyncio
+    # watchdog still have to exchange both approval requests and responses.
+    from types import SimpleNamespace
+    import app.services.permissions as permissions
+    real_time = permissions.time
+    now = [0.0]
+    monkeypatch.setattr(permissions, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    checked = asyncio.Event()
+
+    class WatchedBudget(ExecutionBudgetTracker):
+        @property
+        def is_waiting(self):
+            result = super().is_waiting
+            if now[0] > 0.45 and result:
+                checked.set()
+            return result
+
+    monkeypatch.setattr("app.services.agents.codex_adapter.ExecutionBudgetTracker", WatchedBudget)
     codex.idle_timeout_sec = 0.35
     codex.total_timeout_sec = 0.45
 
@@ -655,15 +673,21 @@ async def test_p2_5_concurrent_overlapping_approval_wait_excluded_from_total_bud
         )
     )
     await asyncio.wait_for(both_entered.wait(), timeout=5.0)
-    # Wait 0.65s > total_timeout_sec (0.45s) and > idle_timeout_sec (0.35s) while approvals are pending!
-    await asyncio.sleep(0.65)
-    assert not turn_task.done(), "Turn MUST NOT time out while waiting on user approval!"
+    now[0] = 0.65
+    observation = asyncio.create_task(checked.wait())
+    try:
+        done, _ = await asyncio.wait({observation, turn_task}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+        assert not turn_task.done(), f"Approval wait ended early: {turn_task.result()!r}"
+        assert observation in done, "Watchdog did not observe concurrent approval wait"
+    finally:
+        observation.cancel()
     release_approvals.set()
     res = await asyncio.wait_for(turn_task, timeout=5.0)
     assert res.ok is True
     assert "Both approved" in res.final_message
     await codex.close_all_sessions()
 
+    monkeypatch.setattr(permissions, "time", real_time)
     # 3. Independent per-approval TTL expiry resolves cleanly without leaking futures
     pm_ttl = PermissionManager(approval_timeout_sec=0.12)
     emit_ttl = _EventCollector()
@@ -1007,7 +1031,7 @@ async def test_p2_8_steered_marks_released_in_ask_and_failed_or_nodiff_edit_turn
 async def test_p2_9_cross_provider_switch_separates_native_provider_closes_warm_and_falls_back_to_history(
     tmp_path: Path,
 ):
-    # 1. Non-destructive legacy DB migration backfills native_provider
+    # 1. Legacy IDs have no verified ownership. A new binding must survive UI changes.
     import sqlite3
 
     legacy_db_path = tmp_path / "legacy.db"
@@ -1035,15 +1059,20 @@ async def test_p2_9_cross_provider_switch_separates_native_provider_closes_warm_
 
     migrated = WorkbenchDB(legacy_db_path)
     try:
+        assert migrated.get_session_native_provider("s_leg") == ""
+        assert migrated.get_session_provider_id("s_leg", "codex") == ""
+        assert migrated.get_session("s_leg")["title"] == "Legacy"
+        migrated.update_session_provider_id("s_leg", provider="codex", model="gpt-5",
+                                            provider_session_id="thr_new_1")
         assert migrated.get_session_native_provider("s_leg") == "codex"
-        assert migrated.get_session_provider_id("s_leg", "codex") == "thr_legacy_1"
+        assert migrated.get_session_provider_id("s_leg", "codex") == "thr_new_1"
         assert migrated.get_session_provider_id("s_leg", "agy") == ""
-        # UI saving session after switching dropdown to agy MUST NOT attribute thr_legacy_1 to agy!
+        # UI saving session after switching dropdown to agy MUST NOT attribute thr_new_1 to agy!
         migrated.upsert_session(
             session_id="s_leg", title="Legacy", provider="agy", model="gemini", messages=[]
         )
         assert migrated.get_session_provider_id("s_leg", "agy") == ""
-        assert migrated.get_session_provider_id("s_leg", "codex") == "thr_legacy_1"
+        assert migrated.get_session_provider_id("s_leg", "codex") == "thr_new_1"
     finally:
         migrated.close()
 

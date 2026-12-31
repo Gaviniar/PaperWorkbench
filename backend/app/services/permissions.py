@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -38,7 +39,7 @@ EventCallback = Callable[[str, Dict[str, Any]], Awaitable[None]]
 # ---------------------------------------------------------------------------
 
 _SECRET_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}"), r"\1[REDACTED]"),
+    (re.compile(r"""(?i)(\b(?:authorization|(?:api|openai|private)[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?)?token|password|passwd|secret|bearer)["']?(?:\s*[:=]\s*|\s+)(?:(?:Bearer|Basic)\s+)?)(?:"[^"]*"|'[^']*'|[^\s"'&;,}]+)"""), r"\1[REDACTED]"),
     (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{16,})"), "[REDACTED_API_KEY]"),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "[REDACTED_API_KEY]"),
     (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"), "[REDACTED_TOKEN]"),
@@ -197,8 +198,8 @@ def canonicalize_target_paths(raw_paths: Sequence[str], cwd: Path) -> Tuple[str,
 def parse_command_tokens(raw_cmd: Any) -> Tuple[str, Tuple[str, ...]]:
     """Return (full_command_string, parsed_argv_tuple) without truncation."""
     if isinstance(raw_cmd, (list, tuple)):
-        tokens = tuple(str(x) for x in raw_cmd if str(x).strip())
-        return " ".join(tokens), tokens
+        tokens = tuple(str(x) for x in raw_cmd)
+        return shlex.join(tokens), tokens
     cmd_str = str(raw_cmd or "").strip()
     if not cmd_str:
         return "", ()
@@ -266,42 +267,38 @@ class AcpPermissionOptionInfo:
 def inspect_acp_permission_options(options: Sequence[Dict[str, Any]]) -> AcpPermissionOptionInfo:
     """Strictly separate scoped single-use allow options from permanent allow_always grants.
 
-    - If a scoped non-permanent allow option (`allow_once` or non-always `allow`) exists,
+    - If an explicit `allow_once` exists,
       the workbench can safely offer `allow_once`, workbench-managed `allow_session`, and `reject`
       (both `allow_once` and `allow_session` reply using `allow_once_id` — NEVER `allow_always`).
     - If ONLY `allow_always` exists (no `allow_once`), `only_permanent_allow` is True and
       `supported_decisions` contains ONLY `("reject",)` to prevent silent escalation.
     """
     allow_once_id: Optional[str] = None
-    scoped_allow_id: Optional[str] = None
     allow_always_id: Optional[str] = None
     reject_once_id: Optional[str] = None
     reject_any_id: Optional[str] = None
 
-    for opt in options or ():
+    seen_ids: set[str] = set()
+    for opt in options if isinstance(options, (list, tuple)) else ():
         if not isinstance(opt, dict):
             continue
         oid = opt.get("optionId")
         if not isinstance(oid, str) or not oid.strip():
             continue
-        kind = str(opt.get("kind") or "").strip().lower()
-        if kind == "allow_once" or ("allow" in kind and "once" in kind):
-            if allow_once_id is None:
-                allow_once_id = oid
-        elif "allow" in kind and "always" not in kind:
-            if scoped_allow_id is None:
-                scoped_allow_id = oid
-        elif "allow" in kind and "always" in kind:
-            if allow_always_id is None:
-                allow_always_id = oid
-        elif kind == "reject_once" or ("reject" in kind and "once" in kind):
-            if reject_once_id is None:
-                reject_once_id = oid
-        elif "reject" in kind or "deny" in kind:
-            if reject_any_id is None:
-                reject_any_id = oid
+        if oid in seen_ids:
+            return AcpPermissionOptionInfo(None, None, None, ("reject",), False)
+        seen_ids.add(oid)
+        kind = opt.get("kind")
+        if kind == "allow_once":
+            allow_once_id = allow_once_id or oid
+        elif kind == "allow_always":
+            allow_always_id = allow_always_id or oid
+        elif kind == "reject_once":
+            reject_once_id = reject_once_id or oid
+        elif kind == "reject_always":
+            reject_any_id = reject_any_id or oid
 
-    effective_allow_once = allow_once_id or scoped_allow_id
+    effective_allow_once = allow_once_id
     effective_reject = reject_once_id or reject_any_id
     only_permanent = effective_allow_once is None and allow_always_id is not None
 
@@ -645,12 +642,13 @@ def make_session_approval_key(req: NormalizedPermissionRequest) -> str:
         "read_only": bool(req.read_only),
         "capability": req.capability,
         "tool_name": req.tool_name.strip().lower(),
-        "cwd": req.cwd.resolve().as_posix().lower(),
-        "target_paths": [p.lower() for p in req.target_paths],
+        "cwd": os.path.normcase(req.cwd.resolve().as_posix()),
+        "target_paths": [os.path.normcase(p) for p in req.target_paths],
     }
     if req.capability == "execute":
         payload["command"] = req.command
         payload["command_argv"] = list(req.command_argv)
+        payload["raw_fp"] = req.raw_params_fingerprint
     elif req.capability in ("network", "other"):
         payload["command"] = req.command
         payload["raw_fp"] = req.raw_params_fingerprint
@@ -764,33 +762,49 @@ class PermissionManager:
         reason: str,
         expires_at_iso: str,
     ) -> Dict[str, Any]:
+        changed = False
+
+        def mask(value: str) -> str:
+            nonlocal changed
+            result, hidden = redact_sensitive_text(value)
+            changed |= hidden
+            return result
+
         raw_detail = req.display_detail or req.command or (", ".join(req.target_paths) if req.target_paths else req.tool_name)
-        redacted_detail, detail_redacted = redact_sensitive_text(raw_detail)
-        redacted_cmd, cmd_redacted = redact_sensitive_text(req.command)
-        redacted_args: List[str] = []
-        args_redacted = False
+        # Derive the argument display with its full context. Never expose the
+        # original vector alongside a redacted command.
+        redacted_cmd = mask(req.command)
+        redacted_detail = mask(raw_detail)
+        redacted_args = []
+        hide_next = False
         for arg in req.command_argv:
-            ra, ch = redact_sensitive_text(arg)
-            redacted_args.append(ra)
-            args_redacted = args_redacted or ch
-        redacted_reason, reason_redacted = redact_sensitive_text(reason)
+            if hide_next and arg.lower() not in ("bearer", "basic", ":", "="):
+                redacted_args.append("[REDACTED]")
+                changed = True
+                hide_next = False
+            else:
+                redacted_args.append(mask(arg))
+                hide_next = hide_next or bool(re.search(
+                    r"(?i)\b(?:authorization|(?:api|openai|private)[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?)?token|password|passwd|secret|bearer)[:=]?\s*$",
+                    arg.strip("\"'"),
+                ))
         return {
             "request_id": request_id,
             "workspace_id": req.workspace_id,
             "turn_id": req.turn_id,
             "provider": req.provider,
-            "tool_name": req.tool_name,
+            "tool_name": mask(req.tool_name),
             "kind": req.capability,
-            "cwd": req.cwd.resolve().as_posix(),
+            "cwd": mask(req.cwd.resolve().as_posix()),
             "command": redacted_cmd,
             "args": redacted_args,
-            "target_paths": list(req.target_paths),
+            "target_paths": [mask(p) for p in req.target_paths],
             "detail": redacted_detail,
-            "file": req.display_file or (req.target_paths[0] if req.target_paths else ""),
-            "reason": redacted_reason,
+            "file": mask(req.display_file or (req.target_paths[0] if req.target_paths else "")),
+            "reason": mask(reason),
             "options": list(req.supported_decisions),
             "expires_at": expires_at_iso,
-            "sensitive_redacted": bool(detail_redacted or cmd_redacted or args_redacted or reason_redacted),
+            "sensitive_redacted": changed,
         }
 
     def list_pending(
@@ -801,7 +815,7 @@ class PermissionManager:
     ) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
         for entry in list(self._pending.values()):
-            if entry.future.done():
+            if entry.future.done() or time.monotonic() >= entry.expires_at_mono:
                 continue
             if workspace_id and entry.workspace_id and entry.workspace_id != workspace_id:
                 continue
@@ -882,21 +896,20 @@ class PermissionManager:
             expires_at_mono=now_mono + ttl,
         )
         self._pending[request_id] = entry
-        await safe_emit("permission_requested", dict(display_payload))
         try:
-            return await asyncio.wait_for(fut, timeout=ttl)
+            remaining = lambda: max(0.0, entry.expires_at_mono - time.monotonic())
+            await asyncio.wait_for(safe_emit("permission_requested", dict(display_payload)), remaining())
+            return await asyncio.wait_for(fut, remaining())
         except asyncio.TimeoutError:
             self._pending.pop(request_id, None)
             if not fut.done():
                 fut.set_result("reject")
-            await safe_emit(
-                "permission_resolved",
-                {
-                    "request_id": request_id,
-                    "turn_id": req.turn_id,
-                    "decision": "expired",
-                },
-            )
+            try:
+                await asyncio.wait_for(safe_emit("permission_resolved", {
+                    "request_id": request_id, "turn_id": req.turn_id, "decision": "expired",
+                }), timeout=min(ttl, 1.0))
+            except asyncio.TimeoutError:
+                pass
             return "reject"
         except asyncio.CancelledError:
             self._pending.pop(request_id, None)
@@ -905,6 +918,8 @@ class PermissionManager:
             raise
         finally:
             self._pending.pop(request_id, None)
+            if not fut.done():
+                fut.set_result("reject")
 
     async def resolve(
         self,
@@ -917,8 +932,12 @@ class PermissionManager:
         emit: EventCallback,
     ) -> Dict[str, Any]:
         entry = self._pending.get(request_id)
-        if entry is None or entry.future.done():
+        if entry is None or entry.future.done() or time.monotonic() >= entry.expires_at_mono:
             self._pending.pop(request_id, None)
+            if entry is not None and not entry.future.done():
+                entry.future.set_result("reject")
+                await emit("permission_resolved", {"request_id": request_id, "turn_id": entry.turn_id,
+                                                   "decision": "expired", "workspace_id": entry.workspace_id})
             return {
                 "ok": False,
                 "resolved": False,

@@ -81,6 +81,8 @@ def resolve_attachment_path(workbench_dir: Path, attachment_id: str) -> Optional
     if att_dir not in candidate.parents or not candidate.is_file():
         return None
     try:
+        if candidate.stat().st_size > MAX_ATTACHMENT_BYTES:
+            return None
         raw = candidate.read_bytes()
         mime_type, _ = detect_image_magic(raw)
     except (OSError, ValueError):

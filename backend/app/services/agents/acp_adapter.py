@@ -616,22 +616,20 @@ def _has_unsafe_pathless_input(obj: Any, key_hint: str = "", skip_content: bool 
     return False
 
 
-def _extract_acp_command_str(tool_call: Dict[str, Any]) -> str:
+def _extract_acp_command(tool_call: Dict[str, Any]) -> Any:
     raw_in = tool_call.get("rawInput")
     if isinstance(raw_in, dict):
         for ck in ("CommandLine", "command_line", "commandLine", "command", "cmd", "script"):
             val = raw_in.get(ck)
             if isinstance(val, str) and val.strip():
                 return val.strip()
-            if isinstance(val, list):
-                joined = " ".join(str(x) for x in val if str(x).strip()).strip()
-                if joined:
-                    return joined
+            if isinstance(val, list) and val:
+                return val
     cmd = tool_call.get("command")
     if isinstance(cmd, str) and cmd.strip():
         return cmd.strip()
     if isinstance(cmd, list):
-        return " ".join(str(x) for x in cmd if str(x).strip()).strip()
+        return cmd
     return ""
 
 
@@ -639,7 +637,7 @@ def _classify_acp_capability(tool_call: Dict[str, Any]) -> PermissionCapability:
     tc_kind = str(tool_call.get("kind") or "").strip().lower()
     tc_title_clean = _strip_agy_run_prefix(str(tool_call.get("title") or ""))
     raw_input = tool_call.get("rawInput")
-    cmd_str = _extract_acp_command_str(tool_call)
+    cmd_str = _extract_acp_command(tool_call)
 
     is_net = (
         any(tok in tc_kind for tok in ("network", "fetch", "http", "https", "web", "browser"))
@@ -699,7 +697,7 @@ def _normalize_acp_permission_request(
     raw_tool_name = str(tool_call.get("name") or tool_call.get("toolName") or tc_kind or raw_title).strip()
     cand_paths = tuple(_extract_candidate_paths(tool_call))
     target_paths = canonicalize_target_paths(cand_paths, cwd)
-    cmd_str, cmd_argv = parse_command_tokens(_extract_acp_command_str(tool_call))
+    cmd_str, cmd_argv = parse_command_tokens(_extract_acp_command(tool_call))
     raw_input = tool_call.get("rawInput")
     rel_file = extract_relative_tool_file(cand_paths, cwd)
 
@@ -730,7 +728,7 @@ def _normalize_acp_permission_request(
         command=cmd_str,
         command_argv=cmd_argv,
         raw_params_fingerprint=fingerprint_raw_params(
-            {"kind": tc_kind, "title": raw_title, "locations": tool_call.get("locations"), "rawInput": raw_input}
+            {k: v for k, v in tool_call.items() if k not in ("toolCallId", "status")}
         ),
         pathless_safe_search=(tc_kind in _SAFE_PATHLESS_ACP_KINDS),
         has_unsafe_pathless_input=_has_unsafe_pathless_input(raw_input),
@@ -1472,7 +1470,7 @@ class AcpAdapter(ProviderAdapter):
                     update.get("toolCallId") or update.get("callId") or update.get("id") or f"acp_tc_{tool_seq}"
                 )
                 raw_name = str(update.get("title") or update.get("kind") or "tool")
-                raw_detail = str(update.get("title") or "")[:160]
+                raw_detail = redact_sensitive_text(str(update.get("title") or ""))[0][:160]
                 rel_file = extract_relative_tool_file(_extract_candidate_paths(update), cwd_res)
                 tname, tdetail = clean_tool_display(raw_name, raw_detail, rel_file, cwd_res)
                 kind = classify_tool_kind(tname, raw_detail, str(update.get("kind") or ""))

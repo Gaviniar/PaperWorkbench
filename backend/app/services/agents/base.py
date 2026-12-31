@@ -9,7 +9,7 @@ import re
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 
 from app.models.schemas import ProviderInfo, ProviderQuota
-from app.services.permissions import NormalizedPermissionRequest
+from app.services.permissions import NormalizedPermissionRequest, redact_sensitive_text
 from app.services.process_utils import normalize_agent_path
 
 EventCallback = Callable[[str, Dict[str, Any]], Awaitable[None]]
@@ -98,8 +98,8 @@ def clean_tool_display(name: str, detail: str, rel_file: str, cwd: Path) -> tupl
 
         return _RAW_PATH_TOKEN_RE.sub(_repl, text).strip()
 
-    clean_name = _rewrite_paths(name or "tool")
-    clean_detail = _rewrite_paths(detail or "")
+    clean_name = _rewrite_paths(redact_sensitive_text(name or "tool")[0])
+    clean_detail = _rewrite_paths(redact_sensitive_text(detail or "")[0])
 
     if rel_file:
         rel_posix = rel_file.replace("\\", "/")
@@ -232,11 +232,8 @@ class ProviderRegistry:
         )
 
     async def close_session(self, session_id: str) -> None:
-        for adapter in list(self._adapters.values()):
-            try:
-                await adapter.close_session(session_id)
-            except Exception:
-                pass
+        # Detach all warm handles together, before awaiting any slow shutdown.
+        await asyncio.gather(*(adapter.close_session(session_id) for adapter in self._adapters.values()))
 
     async def close_all_sessions(self) -> None:
         for adapter in list(self._adapters.values()):

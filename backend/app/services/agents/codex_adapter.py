@@ -387,7 +387,7 @@ def _normalize_codex_permission_request(
         target_paths=target_paths,
         command=cmd_str,
         command_argv=cmd_argv,
-        raw_params_fingerprint=fingerprint_raw_params({"method": method, "params": params}),
+        raw_params_fingerprint=fingerprint_raw_params({k: v for k, v in params.items() if k not in ("turnId", "itemId", "callId", "approvalId")}),
         supported_decisions=("allow_once", "allow_session", "reject"),
         only_permanent_allow=False,
         display_detail=full_detail,
@@ -1051,10 +1051,12 @@ class CodexAppServerAdapter(ProviderAdapter):
                     call_id = str(item.get("id") or item.get("callId") or f"codex_item_{tool_seq}")
                     summary = item.get("command") or item.get("path") or item.get("file") or item.get("toolName") or itype
                     rel_file = extract_relative_tool_file(_collect_codex_paths(item), cwd_res)
-                    clean_name, clean_detail = clean_tool_display(itype, str(summary)[:160], rel_file, cwd_res)
+                    summary = parse_command_tokens(summary)[0] if isinstance(summary, list) else str(summary)
+                    clean_name, clean_detail = clean_tool_display(itype, summary, rel_file, cwd_res)
+                    clean_detail = clean_detail[:160]
                     kind = classify_tool_kind(clean_name, str(summary), "")
                     tool_meta[call_id] = (time.monotonic(), clean_name, kind, rel_file)
-                    last_tool_status = f"{clean_name}: {str(summary)[:120]}"
+                    last_tool_status = f"{clean_name}: {clean_detail[:120]}"
                     await emit(
                         "tool_call",
                         {

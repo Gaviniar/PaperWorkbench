@@ -54,11 +54,26 @@ import { dispatchTaskNotification } from './utils/notifications'
 import { matchesShortcut } from './utils/shortcuts'
 import {
   canDispatchQueuedMessage,
+  dispatchQueueHead,
+  acknowledgeQueueHead,
   findRetryUserMessageIndex,
   findTruncatedPendingTurnId,
   reconcileActiveTurnState,
   resetBranchBeforeResend,
 } from './utils/turnSync'
+
+interface SendOverride {
+  workspaceId?: string
+  sessionId?: string
+  provider?: string
+  model?: string
+  effort?: string
+  permissionMode?: PermissionMode
+  queueId?: string
+  branch?: { messages: ChatMessageItem[]; title: string }
+  discardId?: string
+  onReceipt?: (ok: boolean) => void
+}
 
 const EMPTY_MACROS: Record<string, string> = {}
 const EMPTY_FILES: string[] = []
@@ -236,6 +251,9 @@ export default function App() {
   const snapshotSeqRef = useRef(0)
   const activeWorkspaceIdRef = useRef('')
   const branchActionBusyRef = useRef(false)
+  const awaitingAdmission = useRef<{
+    id: string; sid: string; workspace: string; finish: (ok: boolean) => void
+  } | null>(null)
   const lastLocalSteerRef = useRef<{ turnId: string; ts: number } | null>(null)
   const handleSendAgentRef = useRef<
     (
@@ -244,14 +262,7 @@ export default function App() {
       modeOverride?: 'edit' | 'ask',
       contextOverride?: SelectionContext | null,
       attachmentsOverride?: ChatAttachment[],
-      executionOverride?: {
-        workspaceId?: string
-        sessionId?: string
-        provider?: string
-        model?: string
-        effort?: string
-        permissionMode?: PermissionMode
-      },
+      executionOverride?: SendOverride,
     ) => boolean
   >(() => false)
 
@@ -914,6 +925,16 @@ export default function App() {
 
     const sock = createEventsSocket(
       (type, payload) => {
+      if (type === 'turn_admitted' || (type === 'error' && payload.request_id)) {
+        const pending = awaitingAdmission.current
+        if (!pending || pending.id !== payload.request_id) return
+        awaitingAdmission.current = null
+        const ok = type === 'turn_admitted' && !!payload.turn_id &&
+          pending.workspace === projectRef.current?.workspace_id && pending.sid === sessionIdRef.current
+        pending.finish(ok)
+        if (!ok) showToast(payload.message || '未确认接收，已保留原消息，请检查后重试。')
+        return
+      }
       // Ignore project-scoped broadcast events belonging to another workspace
       if (payload?.workspace_id && projectRef.current && payload.workspace_id !== projectRef.current.workspace_id) return
       if (payload?.project_root && projectRef.current?.root_dir) {
@@ -1051,7 +1072,7 @@ export default function App() {
             ? payload.target_paths.map(String)
             : undefined,
           reason: payload.reason ? String(payload.reason) : undefined,
-          expires_at: typeof payload.expires_at === 'number' ? payload.expires_at : undefined,
+          expires_at: typeof payload.expires_at === 'string' ? payload.expires_at : undefined,
           sensitive_redacted: Boolean(payload.sensitive_redacted),
           options: Array.isArray(payload.options)
             ? (payload.options as PermissionDecision[])
@@ -1282,7 +1303,7 @@ export default function App() {
         refreshQuota(selectedProviderRef.current, true).catch(() => {})
         // Auto-save current session snapshot into SQLite
         window.setTimeout(() => {
-          if (sessionIdRef.current && messagesRef.current.length > 0) {
+          if (!branchActionBusyRef.current && sessionIdRef.current && messagesRef.current.length > 0) {
             persistCurrentSession(messagesRef.current, sessionIdRef.current)
           }
         }, 120)
@@ -1321,46 +1342,18 @@ export default function App() {
             },
           }).catch(() => {})
 
-          // Auto-dequeue head follow-up message when the turn completed normally (P2-7 frozen config + guard)
-          if (!partialAborted && queuedMessagesRef.current.length > 0) {
-            const [next, ...rest] = queuedMessagesRef.current
-            const curWs = projectRef.current?.workspace_id || ''
-            const curSid = sessionIdRef.current || ''
-            if (!canDispatchQueuedMessage(next, curWs, curSid)) {
-              queuedMessagesRef.current = []
-              setQueuedMessages([])
-              showToast('工程或会话已切换，已清空旧上下文待发队列')
-            } else {
-              queuedMessagesRef.current = rest
-              setQueuedMessages(rest)
-              clearPendingDequeueTimer()
-              dequeueTimerRef.current = window.setTimeout(() => {
-                dequeueTimerRef.current = null
-                const liveWs = projectRef.current?.workspace_id || ''
-                const liveSid = sessionIdRef.current || ''
-                if (runningTurn.current || !canDispatchQueuedMessage(next, liveWs, liveSid)) {
-                  return
-                }
-                const sent = handleSendAgentRef.current(
-                  next.prompt,
-                  next.markIds,
-                  next.mode,
-                  next.contextChip,
-                  next.attachments || [],
-                  {
-                    workspaceId: next.workspaceId,
-                    sessionId: next.sessionId,
-                    provider: next.provider,
-                    model: next.model,
-                    effort: next.effort,
-                    permissionMode: next.permissionMode,
-                  },
-                )
-                if (!sent) {
-                  setQueuedMessages((prev) => [next, ...prev])
-                }
-              }, 120)
-            }
+          if (!partialAborted && queuedMessagesRef.current.length > 0 && dequeueTimerRef.current === null) {
+            dequeueTimerRef.current = window.setTimeout(() => {
+              dequeueTimerRef.current = null
+              dispatchQueueHead(
+                queuedMessagesRef.current, projectRef.current?.workspace_id || '', sessionIdRef.current || '',
+                !!runningTurn.current || !!awaitingAdmission.current || branchActionBusyRef.current,
+                (next) => handleSendAgentRef.current(
+                  next.prompt, next.markIds, next.mode, next.contextChip, next.attachments || [],
+                  { ...next, queueId: next.id },
+                ),
+              )
+            }, 120)
           }
         }
       }
@@ -1368,6 +1361,8 @@ export default function App() {
       {
         onStatusChange: (connected) => setWsConnected(connected),
         onOpen: () => {
+          const pending = awaitingAdmission.current
+          if (pending) wsRef.current?.send('turn_receipt', { request_id: pending.id, session_id: pending.sid })
           syncActiveTurnState().catch(() => {})
         },
       },
@@ -1393,6 +1388,7 @@ export default function App() {
   ])
 
   const handleOpenProject = useCallback(async (dir: string) => {
+    if (awaitingAdmission.current) return showToast("请等待本次发送确认后再切换工程。")
     if (!confirmDrafts()) return
 
     try {
@@ -1749,14 +1745,7 @@ export default function App() {
       modeOverride?: 'edit' | 'ask',
       contextOverride?: SelectionContext | null,
       attachmentsOverride: ChatAttachment[] = [],
-      executionOverride?: {
-        workspaceId?: string
-        sessionId?: string
-        provider?: string
-        model?: string
-        effort?: string
-        permissionMode?: PermissionMode
-      },
+      executionOverride?: SendOverride,
     ): boolean => {
       if (
         executionOverride?.workspaceId &&
@@ -1764,6 +1753,10 @@ export default function App() {
         executionOverride.workspaceId !== projectRef.current.workspace_id
       ) {
         showToast('工程已切换，已阻止向错误工程发送旧队列消息。')
+        return false
+      }
+      if (awaitingAdmission.current) {
+        showToast('上一条消息正在等待后端确认。')
         return false
       }
       const effectiveMode = modeOverride || agentMode
@@ -1789,7 +1782,11 @@ export default function App() {
       const sid = curSid || `sess_${Date.now()}`
       const carryOverrides =
         pendingDiffRef.current?.status === 'pending_review' ? diffOverridesRef.current : {}
+      const requestId = executionOverride?.queueId || (executionOverride?.branch ? `branch_${Date.now()}_${Math.random().toString(36).slice(2)}` : '')
       const sent = wsRef.current?.send('agent_turn', {
+        request_id: requestId,
+        branch: executionOverride?.branch,
+        discard_id: executionOverride?.discardId,
         provider: effectiveProvider,
         model: effectiveModel,
         effort: effectiveEffort,
@@ -1808,6 +1805,7 @@ export default function App() {
         setAgentRunning(false)
         return false
       }
+      clearPendingDequeueTimer()
       if (!curSid) setSessionId(sid)
       const userMsg: ChatMessageItem = {
         id: `usr_${Date.now()}`,
@@ -1819,10 +1817,41 @@ export default function App() {
         contextChip: effectiveContext,
         attachments: attachmentsOverride.length > 0 ? attachmentsOverride : undefined,
       }
-      setMessages((prev) => [...prev, userMsg])
+      if (requestId) {
+        const { branch, discardId, queueId, onReceipt } = executionOverride!
+        awaitingAdmission.current = {
+          id: requestId, sid, workspace: projectRef.current?.workspace_id || '',
+          finish: (ok) => {
+            if (ok) {
+              if (queueId) {
+                queuedMessagesRef.current = acknowledgeQueueHead(queuedMessagesRef.current, queueId)
+                setQueuedMessages((prev) => acknowledgeQueueHead(prev, queueId))
+              }
+              if (branch) {
+                if (discardId && pendingDiffRef.current?.turn_id === discardId) {
+                  pendingDiffRef.current = null
+                  diffOverridesRef.current = {}
+                  setPendingDiff(null)
+                  setDiffOverrides({})
+                  setDiffOverridesVerified(true)
+                  setMiddleMode('translation')
+                }
+                queuedMessagesRef.current = []
+                setQueuedMessages([])
+                void refreshMarks()
+                void refreshSessionsAndUndo()
+              }
+              setMessages((prev) => [...(branch?.messages ?? prev), userMsg])
+            }
+            onReceipt?.(ok)
+          },
+        }
+      } else {
+        setMessages((prev) => [...prev, userMsg])
+      }
       return true
     },
-    [agentMode, contextChip, effort, marks, showToast],
+    [agentMode, contextChip, effort, marks, showToast, refreshMarks, refreshSessionsAndUndo, clearPendingDequeueTimer],
   )
   handleSendAgentRef.current = handleSendAgent
 
@@ -1854,10 +1883,12 @@ export default function App() {
   )
 
   const handleEditQueuedMessage = useCallback((id: string, prompt: string) => {
+    if (awaitingAdmission.current?.id === id) return
     setQueuedMessages((prev) => prev.map((m) => (m.id === id ? { ...m, prompt } : m)))
   }, [])
 
   const handleRemoveQueuedMessage = useCallback((id: string) => {
+    if (awaitingAdmission.current?.id === id) return
     setQueuedMessages((prev) => prev.filter((m) => m.id !== id))
   }, [])
 
@@ -1912,6 +1943,7 @@ export default function App() {
 
   const handleSteerQueuedMessage = useCallback(
     async (id: string) => {
+      if (awaitingAdmission.current?.id === id) return
       const target = queuedMessagesRef.current.find((m) => m.id === id)
       if (!target) return
       const curWs = projectRef.current?.workspace_id || ''
@@ -1955,152 +1987,54 @@ export default function App() {
     [showToast],
   )
 
-  const rollbackTruncatedPendingDiffIfNeeded = useCallback(
-    async (droppedMessages: ChatMessageItem[]): Promise<boolean> => {
-      const rejectTurnId = findTruncatedPendingTurnId(droppedMessages, pendingDiffRef.current)
-      if (!rejectTurnId) return true
-      try {
-        await api.rejectTurn(rejectTurnId)
-      } catch (err) {
-        showToast(`回退被截断分支的待审 Diff 失败：${err}`)
-        await syncActiveTurnState()
-        return false
-      }
-      pendingDiffRef.current = null
-      diffOverridesRef.current = {}
-      setPendingDiff(null)
-      setDiffOverrides({})
-      setDiffOverridesVerified(true)
-      setMiddleMode('translation')
-      await Promise.all([refreshMarks(), refreshSessionsAndUndo()])
-      return true
-    },
-    [refreshMarks, refreshSessionsAndUndo, showToast, syncActiveTurnState],
-  )
-
-  const handleEditAndResend = useCallback(
-    async (messageId: string, newPrompt: string) => {
-      if (branchActionBusyRef.current) return
+  const resendBranch = useCallback(
+    async (messageId: string, editedPrompt?: string) => {
+      if (branchActionBusyRef.current || awaitingAdmission.current) return
       if (runningTurn.current) {
-        showToast('当前仍有运行中的轮次，请等待完成或先停止后再编辑重发')
+        showToast('请等待当前轮次完成或先停止后再重发。')
         return
       }
+      const list = messagesRef.current
+      const index = list.findIndex((m) => m.id === messageId)
+      if (index < 0) return
+      const idx = editedPrompt === undefined ? findRetryUserMessageIndex(list, index) : index
+      const target = list[idx]
+      const sid = sessionIdRef.current
+      if (!target || !sid) {
+        showToast('未找到对应的会话或用户指令。')
+        return
+      }
+      const prompt = editedPrompt ?? target.rawPrompt ?? target.text
+      const discardId = findTruncatedPendingTurnId(list.slice(idx), pendingDiffRef.current) || undefined
       branchActionBusyRef.current = true
+      clearPendingDequeueTimer()
       try {
-        clearPendingDequeueTimer()
-        const list = messagesRef.current
-        const idx = list.findIndex((m) => m.id === messageId)
-        if (idx < 0) return
-        const target = list[idx]
-        const truncated = list.slice(0, idx)
-        const dropped = list.slice(idx)
-        const startWsId = projectRef.current?.workspace_id || ''
-        const sid = sessionIdRef.current
-        const rolledBack = await rollbackTruncatedPendingDiffIfNeeded(dropped)
-        if (!rolledBack) return
-
-        // P2-10: fail-closed native session reset BEFORE mutating frontend messages or sending
-        const resetOutcome = await resetBranchBeforeResend({
-          sessionId: sid,
-          truncatedMessages: truncated,
-          fallbackTitle: newPrompt,
-          provider: selectedProviderRef.current,
-          model: selectedModelRef.current,
-          resetFn: api.resetSessionProvider,
+        // One socket request. The backend commits reset + discard only if
+        // it can also reserve the replacement turn.
+        const outcome = await resetBranchBeforeResend({
+          sessionId: sid, truncatedMessages: list.slice(0, idx), fallbackTitle: prompt,
+          provider: selectedProviderRef.current, model: selectedModelRef.current,
+          resetFn: (sessionId, branch) => new Promise((resolve) => {
+            const sent = handleSendAgentRef.current(
+              prompt, target.markIds || [], target.mode || agentMode, target.contextChip ?? null,
+              target.attachments || [], {
+                sessionId, workspaceId: projectRef.current?.workspace_id,
+                provider: branch.provider, model: branch.model, branch, discardId,
+                onReceipt: (ok) => resolve({ ok }),
+              },
+            )
+            if (!sent) resolve({ ok: false })
+          }),
         })
-        if (!resetOutcome.ok) {
-          showToast(resetOutcome.error || '重置原生会话失败，已保留当前对话历史。')
-          return
-        }
-        if (
-          runningTurn.current ||
-          (startWsId && projectRef.current?.workspace_id !== startWsId) ||
-          sessionIdRef.current !== sid
-        ) {
-          return
-        }
-
-        setMessages(truncated)
-        queuedMessagesRef.current = []
-        setQueuedMessages([])
-        handleSendAgentRef.current(
-          newPrompt,
-          target.markIds ? [...target.markIds] : [],
-          target.mode || agentMode,
-          target.contextChip ?? null,
-          target.attachments || [],
-        )
+        if (!outcome.ok) showToast(outcome.error || '重发失败，已保留原对话。')
       } finally {
         branchActionBusyRef.current = false
       }
     },
-    [agentMode, clearPendingDequeueTimer, rollbackTruncatedPendingDiffIfNeeded, showToast],
+    [agentMode, clearPendingDequeueTimer, showToast],
   )
-
-  const handleRetryMessage = useCallback(
-    async (assistantMessageId: string) => {
-      if (branchActionBusyRef.current) return
-      if (runningTurn.current) {
-        showToast('当前仍有运行中的轮次，请先停止后再重试')
-        return
-      }
-      branchActionBusyRef.current = true
-      try {
-        clearPendingDequeueTimer()
-        const list = messagesRef.current
-        const idx = list.findIndex((m) => m.id === assistantMessageId)
-        if (idx < 0) return
-        const userIdx = findRetryUserMessageIndex(list, idx)
-        if (userIdx < 0) {
-          showToast('未找到对应的上一条用户指令，无法重试')
-          return
-        }
-        const userMsg = list[userIdx]
-        const truncated = list.slice(0, userIdx)
-        const dropped = list.slice(userIdx)
-        const startWsId = projectRef.current?.workspace_id || ''
-        const sid = sessionIdRef.current
-        const rolledBack = await rollbackTruncatedPendingDiffIfNeeded(dropped)
-        if (!rolledBack) return
-
-        // P2-10: fail-closed native session reset BEFORE mutating frontend messages or sending
-        const resetOutcome = await resetBranchBeforeResend({
-          sessionId: sid,
-          truncatedMessages: truncated,
-          fallbackTitle: userMsg.text,
-          provider: selectedProviderRef.current,
-          model: selectedModelRef.current,
-          resetFn: api.resetSessionProvider,
-        })
-        if (!resetOutcome.ok) {
-          showToast(resetOutcome.error || '重置原生会话失败，已保留当前对话历史。')
-          return
-        }
-        if (
-          runningTurn.current ||
-          (startWsId && projectRef.current?.workspace_id !== startWsId) ||
-          sessionIdRef.current !== sid
-        ) {
-          return
-        }
-
-        setMessages(truncated)
-        queuedMessagesRef.current = []
-        setQueuedMessages([])
-        const retryPrompt = userMsg.rawPrompt !== undefined ? userMsg.rawPrompt : userMsg.text
-        handleSendAgentRef.current(
-          retryPrompt,
-          userMsg.markIds ? [...userMsg.markIds] : [],
-          userMsg.mode || agentMode,
-          userMsg.contextChip ?? null,
-          userMsg.attachments || [],
-        )
-      } finally {
-        branchActionBusyRef.current = false
-      }
-    },
-    [agentMode, clearPendingDequeueTimer, rollbackTruncatedPendingDiffIfNeeded, showToast],
-  )
+  const handleEditAndResend = resendBranch
+  const handleRetryMessage = useCallback((messageId: string) => resendBranch(messageId), [resendBranch])
 
   const handleInterruptAgent = useCallback(async () => {
     clearPendingDequeueTimer()
@@ -2131,6 +2065,7 @@ export default function App() {
   }, [clearPendingDequeueTimer, showToast, syncActiveTurnState])
 
   const handleNewSession = useCallback(async () => {
+    if (awaitingAdmission.current) return showToast("请等待本次发送确认后再切换会话。")
     clearPendingDequeueTimer()
     if (sessionIdRef.current && messagesRef.current.length > 0) {
       await persistCurrentSession(messagesRef.current, sessionIdRef.current)
@@ -2145,6 +2080,7 @@ export default function App() {
 
   const handleLoadSession = useCallback(
     async (sid: string) => {
+      if (awaitingAdmission.current) return showToast("请等待本次发送确认后再操作会话。")
       clearPendingDequeueTimer()
       try {
         if (sessionIdRef.current && sessionIdRef.current !== sid && messagesRef.current.length > 0) {
@@ -2167,6 +2103,7 @@ export default function App() {
 
   const handleDeleteSession = useCallback(
     async (sid: string) => {
+      if (awaitingAdmission.current) return showToast("请等待本次发送确认后再操作会话。")
       await api.deleteSession(sid)
       if (sessionIdRef.current === sid) {
         clearPendingDequeueTimer()

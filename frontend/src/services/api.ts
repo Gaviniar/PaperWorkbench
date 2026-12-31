@@ -485,8 +485,12 @@ export function createEventsSocket(
   return {
     send: (action: string, payload?: any) => {
       if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ action, payload, workspace_id: workspaceId }))
-        return true
+        try {
+          ws.send(JSON.stringify({ action, payload, workspace_id: workspaceId }))
+          return true
+        } catch {
+          return false
+        }
       }
       return false
     },

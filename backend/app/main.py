@@ -148,6 +148,8 @@ _WATCHED_EXTS = {".tex", ".bib"}
 _watcher_task: Optional[asyncio.Task[Any]] = None
 _watcher_stop_event: Optional[asyncio.Event] = None
 _active_project_tasks: Set[asyncio.Task[Any]] = set()
+# Receipt IDs contain no message content. Keep recent admissions across socket reconnects.
+_turn_receipts: Dict[tuple[str, str, str], str] = {}
 
 
 async def _cancel_active_project_tasks() -> None:
@@ -1651,11 +1653,12 @@ async def get_chat_session(session_id: str) -> Dict[str, Any]:
 
 @app.delete("/api/sessions/{session_id}")
 async def delete_chat_session(session_id: str) -> Dict[str, Any]:
-    project_manager.ensure_open()
-    assert project_manager.db is not None
+    session = project_manager.current_session()
     orchestrator.clear_session_permissions(session_id)
     await provider_registry.close_session(session_id)
-    deleted = project_manager.db.delete_session(session_id)
+    if not project_manager.is_session_current(session):
+        raise HTTPException(status_code=409, detail="工程已切换，已停止会话操作。")
+    deleted = session.db.delete_session(session_id)
     return {"ok": deleted}
 
 
@@ -1665,11 +1668,12 @@ async def reset_chat_session_provider(
     req: ChatSessionResetRequest | None = None,
 ) -> Dict[str, Any]:
     """Close warm provider session, clear provider_session_id, and optionally persist truncated branch messages."""
-    project_manager.ensure_open()
-    assert project_manager.db is not None
+    session = project_manager.current_session()
     orchestrator.clear_session_permissions(session_id)
     await provider_registry.close_session(session_id)
-    updated = project_manager.db.reset_session_provider(
+    if not project_manager.is_session_current(session):
+        raise HTTPException(status_code=409, detail="工程已切换，已停止会话操作。")
+    updated = session.db.reset_session_provider(
         session_id,
         messages=req.messages if req else None,
         title=req.title if req else None,
@@ -1743,18 +1747,47 @@ async def ws_events(ws: WebSocket) -> None:
             except json.JSONDecodeError:
                 continue
             action = msg.get("action")
+            data = msg.get("payload") or {}
+            request_id = str(data.get("request_id") or "") if isinstance(data, dict) else ""
             if msg.get("workspace_id") and msg["workspace_id"] != project_manager.current_session().workspace_id:
-                await ws_hub.send(ws, "error", {"message": "工程已切换，请重新打开工程。"})
+                await ws_hub.send(ws, "error", {"message": "工程已切换，请重新打开工程。", "request_id": request_id})
                 continue
 
-            if action == "agent_turn":
-                req = AgentTurnRequest(**msg.get("payload", {}))
+            if action in ("agent_turn", "turn_receipt"):
                 try:
-                    handle = orchestrator.start_turn_task(req, ws_hub.broadcast)
+                    session = project_manager.current_session()
+                    req = AgentTurnRequest(**data)
+                    key = (session.workspace_id, req.session_id or "", request_id)
+                    if request_id and (key in _turn_receipts or action == "turn_receipt"):
+                        await ws_hub.send(ws, "turn_admitted", {
+                            "request_id": request_id, "turn_id": _turn_receipts.get(key, ""),
+                            "workspace_id": session.workspace_id,
+                        })
+                        continue
+                    if action != "agent_turn":
+                        continue
+                    if data.get("branch") is not None:
+                        handle = await orchestrator.start_branch_task(
+                            req, ChatSessionResetRequest(**data["branch"]),
+                            str(data.get("discard_id") or ""), ws_hub.broadcast,
+                        )
+                    else:
+                        if request_id:
+                            provider_registry.get(req.provider)
+                            orchestrator._collect_turn_images_split(req, [], session.config.root_dir)
+                        handle = orchestrator.start_turn_task(req, ws_hub.broadcast)
                     _active_project_tasks.add(handle.task)
                     handle.task.add_done_callback(_active_project_tasks.discard)
-                except TurnStateError as exc:
-                    await ws_hub.send(ws, "error", {"message": str(exc)})
+                    if request_id:
+                        _turn_receipts[key] = handle.turn_id
+                        if len(_turn_receipts) > 512:
+                            _turn_receipts.pop(next(iter(_turn_receipts)))
+                        await ws_hub.send(ws, "turn_admitted", {
+                            "request_id": request_id, "turn_id": handle.turn_id, "workspace_id": session.workspace_id,
+                        })
+                except Exception as exc:
+                    message = str(exc) if isinstance(exc, TurnStateError) else "启动失败，请检查会话和模型设置。"
+                    await ws_hub.send(ws, "error", {"message": message, "request_id": request_id})
 
             elif action == "agent_steer":
                 req = TurnSteerRequest(**msg.get("payload", {}))

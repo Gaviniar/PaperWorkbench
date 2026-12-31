@@ -89,13 +89,28 @@ export function canDispatchQueuedMessage(
   currentWorkspaceId: string,
   currentSessionId: string,
 ): boolean {
-  if (item.workspaceId && currentWorkspaceId && item.workspaceId !== currentWorkspaceId) {
+  if (!item.workspaceId || item.workspaceId !== currentWorkspaceId) {
     return false
   }
-  if (item.sessionId && currentSessionId !== item.sessionId) {
+  if (!item.sessionId || currentSessionId !== item.sessionId) {
     return false
   }
   return true
+}
+
+// Read the live head when the timer fires. Edits and cancellations during
+// the delay must take effect; only a server admission removes this item.
+export function dispatchQueueHead(
+  queue: readonly QueuedAgentMessage[], workspace: string, session: string,
+  busy: boolean, send: (item: QueuedAgentMessage) => boolean,
+): boolean {
+  const item = queue[0]
+  if (!item || busy || !canDispatchQueuedMessage(item, workspace, session)) return false
+  return send(item)
+}
+
+export function acknowledgeQueueHead(queue: QueuedAgentMessage[], id: string) {
+  return queue[0]?.id === id ? queue.slice(1) : queue
 }
 
 /**

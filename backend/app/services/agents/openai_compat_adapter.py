@@ -158,6 +158,8 @@ def _encode_validated_remote_images(
         if allowed_dirs and not any(ad in p.parents for ad in allowed_dirs):
             continue
         try:
+            if p.stat().st_size > MAX_ATTACHMENT_BYTES:
+                continue
             raw_bytes = p.read_bytes()
         except OSError:
             continue
@@ -175,6 +177,22 @@ def _encode_validated_remote_images(
                 "image_url": {"url": f"data:{mime};base64,{b64}"},
             }
         )
+    return blocks
+
+
+def _encode_request_images(explicit: Sequence[Path], thumbs: Sequence[Path], *,
+                           cwd: Path, orig_root_dir: Optional[Path]) -> List[Dict[str, Any]]:
+    # An optional thumbnail must never mask a missing or invalid user attachment.
+    required = list(dict.fromkeys(explicit))
+    if len(required) > MAX_ATTACHMENTS_PER_TURN:
+        raise ValueError(f"单次最多附带 {MAX_ATTACHMENTS_PER_TURN} 张图片。")
+    blocks = _encode_validated_remote_images(required, cwd=cwd, orig_root_dir=orig_root_dir)
+    if len(blocks) != len(required):
+        raise ValueError("图片附件校验失败，请检查图片是否存在、格式是否正确且未超过 8 MiB。")
+    blocks.extend(_encode_validated_remote_images(
+        [p for p in thumbs if p not in required], cwd=cwd, orig_root_dir=orig_root_dir,
+        max_images=_MAX_TOTAL_REMOTE_IMAGES - len(blocks),
+    ))
     return blocks
 
 
@@ -408,17 +426,12 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         encoded_image_blocks: List[Dict[str, Any]] = []
         if explicit_imgs or thumb_imgs:
             if supports_vision:
-                encoded_image_blocks = _encode_validated_remote_images(
-                    [*explicit_imgs, *thumb_imgs],
-                    cwd=cwd,
-                    orig_root_dir=orig_root_dir,
-                )
-                if explicit_imgs and not encoded_image_blocks:
-                    return ProviderTurnResult(
-                        ok=False,
-                        error="附带的图片附件校验失败（文件不存在、超过 8 MiB、越界或非合法 PNG/JPEG/WebP 格式），已中止发送。",
-                        stop_reason="error",
+                try:
+                    encoded_image_blocks = _encode_request_images(
+                        explicit_imgs, thumb_imgs, cwd=cwd, orig_root_dir=orig_root_dir,
                     )
+                except ValueError as exc:
+                    return ProviderTurnResult(ok=False, error=str(exc), stop_reason="error")
             elif thumb_imgs:
                 await emit(
                     "tool_result",
@@ -441,10 +454,11 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 if len(content) <= 24000:
                     attached_files.append(f"=== FULL FILE {rel} ===\n{content}")
 
-        full_user_prompt = _sanitize_remote_text(prompt, cwd=cwd, orig_root_dir=orig_root_dir)
+        full_user_prompt = prompt
         if attached_files:
             full_user_prompt += "\n\n[Staging File Snapshots]\n" + "\n\n".join(attached_files)
 
+        full_user_prompt = _sanitize_remote_text(full_user_prompt, cwd=cwd, orig_root_dir=orig_root_dir)
         await emit("tool_call", {"name": "openai_compat_call", "detail": f"请求 {chosen_model} 生成精准改稿补丁..."})
 
         user_content: Any = (
@@ -459,6 +473,9 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         steer_queue: asyncio.Queue[Tuple[str, List[Dict[str, Any]]]] = asyncio.Queue()
         active_req_task: List[Optional[asyncio.Task[Any]]] = [None]
 
+        # Each continuation re-sends earlier messages, including their images.
+        image_count = len(encoded_image_blocks)
+
         async def _do_steer(
             steer_prompt: str,
             steer_imgs: Sequence[Path] = (),
@@ -466,6 +483,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             explicit_image_paths: Optional[Sequence[Path]] = None,
             mark_thumb_paths: Optional[Sequence[Path]] = None,
         ) -> bool:
+            nonlocal image_count
             if turn_id in self._cancelled:
                 return False
             s_explicit, s_thumbs = self._split_legacy_images(
@@ -477,13 +495,10 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 )
             s_blocks: List[Dict[str, Any]] = []
             if supports_vision and (s_explicit or s_thumbs):
-                s_blocks = _encode_validated_remote_images(
-                    [*s_explicit, *s_thumbs],
-                    cwd=cwd,
-                    orig_root_dir=orig_root_dir,
-                )
-                if s_explicit and not s_blocks:
-                    raise ValueError("实时引导附带的图片校验失败，已阻止发送。")
+                s_blocks = _encode_request_images(s_explicit, s_thumbs, cwd=cwd, orig_root_dir=orig_root_dir)
+                if image_count + len(s_blocks) > _MAX_TOTAL_REMOTE_IMAGES:
+                    raise ValueError(f"本轮累计最多 {_MAX_TOTAL_REMOTE_IMAGES} 张图片，本次引导未发送，请另起一轮。")
+                image_count += len(s_blocks)
             sanitized_steer = _sanitize_remote_text(steer_prompt, cwd=cwd, orig_root_dir=orig_root_dir)
             await steer_queue.put((sanitized_steer, s_blocks))
             cur = active_req_task[0]
@@ -507,7 +522,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             if steered_img_blocks:
                 return {
                     "role": "user",
-                    "content": [{"type": "text", "text": text_body}, *steered_img_blocks[:_MAX_TOTAL_REMOTE_IMAGES]],
+                    "content": [{"type": "text", "text": text_body}, *steered_img_blocks],
                 }
             return {"role": "user", "content": text_body}
 

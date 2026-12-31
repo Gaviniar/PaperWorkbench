@@ -217,9 +217,9 @@ def is_stale_staging_path(
     except OSError:
         return False
 
-    if resolved == cwd_res or cwd_res in resolved.parents:
+    if staging_root not in resolved.parents and resolved != staging_root:
         return False
-    return resolved != staging_root and staging_root in resolved.parents
+    return not (staging_root in cwd_res.parents and (resolved == cwd_res or cwd_res in resolved.parents))
 
 
 def is_path_touching_unisolated_orig_root(

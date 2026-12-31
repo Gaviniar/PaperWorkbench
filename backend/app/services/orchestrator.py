@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from app.db import DatabaseClosedError
 from app.models.schemas import (
     AgentTurnRequest,
+    ChatSessionResetRequest,
     CompileResult,
     FileDiffItem,
     McpProposeEditRequest,
@@ -34,7 +35,7 @@ from app.services.agents.base import (
 from app.services.attachments import MAX_ATTACHMENTS_PER_TURN, resolve_attachment_path
 from app.services.marks import collect_mark_image_paths, compose_batch_marks_checklist, reanchor_open_marks
 from app.services.paper_checker import run_static_paper_checks
-from app.services.permissions import NormalizedPermissionRequest, PermissionManager
+from app.services.permissions import NormalizedPermissionRequest, PermissionManager, redact_sensitive_text
 from app.services.project import ProjectManager, WorkspaceSession, atomic_write_text, sha256_file
 from app.services import file_transaction as tx
 from app.services.staging import (
@@ -419,6 +420,50 @@ class AgentOrchestrator:
             session, turn_id, req.provider, lambda: self.execute_turn(req, emit, turn_id_override=turn_id),
         )
 
+    async def start_branch_task(
+        self, req: AgentTurnRequest, branch: ChatSessionResetRequest, discard_id: str, emit: EventCallback,
+    ) -> RunningTurnHandle:
+        """Admit a resend, reset its history and retire the superseded Diff together."""
+        session = self.project.current_session()
+        cfg, db, sid = session.config, session.db, req.session_id
+        if not sid or branch.messages is None or req.new_session:
+            raise TurnStateError("缺少重发所需的会话或历史。")
+        self.registry.get(req.provider)
+
+        def check_current() -> None:
+            if not self.project.is_session_current(session) or self.get_running_turn_for_project(cfg.root_dir):
+                raise TurnStateError("工程已切换或已有运行中的任务，已中止重发。")
+
+        async with session.write_lock:
+            check_current()
+            await self.registry.close_session(sid)
+            check_current()
+            self._collect_turn_images_split(req, [], cfg.root_dir)
+            handle = None
+            try:
+                # No await until the transaction commits. The registered task cannot
+                # run against half-written history, even if database commit fails.
+                with db.connect():
+                    if discard_id:
+                        row = db.get_turn(discard_id)
+                        if not row or row["session_id"] != sid:
+                            raise TurnStateError("待审修改不属于当前会话。")
+                        self._reject_locked(session, discard_id)
+                        req.carry_overrides = {}
+                    if not db.reset_session_provider(
+                        sid, messages=branch.messages, title=branch.title, provider=req.provider, model=req.model,
+                    ):
+                        raise TurnStateError("会话重置失败。")
+                    handle = self.start_turn_task(req, emit)
+            except Exception:
+                if handle:
+                    handle.task.cancel()
+                raise
+            self.clear_session_permissions(sid)
+            if discard_id:
+                safe_discard_staging(cfg.staging_root, discard_id, cfg.staging_root / discard_id)
+            return handle
+
     async def cancel_active_turn(
         self,
         *,
@@ -754,41 +799,25 @@ class AgentOrchestrator:
 
         # 1. User-pasted/uploaded multimodal attachments (strictly inside .paper-workbench/attachments/, max 4)
         workbench_dir = root_dir / ".paper-workbench"
-        for att_id in (req.attachments or [])[:MAX_ATTACHMENTS_PER_TURN]:
+        if len(req.attachments) > MAX_ATTACHMENTS_PER_TURN:
+            raise TurnStateError(f"每次最多附带 {MAX_ATTACHMENTS_PER_TURN} 张图片，请减少附件后重试。")
+        for index, att_id in enumerate(req.attachments, 1):
             resolved = resolve_attachment_path(workbench_dir, att_id)
             if resolved is None:
-                continue
+                raise TurnStateError(f"第 {index} 张图片已失效或不符合格式和大小限制，请重新上传。")
             att_path, _ = resolved
             key = str(att_path).lower()
             if key not in seen:
                 seen.add(key)
                 explicit_images.append((0, att_path))
 
-        # 2. Cropped PNG screenshots from batch marks and overlapping active marks
+        # Only the marks explicitly included in this request authorize screenshots.
         for mno, p in collect_mark_image_paths(batch_marks, root_dir):
             key = str(p).lower()
             if key not in seen:
                 seen.add(key)
                 thumb_images.append((mno, p))
 
-        target_db = db if db is not None else self.project.db
-        if req.context and target_db is not None:
-            ctx = req.context
-            for m in target_db.list_marks(status="active"):
-                if not m.get("thumbnail_path"):
-                    continue
-                same_block = bool(ctx.block_id and m.get("block_id") == ctx.block_id)
-                overlaps = (
-                    m.get("file") == ctx.file
-                    and int(m["start_line"]) <= ctx.end_line
-                    and int(m["end_line"]) >= ctx.start_line
-                )
-                if same_block or overlaps:
-                    for mno, p in collect_mark_image_paths([m], root_dir):
-                        key = str(p).lower()
-                        if key not in seen:
-                            seen.add(key)
-                            thumb_images.append((mno, p))
         return explicit_images, thumb_images
 
     def _collect_turn_images(
@@ -874,7 +903,12 @@ class AgentOrchestrator:
             mark_ids=req.mark_ids,
             attachments=req.attachments,
         )
-        explicit_imgs, thumb_imgs = self._collect_turn_images_split(dummy_req, batch_marks, cfg.root_dir, db=db)
+        try:
+            explicit_imgs, thumb_imgs = self._collect_turn_images_split(dummy_req, batch_marks, cfg.root_dir, db=db)
+        except TurnStateError as exc:
+            for mid in newly_bound_ids:
+                db.update_mark(mid, status="open", turn_id="")
+            return {"ok": False, "steered": False, "turn_id": handle.turn_id, "error": str(exc)}
         explicit_paths = [p for _, p in explicit_imgs]
         thumb_paths = [p for _, p in thumb_imgs]
         image_paths = [*explicit_paths, *thumb_paths]
@@ -1057,6 +1091,10 @@ class AgentOrchestrator:
             if _is_stale():
                 return
             enriched = dict(payload)
+            if ev_type in ("tool_call", "tool_result"):
+                for key, value in enriched.items():
+                    if isinstance(value, str) and key not in ("call_id", "turn_id"):
+                        enriched[key] = redact_sensitive_text(value)[0]
             enriched.setdefault("project_root", str(start_cfg.root_dir))
             enriched.setdefault("workspace_id", session.workspace_id)
             await emit(ev_type, enriched)
@@ -1074,9 +1112,14 @@ class AgentOrchestrator:
             if batch_marks
             else ""
         )
-        explicit_images, mark_thumb_images = self._collect_turn_images_split(
-            req, batch_marks, start_cfg.root_dir, db=start_db
-        )
+        try:
+            explicit_images, mark_thumb_images = self._collect_turn_images_split(
+                req, batch_marks, start_cfg.root_dir, db=start_db
+            )
+        except TurnStateError as exc:
+            await _safe_emit("error", {"turn_id": turn_id, "message": str(exc)})
+            await _safe_emit("turn_done", {"turn_id": turn_id, "status": "failed", "has_diff": False})
+            return {"turn_id": turn_id, "status": "failed", "has_diff": False, "error": str(exc)}
         attached_images = [*explicit_images, *mark_thumb_images]
         explicit_image_paths = [p for _, p in explicit_images]
         mark_thumb_paths = [p for _, p in mark_thumb_images]
@@ -2719,52 +2762,56 @@ class AgentOrchestrator:
         """Reject remaining diffs under per-project write lock & CAS; preserve partially_accepted undoability."""
         session = self.project.current_session()
         cfg = session.config
-        db = session.db
-
         async with session.write_lock:
-            if self.get_running_turn_for_project(cfg.root_dir) is not None:
-                raise TurnStateError("当前有新一轮改稿正在基于待审稿运行，请等待完成或停止后再放弃待审稿。")
-            row, staging_dir, baseline_hashes = self._require_pending_staging(session, turn_id)
-            if not db.cas_turn_status(turn_id, ("pending_review",), "rejecting"):
-                raise TurnStateError(f"Turn {turn_id} 正在执行其他状态变更，已拒绝并发放弃。")
-            try:
-                existing_backups: Dict[str, Optional[str]] = json.loads(row.get("backup_files_json") or "{}")
-                diff_summary: Dict[str, Any] = json.loads(row.get("diff_summary_json") or "{}")
-                accepted_diffs_map: Dict[str, Dict[str, Any]] = dict(diff_summary.get("accepted_diffs") or {})
-                has_accepted = bool(existing_backups) or bool(accepted_diffs_map)
+            result = self._reject_locked(session, turn_id)
+            safe_discard_staging(cfg.staging_root, turn_id, cfg.staging_root / turn_id)
+            return result
 
-                rem_diffs = compute_staging_diffs(cfg.root_dir, staging_dir, baseline_hashes)
-                rem_dicts = [d.model_dump() for d in rem_diffs]
+    def _reject_locked(self, session: WorkspaceSession, turn_id: str) -> Dict[str, Any]:
+        """Only mutate database state here. Delete staging after the outer commit."""
+        cfg, db = session.config, session.db
+        if self.get_running_turn_for_project(cfg.root_dir) is not None:
+            raise TurnStateError("当前有新一轮改稿正在基于待审稿运行，请等待完成或停止后再放弃待审稿。")
+        row, staging_dir, baseline_hashes = self._require_pending_staging(session, turn_id)
+        if not db.cas_turn_status(turn_id, ("pending_review",), "rejecting"):
+            raise TurnStateError(f"Turn {turn_id} 正在执行其他状态变更，已拒绝并发放弃。")
+        try:
+            existing_backups: Dict[str, Optional[str]] = json.loads(row.get("backup_files_json") or "{}")
+            diff_summary: Dict[str, Any] = json.loads(row.get("diff_summary_json") or "{}")
+            accepted_diffs_map: Dict[str, Dict[str, Any]] = dict(diff_summary.get("accepted_diffs") or {})
+            has_accepted = bool(existing_backups) or bool(accepted_diffs_map)
 
-                file_outcomes: Dict[str, str] = {f: "accepted" for f in accepted_diffs_map.keys()}
-                for d in rem_diffs:
-                    file_outcomes[d.file] = "rejected"
-                diff_summary["accepted_files"] = sorted(accepted_diffs_map.keys())
-                diff_summary["rejected_files"] = [d.file for d in rem_diffs]
-                diff_summary["file_outcomes"] = file_outcomes
+            rem_diffs = compute_staging_diffs(cfg.root_dir, staging_dir, baseline_hashes)
+            rem_dicts = [d.model_dump() for d in rem_diffs]
 
-                combined_diffs: List[Dict[str, Any]] = list(accepted_diffs_map.values())
-                seen_files = set(accepted_diffs_map.keys())
-                for rd in rem_dicts:
-                    if rd.get("file") not in seen_files:
-                        combined_diffs.append(rd)
-                if not combined_diffs:
-                    combined_diffs = json.loads(row.get("diffs_json") or "[]")
+            file_outcomes: Dict[str, str] = {f: "accepted" for f in accepted_diffs_map.keys()}
+            for d in rem_diffs:
+                file_outcomes[d.file] = "rejected"
+            diff_summary["accepted_files"] = sorted(accepted_diffs_map.keys())
+            diff_summary["rejected_files"] = [d.file for d in rem_diffs]
+            diff_summary["file_outcomes"] = file_outcomes
 
-                final_status = "partially_accepted" if has_accepted else "rejected"
-                db.update_turn(
-                    turn_id,
-                    status=final_status,
-                    diff_summary=diff_summary,
-                    diffs=combined_diffs,
-                )
-                db.transition_turn_marks(turn_id, "open")
-                safe_discard_staging(cfg.staging_root, turn_id, staging_dir)
-                return {
-                    "ok": True,
-                    "turn_id": turn_id,
-                    "status": final_status,
-                    "has_accepted_files": has_accepted,
-                }
-            finally:
-                db.cas_turn_status(turn_id, ("rejecting",), "pending_review")
+            combined_diffs: List[Dict[str, Any]] = list(accepted_diffs_map.values())
+            seen_files = set(accepted_diffs_map.keys())
+            for rd in rem_dicts:
+                if rd.get("file") not in seen_files:
+                    combined_diffs.append(rd)
+            if not combined_diffs:
+                combined_diffs = json.loads(row.get("diffs_json") or "[]")
+
+            final_status = "partially_accepted" if has_accepted else "rejected"
+            db.update_turn(
+                turn_id,
+                status=final_status,
+                diff_summary=diff_summary,
+                diffs=combined_diffs,
+            )
+            db.transition_turn_marks(turn_id, "open")
+            return {
+                "ok": True,
+                "turn_id": turn_id,
+                "status": final_status,
+                "has_accepted_files": has_accepted,
+            }
+        finally:
+            db.cas_turn_status(turn_id, ("rejecting",), "pending_review")

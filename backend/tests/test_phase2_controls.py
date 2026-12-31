@@ -414,7 +414,7 @@ async def test_attachment_magic_bytes_upload_and_multimodal_passthrough(tmp_path
         trav = client.get("/api/attachments/..%2Fmain.tex", headers=headers)
         assert trav.status_code == 404
 
-    # Orchestrator passes uploaded attachment paths to adapter (and ignores traversal IDs)
+    # Orchestrator passes uploaded attachment paths to adapter and rejects the entire request on invalid IDs
     pm = _make_isolated_pm(tmp_path, proj)
     captured_images: List[Path] = []
 
@@ -428,7 +428,7 @@ async def test_attachment_magic_bytes_upload_and_multimodal_passthrough(tmp_path
     emit = _EventCollector()
 
     saved_att = save_attachment(proj / ".paper-workbench", png_url, "crop.png")
-    await orch.execute_turn(
+    invalid = await orch.execute_turn(
         AgentTurnRequest(
             provider="scripted-p2",
             mode="ask",
@@ -437,6 +437,9 @@ async def test_attachment_magic_bytes_upload_and_multimodal_passthrough(tmp_path
         ),
         emit,
     )
+    assert invalid["status"] == "failed" and not captured_images
+    await orch.execute_turn(AgentTurnRequest(provider="scripted-p2", mode="ask", prompt="Check axes",
+                                             attachments=[saved_att["id"]]), emit)
     assert len(captured_images) == 1
     assert captured_images[0].name == saved_att["id"]
     assert (proj / ".paper-workbench" / "attachments").resolve() in captured_images[0].parents

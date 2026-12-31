@@ -17,7 +17,7 @@ export interface PendingPermissionRequest {
   args?: string[]
   target_paths?: string[]
   reason?: string
-  expires_at?: number
+  expires_at?: string
   sensitive_redacted?: boolean
   options?: PermissionDecision[]
 }

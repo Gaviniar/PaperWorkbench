@@ -179,6 +179,7 @@ class WorkbenchDB:
     def _init_schema(self) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            conn.execute("BEGIN IMMEDIATE")
             # Non-destructive migrations for existing project databases
             if "candidate" not in {r[1] for r in conn.execute("PRAGMA table_info(glossary)")}:
                 conn.execute("ALTER TABLE glossary ADD COLUMN candidate INTEGER NOT NULL DEFAULT 0")
@@ -211,13 +212,11 @@ class WorkbenchDB:
                 conn.execute(
                     "ALTER TABLE chat_sessions ADD COLUMN native_provider TEXT NOT NULL DEFAULT ''"
                 )
-                conn.execute(
-                    """
-                    UPDATE chat_sessions
-                    SET native_provider = provider
-                    WHERE provider_session_id != '' AND native_provider = ''
-                    """
-                )
+            # Even previously migrated IDs were inferred from a mutable UI field.
+            if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+                conn.execute("PRAGMA user_version = 1")
+                conn.execute("UPDATE chat_sessions SET native_provider = '', provider_session_id = '' "
+                             "WHERE provider_session_id != '' OR native_provider != ''")
 
     # --- Glossary CRUD ---
 

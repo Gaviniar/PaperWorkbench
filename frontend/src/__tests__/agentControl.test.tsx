@@ -6,6 +6,8 @@ import { SettingsModal } from '../components/SettingsModal'
 import { api } from '../services/api'
 import {
   canDispatchQueuedMessage,
+  dispatchQueueHead,
+  acknowledgeQueueHead,
   findRetryUserMessageIndex,
   findTruncatedPendingTurnId,
   resetBranchBeforeResend,
@@ -762,6 +764,24 @@ describe('AgentPane Live Steer & Queued Messages', () => {
     // Session switched or reset -> blocked!
     expect(canDispatchQueuedMessage(frozenItem, 'ws_paperA', 'sess_2')).toBe(false)
     expect(canDispatchQueuedMessage(frozenItem, 'ws_paperA', '')).toBe(false)
+
+    const queue = [frozenItem, { ...frozenItem, id: 'second' }]
+    const send = vi.fn(() => false)
+    const dispatch = (busy = false, ws = 'ws_paperA', sid = 'sess_1') =>
+      dispatchQueueHead(queue, ws, sid, busy, send)
+    expect(dispatch(true)).toBe(false)
+    expect(dispatch(false, 'ws_other')).toBe(false)
+    expect(dispatch(false, 'ws_paperA', 'other')).toBe(false)
+    expect(send).not.toHaveBeenCalled()
+    expect(dispatch()).toBe(false)
+    expect(queue[0]).toBe(frozenItem)
+    send.mockReturnValue(true)
+    expect(dispatch()).toBe(true)
+    expect(send).toHaveBeenLastCalledWith(frozenItem)
+    expect(queue).toHaveLength(2)
+    const rest = acknowledgeQueueHead(queue, frozenItem.id)
+    expect(rest.map((item) => item.id)).toEqual(['second'])
+    expect(acknowledgeQueueHead(rest, frozenItem.id)).toBe(rest)
 
     // P2-10: resetBranchBeforeResend fails closed on rejection or ok=false so caller preserves history & never sends
     const failingReset = vi.fn(async () => {

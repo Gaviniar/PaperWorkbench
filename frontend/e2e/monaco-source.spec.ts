@@ -109,6 +109,8 @@ test.describe.serial('Real Chromium + Real Local Monaco Editor E2E Regressions',
           PW_PORT: String(port),
           USERPROFILE: tmpHome,
           HOME: tmpHome,
+          PAPER_WORKBENCH_HOME: path.join(tmpHome, '.paper-workbench'),
+          PW_TEST_PROFILE: '1',
           PYTHONUNBUFFERED: '1',
         },
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -330,6 +332,14 @@ test.describe.serial('Real Chromium + Real Local Monaco Editor E2E Regressions',
     const top = await pdf.evaluate(el => el.scrollTop)
     await page.mouse.wheel(0, 170)
     await expect.poll(() => pdf.evaluate(el => el.scrollTop)).toBeGreaterThan(top)
+    const target = await pdf.evaluate(el => {
+      el.scrollTop = el.scrollHeight * 0.62
+      return el.scrollTop
+    })
+    await page.reload()
+    await expect(first).toBeAttached()
+    await expect.poll(async () => (await first.boundingBox())!.width).toBe(after.width)
+    await expect.poll(() => pdf.evaluate(el => el.scrollTop)).toBeCloseTo(target, -1)
   })
 
   test('empty verified proposal can be dismissed after reload and a new proposal can start', async ({ page, request }) => {
@@ -464,6 +474,35 @@ test.describe.serial('Real Chromium + Real Local Monaco Editor E2E Regressions',
     await expect(first).toContainText('译文 para0')
     await page.waitForTimeout(650)
     expect(calls.filter(id => id === 'para0')).toHaveLength(1)
+    const anchor = page.locator('[data-block-id="para105"]')
+    await anchor.evaluate(el => el.scrollIntoView({ block: 'start' }))
+    await expect(anchor).toBeInViewport()
+    await page.reload()
+    await expect(anchor).toBeInViewport()
+  })
+
+  test('restore chat once even when recent projects fail, respect an explicit new session', async ({ page, request }) => {
+    const snap = await (await request.get(baseUrl + '/api/workspace/snapshot')).json()
+    const session = { session_id: 'saved', title: 'Prior', provider: 'codex', model: '', message_count: 1 }
+    await page.route('**/api/projects', route => route.fulfill({ status: 503 }))
+    await page.route('**/api/workspace/snapshot', route => route.fulfill({ json: { ...snap, sessions: [session] } }))
+    let loads = 0
+    await page.route('**/api/sessions/saved*', route => {
+      loads++
+      return route.fulfill({ json: { ...session, messages: [
+        { id: 'm', role: 'user', text: 'Previously saved message', status: 'done', createdAt: Date.now() },
+      ] } })
+    })
+    await page.goto(baseUrl)
+    const msg = page.getByText('Previously saved message', { exact: true })
+    await expect(msg).toBeVisible()
+    const fresh = page.getByTitle(/新任务短会话|New Short Session/)
+    await fresh.click()
+    await expect(msg).toHaveCount(0)
+    await page.reload()
+    await expect(page.locator('article.pw-paper-prose [data-block-id]').first()).toBeAttached()
+    await expect(msg).toHaveCount(0)
+    expect(loads).toBe(1)
   })
 
   test('Chinese paragraph clicks highlight the correct PDF lines even when responses arrive late', async ({ page, request }) => {

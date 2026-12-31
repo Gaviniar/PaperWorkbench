@@ -366,6 +366,7 @@ export const api = {
     }),
   listSessions: () => req<ChatSessionMeta[]>('/api/sessions'),
   saveSession: (payload: {
+    workspace_id: string
     session_id: string
     title: string
     provider: string
@@ -376,10 +377,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  getSession: (sessionId: string) =>
-    req<ChatSessionDetail>(`/api/sessions/${encodeURIComponent(sessionId)}`),
-  deleteSession: (sessionId: string) =>
-    req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }),
+  getSession: (sessionId: string, workspace: string) =>
+    req<ChatSessionDetail>(`/api/sessions/${encodeURIComponent(sessionId)}?workspace_id=${encodeURIComponent(workspace)}`),
+  deleteSession: (sessionId: string, workspace: string) =>
+    req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}?workspace_id=${encodeURIComponent(workspace)}`, { method: 'DELETE' }),
   resetSessionProvider: (
     sessionId: string,
     payload?: {

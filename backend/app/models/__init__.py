@@ -256,6 +256,7 @@ class TurnVerifyCompileRequest(BaseModel):
 
 
 class ChatSessionSaveRequest(BaseModel):
+    workspace_id: str = ""
     session_id: str
     title: str = ""
     provider: str = ""

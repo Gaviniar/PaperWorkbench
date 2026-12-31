@@ -275,6 +275,24 @@ async def _restart_file_watcher(root_dir: Path, session: Optional[WorkspaceSessi
     _watcher_task = asyncio.create_task(_run_file_watcher(bound_session, _watcher_stop_event))
 
 
+def _open_initial_workspace() -> str:
+    """Return the fallback workspace ID only when a requested restore failed."""
+    last = projects_registry.last_active if settings_store.settings.general.restore_last_project else ""
+    if last:
+        try:
+            project_manager.open_project(Path(last), restoring=True)
+            return ""
+        except Exception:
+            # The drive may be temporarily unavailable. Retry on the next launch.
+            pass
+    demo = get_writable_demo_dir()
+    if demo.is_dir():
+        project_manager.open_project(demo, remember=False)
+        if last:
+            return project_manager.current_session().workspace_id
+    return ""
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     try:
@@ -286,19 +304,7 @@ async def lifespan(_app: FastAPI):
         write_runtime_info(f"http://{host}:{port}", pid=os.getpid(), packaged=packaged, backend_exe=backend_exe)
     except Exception:
         pass
-    opened = False
-    if settings_store.settings.general.restore_last_project and projects_registry.last_active:
-        last_dir = Path(projects_registry.last_active)
-        if last_dir.exists() and last_dir.is_dir():
-            try:
-                project_manager.open_project(last_dir)
-                opened = True
-            except Exception:
-                opened = False
-    if not opened:
-        demo_dir = get_writable_demo_dir()
-        if demo_dir.exists():
-            project_manager.open_project(demo_dir)
+    _app.state.restore_failed_workspace = _open_initial_workspace()
     if project_manager.config is not None:
         await _restart_file_watcher(project_manager.config.root_dir)
     try:
@@ -533,6 +539,7 @@ async def get_workspace_snapshot() -> Dict[str, Any]:
         raise HTTPException(status_code=409, detail="工程已切换，请重新加载当前工程快照。") from exc
     return {
         "workspace_id": session.workspace_id,
+        "restore_failed": getattr(app.state, "restore_failed_workspace", "") == session.workspace_id,
         "project": info.model_dump(),
         "blocks": [b.model_dump() for b in block_views],
         "marks": marks,
@@ -631,7 +638,7 @@ async def add_project(payload: Dict[str, Any]) -> Dict[str, Any]:
     alias = str(payload.get("alias") or "").strip()
     if not dir_path or not Path(dir_path).is_dir():
         raise HTTPException(status_code=400, detail=f"目录不存在: {dir_path}")
-    entry = projects_registry.touch(Path(dir_path), alias=alias)
+    entry = projects_registry.touch(Path(dir_path), alias=alias, opened=False)
     return {"ok": True, "project": entry.model_dump(), "projects": projects_registry.list_enriched()}
 
 
@@ -1627,11 +1634,16 @@ async def list_chat_sessions() -> List[Dict[str, Any]]:
     return project_manager.db.list_sessions()
 
 
+def _chat_workspace(workspace_id: str):
+    session = project_manager.current_session()
+    if workspace_id and workspace_id != session.workspace_id:
+        raise HTTPException(status_code=409, detail="工程已切换，已停止会话操作。")
+    return session
+
+
 @app.post("/api/sessions")
 async def save_chat_session(req: ChatSessionSaveRequest) -> Dict[str, Any]:
-    project_manager.ensure_open()
-    assert project_manager.db is not None
-    saved = project_manager.db.upsert_session(
+    saved = _chat_workspace(req.workspace_id).db.upsert_session(
         session_id=req.session_id,
         title=req.title,
         provider=req.provider,
@@ -1642,18 +1654,16 @@ async def save_chat_session(req: ChatSessionSaveRequest) -> Dict[str, Any]:
 
 
 @app.get("/api/sessions/{session_id}")
-async def get_chat_session(session_id: str) -> Dict[str, Any]:
-    project_manager.ensure_open()
-    assert project_manager.db is not None
-    sess = project_manager.db.get_session(session_id)
+async def get_chat_session(session_id: str, workspace_id: str = "") -> Dict[str, Any]:
+    sess = _chat_workspace(workspace_id).db.get_session(session_id)
     if not sess:
         raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
     return sess
 
 
 @app.delete("/api/sessions/{session_id}")
-async def delete_chat_session(session_id: str) -> Dict[str, Any]:
-    session = project_manager.current_session()
+async def delete_chat_session(session_id: str, workspace_id: str = "") -> Dict[str, Any]:
+    session = _chat_workspace(workspace_id)
     orchestrator.clear_session_permissions(session_id)
     await provider_registry.close_session(session_id)
     if not project_manager.is_session_current(session):

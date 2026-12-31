@@ -203,12 +203,15 @@ class ProjectManager:
         root_dir: Path,
         main_tex: Optional[str] = None,
         compiler: Optional[str] = None,
+        *,
+        remember: bool = True,
+        restoring: bool = False,
     ) -> ProjectInfoResponse:
         resolved = root_dir.resolve()
         if not resolved.exists() or not resolved.is_dir():
             raise FileNotFoundError(f"Project directory does not exist: {resolved}")
 
-        cfg = ProjectConfig.load(resolved, main_tex_hint=main_tex)
+        cfg = ProjectConfig.load(resolved, main_tex_hint=main_tex, restoring=restoring)
         if compiler:
             cfg.compiler = compiler
         # Security boundary: only enable -shell-escape if explicitly trusted on this machine in projects.json
@@ -246,7 +249,8 @@ class ProjectManager:
             if cfg.synctex_path.exists():
                 candidate.synctex.load(cfg.synctex_path)
             info = candidate.get_info()
-            self.projects_registry.touch(resolved)
+            if remember:
+                self.projects_registry.touch(resolved)
         except Exception:
             if candidate.db is not None:
                 candidate.db.close()

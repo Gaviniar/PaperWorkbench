@@ -21,6 +21,7 @@ BIN = FRONTEND / "node_modules/.bin"
 
 def environment(home):
     return dict(os.environ, HOME=str(home), USERPROFILE=str(home), PYTHONUTF8="1",
+                PAPER_WORKBENCH_HOME=str(home / ".paper-workbench"),
                 DEEPL_AUTH_KEY="", DEEPSEEK_API_KEY="", OPENAI_API_KEY="")
 
 

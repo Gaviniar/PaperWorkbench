@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -573,10 +574,14 @@ class ProjectsRegistry:
     @staticmethod
     def _is_stale_pytest_temp_path(raw_path: str) -> bool:
         low = (raw_path or "").replace("\\", "/").lower()
-        if "pytest-of-" not in low and "/pw-browser-" not in low:
+        if not re.search(r"/(?:temp|tmp)/(?:pytest-of-[^/]+/pytest-\d+|pw-browser-[^/]+)(?:/|$)", low):
             return False
         p = Path(raw_path)
         return not (p.exists() and p.is_dir())
+
+    def _most_recent(self) -> str:
+        opened = [e for e in self.entries if e.last_opened]
+        return max(opened, key=lambda e: e.last_opened).path if opened else ""
 
     def prune_stale_temp_entries(self) -> int:
         """Remove dead temporary pytest/smoke paths that no longer exist on disk without touching real workspaces."""
@@ -586,7 +591,7 @@ class ProjectsRegistry:
         if removed > 0:
             self.entries = kept
             if self.last_active and self._is_stale_pytest_temp_path(self.last_active):
-                self.last_active = self.entries[0].path if self.entries else ""
+                self.last_active = self._most_recent()
             try:
                 self._save()
             except Exception:
@@ -597,9 +602,9 @@ class ProjectsRegistry:
         if not self.path.exists():
             return
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-            self.last_active = str(raw.get("last_active", ""))
+            raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
             self.entries = [ProjectEntry.model_validate(e) for e in raw.get("projects", [])]
+            self.last_active = str(raw.get("last_active") or self._most_recent())
         except Exception:
             self.entries = []
 
@@ -633,7 +638,7 @@ class ProjectsRegistry:
         except Exception:
             return 0
 
-    def touch(self, dir_path: Path, alias: str = "") -> ProjectEntry:
+    def touch(self, dir_path: Path, alias: str = "", *, opened: bool = True) -> ProjectEntry:
         resolved = str(dir_path.resolve())
         norm_key = self._norm(resolved)
         now = datetime.now(timezone.utc).isoformat()
@@ -641,7 +646,8 @@ class ProjectsRegistry:
         for entry in self.entries:
             if self._norm(entry.path) == norm_key:
                 entry.path = resolved
-                entry.last_opened = now
+                if opened:
+                    entry.last_opened = now
                 if alias:
                     entry.alias = alias
                 found = entry
@@ -651,10 +657,11 @@ class ProjectsRegistry:
                 path=resolved,
                 alias=alias or dir_path.resolve().name,
                 pinned=False,
-                last_opened=now,
+                last_opened=now if opened else "",
             )
             self.entries.insert(0, found)
-        self.last_active = resolved
+        if opened:
+            self.last_active = resolved
         self._save()
         return found
 
@@ -695,7 +702,7 @@ class ProjectsRegistry:
                 entry.trusted_shell_escape = bool(trusted)
                 self._save()
                 return
-        entry = self.touch(dir_path)
+        entry = self.touch(dir_path, opened=False)
         entry.trusted_shell_escape = bool(trusted)
         self._save()
 
@@ -715,7 +722,7 @@ class ProjectsRegistry:
                 entry.trusted_workspace = bool(trusted)
                 self._save()
                 return
-        entry = self.touch(dir_path)
+        entry = self.touch(dir_path, opened=False)
         entry.trusted_workspace = bool(trusted)
         self._save()
 
@@ -724,7 +731,7 @@ class ProjectsRegistry:
         before = len(self.entries)
         self.entries = [e for e in self.entries if self._norm(e.path) != norm_key]
         if self._norm(self.last_active) == norm_key if self.last_active else False:
-            self.last_active = self.entries[0].path if self.entries else ""
+            self.last_active = self._most_recent()
         changed = len(self.entries) != before
         if changed:
             self._save()

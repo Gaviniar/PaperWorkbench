@@ -297,6 +297,7 @@ def smoke_test_packaged_app(unpacked_exe: Path | None = None, *, preview: bool =
             {
                 "USERPROFILE": str(tmp_home),
                 "HOME": str(tmp_home),
+                "PAPER_WORKBENCH_HOME": str(tmp_home / ".paper-workbench"),
                 "APPDATA": str(roaming),
                 "LOCALAPPDATA": str(local_app),
                 "PW_SMOKE_TEST": "1",

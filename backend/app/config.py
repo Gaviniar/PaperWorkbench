@@ -35,7 +35,7 @@ DEFAULT_AGY_APP_DATA_DIR = (Path.home() / WORKBENCH_DIR_NAME / "agy-data").resol
 def get_writable_demo_dir() -> Path:
     """Return a writable demo paper directory (copies bundled demo into ~/.paper-workbench/demo-paper when packaged)."""
     bundled = (get_bundle_root() / "samples" / "demo-paper").resolve()
-    if not is_frozen_runtime():
+    if not is_frozen_runtime() and os.environ.get("PW_TEST_PROFILE") != "1":
         return bundled
     base = Path.home() / WORKBENCH_DIR_NAME
     base.mkdir(parents=True, exist_ok=True)
@@ -158,12 +158,14 @@ class ProjectConfig:
         self.config_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
     @classmethod
-    def load(cls, root_dir: Path, main_tex_hint: Optional[str] = None) -> "ProjectConfig":
+    def load(cls, root_dir: Path, main_tex_hint: Optional[str] = None, *, restoring: bool = False) -> "ProjectConfig":
         root_dir = root_dir.resolve()
         cfg = cls(root_dir=root_dir)
+        configured_main = False
         if cfg.config_path.exists():
             try:
                 raw = json.loads(cfg.config_path.read_text(encoding="utf-8"))
+                configured_main = bool(raw.get("main_tex"))
                 cfg.main_tex = raw.get("main_tex", cfg.main_tex)
                 cfg.compiler = raw.get("compiler", cfg.compiler)
                 # Security: NEVER trust shell_escape=True or binaries from untrusted project config.json!
@@ -181,7 +183,8 @@ class ProjectConfig:
                     timeout_seconds=float(t.get("timeout_seconds", cfg.translation.timeout_seconds)),
                 )
             except Exception:
-                pass
+                if restoring:
+                    raise
         # Optional local machine environment overrides for portable binary discovery
         env_map: Dict[str, str] = {
             "PAPER_WORKBENCH_LATEXMK": "latexmk",
@@ -197,8 +200,10 @@ class ProjectConfig:
 
         if main_tex_hint:
             cfg.main_tex = main_tex_hint
-        if not (root_dir / cfg.main_tex).exists():
+        if not (root_dir / cfg.main_tex).exists() and not (restoring and configured_main):
             cfg.main_tex = detect_main_tex(root_dir)
+        if restoring and not (root_dir / cfg.main_tex).is_file():
+            raise FileNotFoundError("Missing LaTeX entry point")
         cfg.ensure_dirs()
         return cfg
 

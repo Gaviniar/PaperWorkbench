@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { readingKey, readState, useReadingPosition } from '../utils/readingState'
 import * as pdfjsLib from 'pdfjs-dist'
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import {
@@ -30,6 +31,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl
 
 interface PdfPaneProps {
   projectRoot: string
+  mainTex?: string
   pdfVersion: number
   pdfReady: boolean
   compiling?: boolean
@@ -79,6 +81,7 @@ const PRECISION_META: Record<PrecisionLevel, { label: string; dot: string }> = {
 
 export const PdfPane = memo(function PdfPane({
   projectRoot,
+  mainTex,
   pdfVersion,
   pdfReady,
   compiling = false,
@@ -100,9 +103,11 @@ export const PdfPane = memo(function PdfPane({
   onJumpToBlock,
 }: PdfPaneProps) {
   const containerRef = useRef<HTMLDivElement>(null)
-  const [fitWidth, setFitWidth] = useState(true)
+  const key = readingKey('pdf', projectRoot, mainTex)
+  const [saved] = useState(() => readState(key))
+  const [fitWidth, setFitWidth] = useState(saved.fitWidth !== false)
   const [boxSelectMode, setBoxSelectMode] = useState(false)
-  const [scale, setScale] = useState(1.15)
+  const [scale, setScale] = useState(typeof saved.scale === 'number' && saved.scale >= 0.55 && saved.scale <= 2.4 ? saved.scale : 1.15)
   const [numPages, setNumPages] = useState(0)
   const [currentPage, setCurrentPage] = useState(1)
   const [pageInput, setPageInput] = useState('1')
@@ -130,6 +135,11 @@ export const PdfPane = memo(function PdfPane({
   const drawQueue = useRef<number[]>([])
   const kickRenderer = useRef<() => void>(() => {})
   const programmaticScrollUntilRef = useRef<number>(0)
+  useReadingPosition({
+    key, container: containerRef, count: numPages, scale, fitWidth,
+    at: i => String(i + 1), find: id => pageRefs.current.get(Number(id)),
+    suppressSyncUntil: programmaticScrollUntilRef,
+  })
   const scrollSyncLockedRef = useRef(scrollSyncLocked)
   scrollSyncLockedRef.current = scrollSyncLocked
   const onActivePageChangeRef = useRef(onActivePageChange)

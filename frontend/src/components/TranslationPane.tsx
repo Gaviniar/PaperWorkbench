@@ -26,9 +26,12 @@ import type {
   SelectionContext,
 } from '../types'
 
+import { useReadingPosition } from '../utils/readingState'
+
 export type BilingualMode = 'zh' | 'click' | 'stacked'
 
 interface TranslationPaneProps {
+  positionKey?: string
   blocks: DocumentBlockView[]
   macros: Record<string, string>
   bibMap?: Record<string, BibEntry>
@@ -169,6 +172,7 @@ function SegmentRenderer({
 }
 
 export const TranslationPane = memo(function TranslationPane({
+  positionKey = '',
   blocks,
   macros,
   bibMap = EMPTY_BIB_MAP,
@@ -207,6 +211,11 @@ export const TranslationPane = memo(function TranslationPane({
   const queuedIdsRef = useRef<Set<string>>(new Set())
   const debounceTimerRef = useRef<number | null>(null)
   const programmaticScrollUntilRef = useRef<number>(0)
+  useReadingPosition({
+    key: positionKey, container: scrollContainerRef, count: blocks.length,
+    at: i => blocks[i].block_id, find: id => blockRefs.current.get(id),
+    suppressSyncUntil: programmaticScrollUntilRef,
+  })
   const syncScrollTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
@@ -501,6 +510,7 @@ export const TranslationPane = memo(function TranslationPane({
       {/* Continuous de-carded scholarly paper reading canvas */}
       <div
         ref={scrollContainerRef}
+        data-testid="translation-scroll"
         className="flex-1 overflow-auto px-6 py-8"
         onScroll={() => {
           if (floating) setFloating(null)

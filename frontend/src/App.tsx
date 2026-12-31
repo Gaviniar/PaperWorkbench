@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { readingKey, readState, saveState } from './utils/readingState'
 import { useDraftRecovery } from './utils/drafts'
 import { Group, Panel, Separator, useDefaultLayout, useGroupRef } from 'react-resizable-panels'
 import { ShieldAlert, WifiOff } from 'lucide-react'
@@ -250,6 +251,15 @@ export default function App() {
   const dequeueTimerRef = useRef<number | null>(null)
   const snapshotSeqRef = useRef(0)
   const activeWorkspaceIdRef = useRef('')
+  const chatGeneration = useRef(0)
+  const restoredWorkspace = useRef('')
+  const unchangedHistory = useRef<ChatMessageItem[] | null>(null)
+  const selectChat = useCallback((sid: string) => {
+    chatGeneration.current++
+    restoredWorkspace.current = activeWorkspaceIdRef.current
+    saveState(readingKey('chat', projectRef.current?.root_dir), { session: sid })
+    setSessionId(sid)
+  }, [])
   const branchActionBusyRef = useRef(false)
   const awaitingAdmission = useRef<{
     id: string; sid: string; workspace: string; finish: (ok: boolean) => void
@@ -480,9 +490,29 @@ export default function App() {
     setBibEntries(snap.bib_entries || [])
     setProjectFigures(snap.figures || [])
     setSessions(snap.sessions || [])
+    if (snap.workspace_id && restoredWorkspace.current !== snap.workspace_id) {
+      restoredWorkspace.current = snap.workspace_id
+      const key = readingKey('chat', snap.project.root_dir)
+      const saved = readState(key).session
+      const history = (snap.sessions || []).filter(s => s.message_count > 0)
+      // An explicitly opened blank session is distinct from a first launch after upgrade.
+      const sid = saved === '' ? '' : history.find(s => s.session_id === saved)?.session_id || history[0]?.session_id
+      const generation = ++chatGeneration.current
+      if (sid) {
+        api.getSession(sid, snap.workspace_id).then(detail => {
+          if (generation !== chatGeneration.current || activeWorkspaceIdRef.current !== snap.workspace_id ||
+              detail.session_id !== sid || messagesRef.current.length || sessionIdRef.current) return
+          unchangedHistory.current = detail.messages
+          setSessionId(sid)
+          setMessages(detail.messages)
+        }).catch(() => {
+          if (generation === chatGeneration.current) showToast('上次会话加载失败，可从历史会话重新打开。')
+        })
+      }
+    }
     setUndoableTurn(snap.last_undoable?.available ? snap.last_undoable.turn : null)
     return true
-  }, [])
+  }, [showToast])
 
   const refreshProjectAndBlocks = useCallback(async () => {
     const seq = ++snapshotSeqRef.current
@@ -542,18 +572,22 @@ export default function App() {
 
   const persistCurrentSession = useCallback(
     async (msgs: ChatMessageItem[], sid: string) => {
-      if (!msgs.length || !sid) return
+      if (!msgs.length || !sid || msgs === unchangedHistory.current) return
+      const workspace = activeWorkspaceIdRef.current
+      if (!workspace || workspace !== projectRef.current?.workspace_id) return
       const firstUser = msgs.find((m) => m.role === 'user')?.text || '短会话记录'
       try {
         await api.saveSession({
+          workspace_id: workspace,
           session_id: sid,
           title: firstUser.slice(0, 60),
           provider: selectedProviderRef.current,
           model: selectedModelRef.current,
           messages: msgs,
         })
+        if (workspace !== activeWorkspaceIdRef.current) return
         const list = await api.listSessions()
-        setSessions(list)
+        if (workspace === activeWorkspaceIdRef.current) setSessions(list)
       } catch {
         // ignore persistence hiccups
       }
@@ -736,16 +770,17 @@ export default function App() {
     const boot = async () => {
       try {
         const [gs, snap, wsList, selRes] = await Promise.all([
-          api.getSettings(),
+          api.getSettings().catch(() => null),
           api.getWorkspaceSnapshot(),
-          api.listProjects(),
-          api.getSelection(),
+          api.listProjects().catch(() => []),
+          api.getSelection().catch(() => null),
         ])
-        if (cancelled) return
-        setSettings(gs)
-        applyWorkspaceSnapshot(snap)
+        if (cancelled || !applyWorkspaceSnapshot(snap)) return
+        if (gs) setSettings(gs)
+        if (snap.restore_failed) showToast('上次工程暂时无法打开，已保留记录。请检查目录和主文件，下次启动会重试。')
+        else if (!gs) showToast('设置读取失败，请稍后重试。')
         setWorkspaces(wsList)
-        if (selRes.selection && selRes.selection.locked) {
+        if (selRes?.selection?.locked) {
           setLockedSelection(selRes.selection)
         }
 
@@ -782,7 +817,7 @@ export default function App() {
 
         await syncActiveTurnState()
         // Security gate: only auto-compile on boot when the workspace is explicitly trusted
-        if (!cancelled && !snap.project.pdf_ready && snap.project.trusted_workspace) {
+        if (!cancelled && snap.workspace_id === activeWorkspaceIdRef.current && !snap.project.pdf_ready && snap.project.trusted_workspace) {
           setCompiling(true)
           try {
             const res = await api.compile(undefined, true)
@@ -1398,7 +1433,12 @@ export default function App() {
         await persistCurrentSession(messagesRef.current, sessionIdRef.current)
       }
       const openedInfo = await api.openProject(dir)
+      chatGeneration.current++
+      unchangedHistory.current = null
       activeWorkspaceIdRef.current = openedInfo.workspace_id
+      setSessions([])
+      setActiveBlockId('')
+      setActiveMarkId(null)
       snapshotSeqRef.current++
       clearPendingDequeueTimer()
       setBlocks([])
@@ -1806,7 +1846,8 @@ export default function App() {
         return false
       }
       clearPendingDequeueTimer()
-      if (!curSid) setSessionId(sid)
+      if (!curSid) selectChat(sid)
+      else chatGeneration.current++
       const userMsg: ChatMessageItem = {
         id: `usr_${Date.now()}`,
         role: 'user',
@@ -1851,7 +1892,7 @@ export default function App() {
       }
       return true
     },
-    [agentMode, contextChip, effort, marks, showToast, refreshMarks, refreshSessionsAndUndo, clearPendingDequeueTimer],
+    [agentMode, contextChip, effort, marks, showToast, refreshMarks, refreshSessionsAndUndo, clearPendingDequeueTimer, selectChat],
   )
   handleSendAgentRef.current = handleSendAgent
 
@@ -2070,25 +2111,29 @@ export default function App() {
     if (sessionIdRef.current && messagesRef.current.length > 0) {
       await persistCurrentSession(messagesRef.current, sessionIdRef.current)
     }
-    setSessionId('')
+    selectChat('')
     setMessages([])
     queuedMessagesRef.current = []
     setQueuedMessages([])
     setProviderUsage(null)
     showToast('旧会话已归档保存，已开启新的短会话')
-  }, [clearPendingDequeueTimer, persistCurrentSession, showToast])
+  }, [clearPendingDequeueTimer, persistCurrentSession, selectChat, showToast])
 
   const handleLoadSession = useCallback(
     async (sid: string) => {
       if (awaitingAdmission.current) return showToast("请等待本次发送确认后再操作会话。")
       clearPendingDequeueTimer()
+      const generation = ++chatGeneration.current
+      const workspace = activeWorkspaceIdRef.current
       try {
         if (sessionIdRef.current && sessionIdRef.current !== sid && messagesRef.current.length > 0) {
           await persistCurrentSession(messagesRef.current, sessionIdRef.current)
         }
-        const detail = await api.getSession(sid)
+        const detail = await api.getSession(sid, workspace)
+        if (generation !== chatGeneration.current || workspace !== activeWorkspaceIdRef.current) return
         clearPendingDequeueTimer()
-        setSessionId(detail.session_id)
+        selectChat(detail.session_id)
+        unchangedHistory.current = detail.messages
         setMessages(detail.messages || [])
         queuedMessagesRef.current = []
         setQueuedMessages([])
@@ -2098,23 +2143,26 @@ export default function App() {
         showToast(`载入会话失败: ${err}`)
       }
     },
-    [clearPendingDequeueTimer, persistCurrentSession, showToast],
+    [clearPendingDequeueTimer, persistCurrentSession, selectChat, showToast],
   )
 
   const handleDeleteSession = useCallback(
     async (sid: string) => {
       if (awaitingAdmission.current) return showToast("请等待本次发送确认后再操作会话。")
-      await api.deleteSession(sid)
+      const workspace = activeWorkspaceIdRef.current
+      chatGeneration.current++
+      await api.deleteSession(sid, workspace)
+      if (workspace !== activeWorkspaceIdRef.current) return
       if (sessionIdRef.current === sid) {
         clearPendingDequeueTimer()
-        setSessionId('')
+        selectChat('')
         setMessages([])
         queuedMessagesRef.current = []
         setQueuedMessages([])
       }
       await refreshSessionsAndUndo()
     },
-    [clearPendingDequeueTimer, refreshSessionsAndUndo],
+    [clearPendingDequeueTimer, refreshSessionsAndUndo, selectChat],
   )
 
   const handleUndoLastTurn = useCallback(async () => {
@@ -2573,6 +2621,8 @@ export default function App() {
 
   const pdfNode = (
     <PdfPane
+      key={JSON.stringify([project?.workspace_id, project?.main_tex])}
+      mainTex={project?.main_tex}
       projectRoot={project?.root_dir || ''}
       pdfVersion={project?.pdf_version || 0}
       pdfReady={Boolean(project?.pdf_ready)}
@@ -2632,7 +2682,8 @@ export default function App() {
       />
     ) : (
       <TranslationPane
-        key={project?.workspace_id}
+        key={JSON.stringify([project?.workspace_id, project?.main_tex])}
+        positionKey={readingKey('translation', project?.root_dir, project?.main_tex)}
         blocks={blocks}
         macros={project?.macros || EMPTY_MACROS}
         bibMap={bibMap}

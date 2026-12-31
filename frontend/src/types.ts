@@ -677,6 +677,7 @@ export interface RecentProjectItem {
 }
 
 export interface WorkspaceSnapshot {
+  restore_failed?: boolean
   workspace_id: string
   project: ProjectInfo
   blocks: DocumentBlockView[]
